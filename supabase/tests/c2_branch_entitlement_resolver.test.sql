@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(25);
+select extensions.plan(27);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -252,6 +252,25 @@ set a_suspended=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branc
 select extensions.ok((select a_suspended->>'effectiveStatus'='suspended' and a_suspended->>'accessMode'='read_only' and (select (x->>'configuredEnabled')::boolean and not (x->>'effectiveEnabled')::boolean from jsonb_array_elements(a_suspended->'features') x where x->>'code'='catalogue') from c2_branch_resolver_fixture),'Suspension removes effective Branch entitlement without erasing configured Plan truth');
 select extensions.ok((select b_oct17->>'effectiveStatus'='active' and b_oct17->>'accessMode'='full' from c2_branch_resolver_fixture),'Suspending Branch A does not suspend or alter Branch B');
 select extensions.ok((select not ((a_oct15->'capabilities'->0) ? 'userAuthorized') from c2_branch_resolver_fixture),'Plan entitlement resolution does not silently replace separate user authorization truth');
+
+-- Exact term-end boundary: the legacy compatibility row remains writable
+-- before cutover, but must not manufacture effective C2 Branch entitlement.
+select extensions.ok(
+  (select public.resolve_sellertray_branch_entitlement(tenant_id,branch_b_id,'2026-10-19T23:59:59Z')->>'accessMode'='full'
+   from c2_branch_resolver_fixture),
+  'Branch B remains entitled immediately before its own full-term end'
+);
+select extensions.ok(
+  (select e->>'effectiveStatus'='expired'
+          and e->>'accessMode'='read_only'
+          and e->>'runtimeCutoverActive'='false'
+          and (e->'legacyCompatibility'->>'canWrite')::boolean
+          and not exists (select 1 from jsonb_array_elements(e->'features') x where (x->>'effectiveEnabled')::boolean)
+          and not exists (select 1 from jsonb_array_elements(e->'capabilities') x where (x->>'effectiveEnabled')::boolean)
+   from c2_branch_resolver_fixture f
+   cross join lateral (select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_b_id,'2026-10-20T00:00:00Z') e) r),
+  'Exact full-term end fails closed despite a writable legacy compatibility row'
+);
 
 select * from extensions.finish();
 rollback;

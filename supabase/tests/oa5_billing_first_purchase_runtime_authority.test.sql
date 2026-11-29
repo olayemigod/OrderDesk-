@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(18);
+select extensions.plan(20);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -273,6 +273,26 @@ select extensions.ok(
    from public.tenant_subscriptions s
    join oa5_billing_runtime_fixture f on f.tenant_id=s.tenant_id),
   'regression leaves one compatibility subscription row and creates no competing subscription truth'
+);
+
+-- A future compatibility trial date cannot unlock an incomplete governed purchase.
+-- This is a rollback-only synthetic fixture, not a hosted subscription action.
+update public.tenant_subscriptions s
+set status='trial',trial_ends_at=now()+interval '30 days'
+from oa5_billing_runtime_fixture f
+where s.tenant_id=f.tenant_id;
+
+select extensions.ok(
+  (select public.sellertray_has_governed_subscription_purchase(f.tenant_id)
+          and not public.orderdesk_subscription_can_write(f.tenant_id)
+   from oa5_billing_runtime_fixture f),
+  'Future legacy trial expiry does not restore operational writes after governed purchase'
+);
+select extensions.ok(
+  (select count(*)=0
+   from public.sellertray_commercial_entitlement_events e
+   join oa5_billing_runtime_fixture f on f.tenant_id=e.tenant_id),
+  'Changing synthetic compatibility trial expiry does not fabricate commercial entitlement evidence'
 );
 
 select * from extensions.finish();
