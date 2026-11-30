@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(38);
+select extensions.plan(47);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -349,6 +349,34 @@ select extensions.throws_ok(
   (select format('update public.sellertray_commercial_recovery_requests set reason=%L where id=%L','Changed history',recovery_request->>'requestId') from oa5_billing_runtime_fixture),
   '55000','SellerTray commercial history is immutable','Recorded recovery request cannot be rewritten');
 
+-- Review is scoped, immutable and non-executing.
+alter table oa5_billing_runtime_fixture add column recovery_review jsonb;
+alter table oa5_billing_runtime_fixture add column review_command uuid default gen_random_uuid();
+select extensions.ok(
+  has_function_privilege('service_role','public.review_sellertray_commercial_purchase_recovery_internal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid)','EXECUTE')
+  and not has_function_privilege('authenticated','public.review_sellertray_commercial_purchase_recovery_internal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid)','EXECUTE')
+  and not has_function_privilege('anon','public.review_sellertray_commercial_purchase_recovery_internal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid)','EXECUTE')
+  and not has_table_privilege('service_role','public.sellertray_commercial_recovery_reviews','UPDATE'),
+  'Recovery review is service-only and append-only');
+select extensions.throws_ok(
+  (select format('select public.review_sellertray_commercial_purchase_recovery_internal(%L,%L,%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',recovery_request->>'requestId',review_command,'unpaid_candidate','Review unpaid request',recovery_request->'assessmentAtRequest',owner_user_id) from oa5_billing_runtime_fixture),
+  '42501','Commercial installment management capability required','Business Owner cannot perform ProcessEdge review');
+select extensions.throws_ok(
+  (select format('select public.review_sellertray_commercial_purchase_recovery_internal(%L,%L,%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',gen_random_uuid(),review_command,'unpaid_candidate','Review unpaid request',recovery_request->'assessmentAtRequest',admin_user_id) from oa5_billing_runtime_fixture),
+  '22023','Recovery request not found for this purchase','Review requires exact request subject');
+update oa5_billing_runtime_fixture f set recovery_review=public.review_sellertray_commercial_purchase_recovery_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.recovery_request->>'requestId')::uuid,f.review_command,
+  'unpaid_candidate','Review unpaid request',f.recovery_request->'assessmentAtRequest',f.admin_user_id);
+select extensions.ok((select recovery_review->>'outcome'='unpaid_candidate'
+  and recovery_review->>'idempotentReplay'='false'
+  and recovery_review->>'cancellationAuthorized'='false'
+  and recovery_review->>'replacementAuthorized'='false'
+  and not public.orderdesk_subscription_can_write(tenant_id)
+  from oa5_billing_runtime_fixture),'Review records an unpaid candidate without cancelling or granting access');
+select extensions.throws_ok(
+  (select format('update public.sellertray_commercial_recovery_reviews set reason=%L where id=%L','Changed review',recovery_review->>'reviewId') from oa5_billing_runtime_fixture),
+  '55000','SellerTray commercial history is immutable','Review cannot be rewritten');
+
 -- A provider charge may have no local checkout match. Do not classify it
 -- as safe merely because the canonical settlement has not yet received money.
 insert into public.billing_provider_events(provider,event_fingerprint,event_type,tenant_id,provider_reference,processed_at)
@@ -421,5 +449,25 @@ select extensions.ok((select r->>'idempotentReplay'='true'
 select extensions.ok((select count(*)=1 from public.sellertray_commercial_recovery_requests q
   join oa5_billing_runtime_fixture f on f.tenant_id=q.tenant_id),
   'Recovery request retry records exactly one immutable fact');
+-- A later payment must invalidate a new review using an old assessment.
+select extensions.throws_ok(
+  (select format('select public.review_sellertray_commercial_purchase_recovery_internal(%L,%L,%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',recovery_request->>'requestId',gen_random_uuid(),'unpaid_candidate','Review stale unpaid request',recovery_request->'assessmentAtRequest',admin_user_id) from oa5_billing_runtime_fixture),
+  '23514','Commercial recovery evidence changed; refresh the assessment before reviewing','New review cannot use stale pre-payment evidence');
+select extensions.throws_ok(
+  (select format('select public.review_sellertray_commercial_purchase_recovery_internal(%L,%L,%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',recovery_request->>'requestId',gen_random_uuid(),'unpaid_candidate','Review settled request',public.assess_sellertray_commercial_purchase_recovery_internal(tenant_id,(purchase->>'commercialOrderId')::uuid),admin_user_id) from oa5_billing_runtime_fixture),
+  '23514','Commercial purchase requires further evidence review','Fresh settled evidence cannot qualify as an unpaid candidate');
+select extensions.ok((select r->>'idempotentReplay'='true'
+  and r->>'reviewId'=f.recovery_review->>'reviewId'
+  and r->'assessmentAtReview'=f.recovery_review->'assessmentAtReview'
+  and r->>'cancellationAuthorized'='false'
+  from oa5_billing_runtime_fixture f cross join lateral (
+    select public.review_sellertray_commercial_purchase_recovery_internal(
+      f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.recovery_request->>'requestId')::uuid,f.review_command,
+      'unpaid_candidate','Review unpaid request',f.recovery_request->'assessmentAtRequest',f.admin_user_id) r
+  ) q),'Exact review replay after settlement preserves historical review without authority');
+select extensions.ok((select count(*)=1 from public.platform_admin_audit a
+  join oa5_billing_runtime_fixture f on f.tenant_id=a.tenant_id
+  where a.action='sellertray_commercial_recovery_reviewed' and a.detail->>'reviewId'=f.recovery_review->>'reviewId'),
+  'Review writes exactly one attributable Admin audit record across retry');
 select * from extensions.finish();
 rollback;
