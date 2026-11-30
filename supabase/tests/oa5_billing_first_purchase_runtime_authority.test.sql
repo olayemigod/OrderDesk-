@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(30);
+select extensions.plan(38);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -317,6 +317,38 @@ select extensions.ok((select not public.orderdesk_subscription_can_write(f.tenan
   and not exists (select 1 from public.sellertray_commercial_entitlement_events e where e.tenant_id=f.tenant_id)
   and (select count(*) from public.sellertray_commercial_orders o where o.tenant_id=f.tenant_id)=1
   from oa5_billing_runtime_fixture f),'Recovery assessment preserves the original purchase and restricted runtime');
+-- Recovery request evidence does not authorize any commercial mutation.
+alter table oa5_billing_runtime_fixture add column recovery_request jsonb;
+select extensions.ok(
+  has_function_privilege('service_role','public.request_sellertray_commercial_purchase_recovery_internal(uuid,uuid,uuid,text,text,uuid)','EXECUTE')
+  and not has_function_privilege('authenticated','public.request_sellertray_commercial_purchase_recovery_internal(uuid,uuid,uuid,text,text,uuid)','EXECUTE')
+  and not has_function_privilege('anon','public.request_sellertray_commercial_purchase_recovery_internal(uuid,uuid,uuid,text,text,uuid)','EXECUTE')
+  and not has_table_privilege('authenticated','public.sellertray_commercial_recovery_requests','SELECT')
+  and not has_table_privilege('service_role','public.sellertray_commercial_recovery_requests','UPDATE'),
+  'Recovery request storage and command stay behind service authority');
+select extensions.throws_ok(
+  (select format('select public.request_sellertray_commercial_purchase_recovery_internal(%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',gen_random_uuid(),'cancel','Request for review',manager_user_id) from oa5_billing_runtime_fixture),
+  '42501','Only the Business Owner can request purchase recovery','Manager cannot request commercial recovery');
+select extensions.throws_ok(
+  (select format('select public.request_sellertray_commercial_purchase_recovery_internal(%L,%L,%L,%L,%L,%L)',tenant_id,gen_random_uuid(),gen_random_uuid(),'cancel','Request for review',owner_user_id) from oa5_billing_runtime_fixture),
+  '22023','Commercial purchase not found for this Business','Recovery request cannot attach another or missing order');
+update oa5_billing_runtime_fixture f set recovery_request=
+  public.request_sellertray_commercial_purchase_recovery_internal(
+    f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,f.acceptance_command_id,
+    'cancel','Request for review',f.owner_user_id);
+select extensions.ok((select recovery_request->>'idempotentReplay'='false'
+  and recovery_request#>>'{assessmentAtRequest,reviewCode}'='review_unpaid_purchase'
+  and recovery_request->>'cancellationAuthorized'='false'
+  and recovery_request->>'replacementAuthorized'='false'
+  and not public.orderdesk_subscription_can_write(tenant_id)
+  from oa5_billing_runtime_fixture),'Owner request stores assessment but cannot cancel or unlock operations');
+select extensions.throws_ok(
+  (select format('select public.request_sellertray_commercial_purchase_recovery_internal(%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',acceptance_command_id,'replace','Request for review',owner_user_id) from oa5_billing_runtime_fixture),
+  '23505','Recovery request command id already belongs to different facts','Conflicting request replay is rejected');
+select extensions.throws_ok(
+  (select format('update public.sellertray_commercial_recovery_requests set reason=%L where id=%L','Changed history',recovery_request->>'requestId') from oa5_billing_runtime_fixture),
+  '55000','SellerTray commercial history is immutable','Recorded recovery request cannot be rewritten');
+
 -- A provider charge may have no local checkout match. Do not classify it
 -- as safe merely because the canonical settlement has not yet received money.
 insert into public.billing_provider_events(provider,event_fingerprint,event_type,tenant_id,provider_reference,processed_at)
@@ -377,5 +409,17 @@ select extensions.ok((select r->>'reviewCode'='review_settled_purchase'
   from oa5_billing_runtime_fixture f
   cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),
   'Fully settled purchase is not classified as unpaid even without completed setup');
+select extensions.ok((select r->>'idempotentReplay'='true'
+  and r->>'requestId'=f.recovery_request->>'requestId'
+  and r->'assessmentAtRequest'=f.recovery_request->'assessmentAtRequest'
+  and r->>'replacementAuthorized'='false'
+  from oa5_billing_runtime_fixture f
+  cross join lateral (select public.request_sellertray_commercial_purchase_recovery_internal(
+    f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,f.acceptance_command_id,
+    'cancel','Request for review',f.owner_user_id) r) q),
+  'Exact replay after full settlement returns original request evidence, not a new authorization');
+select extensions.ok((select count(*)=1 from public.sellertray_commercial_recovery_requests q
+  join oa5_billing_runtime_fixture f on f.tenant_id=q.tenant_id),
+  'Recovery request retry records exactly one immutable fact');
 select * from extensions.finish();
 rollback;
