@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(47);
+select extensions.plan(58);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -469,5 +469,72 @@ select extensions.ok((select count(*)=1 from public.platform_admin_audit a
   join oa5_billing_runtime_fixture f on f.tenant_id=a.tenant_id
   where a.action='sellertray_commercial_recovery_reviewed' and a.detail->>'reviewId'=f.recovery_review->>'reviewId'),
   'Review writes exactly one attributable Admin audit record across retry');
+-- Previously reviewed purchase has since settled: cancellation is rejected.
+select extensions.throws_ok(
+  (select format('select public.cancel_sellertray_unpaid_commercial_purchase_internal(%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',recovery_review->>'reviewId',gen_random_uuid(),'Cancel stale purchase',admin_user_id) from oa5_billing_runtime_fixture),
+  '23514','Commercial recovery evidence changed or requires further review','Cancellation revalidates actual settlement after review');
+select extensions.ok(
+  has_function_privilege('service_role','public.cancel_sellertray_unpaid_commercial_purchase_internal(uuid,uuid,uuid,uuid,text,uuid)','EXECUTE')
+  and not has_function_privilege('authenticated','public.cancel_sellertray_unpaid_commercial_purchase_internal(uuid,uuid,uuid,uuid,text,uuid)','EXECUTE')
+  and not has_function_privilege('anon','public.cancel_sellertray_unpaid_commercial_purchase_internal(uuid,uuid,uuid,uuid,text,uuid)','EXECUTE')
+  and not has_table_privilege('service_role','public.sellertray_commercial_purchase_cancellations','UPDATE'),
+  'Cancellation execution remains internal and append-only');
+
+-- Independent synthetic unpaid purchase, using the genuine purchase command.
+create temp table c2_cancel_fixture as select admin_user_id,owner_user_id,agreement_version_id,
+  gen_random_uuid() as tenant_id,null::uuid as branch_id,
+  gen_random_uuid() as command_id,null::jsonb as purchase,null::jsonb as request,
+  null::jsonb as review,null::jsonb as cancellation
+from oa5_billing_runtime_fixture;
+insert into public.tenants(id,name,slug,merchant_code,subscription_status)
+select tenant_id,'C2 Cancellation QA','c2-cancel-'||substr(tenant_id::text,1,8),'C2X','trial' from c2_cancel_fixture;
+insert into public.tenant_members(tenant_id,user_id,role)
+select tenant_id,owner_user_id,'owner' from c2_cancel_fixture;
+update c2_cancel_fixture f set branch_id=b.id from public.branches b where b.tenant_id=f.tenant_id and b.is_default;
+update public.tenant_subscriptions s set status='trial',current_period_start=null,current_period_end=null,grace_ends_at=null
+from c2_cancel_fixture f where s.tenant_id=f.tenant_id;
+select public.accept_sellertray_master_agreement(f.tenant_id,f.agreement_version_id,'QA Owner',
+  '{"channel":"merchant_web","authority_confirmed":true}'::jsonb,gen_random_uuid(),f.owner_user_id) from c2_cancel_fixture f;
+update c2_cancel_fixture f set purchase=public.create_sellertray_initial_installment_purchase_merchant(
+  f.tenant_id,'business','NGN',array[f.branch_id],'two_installment_70_30',gen_random_uuid(),f.owner_user_id);
+update c2_cancel_fixture f set request=public.request_sellertray_commercial_purchase_recovery_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,gen_random_uuid(),'cancel','Cancel unpaid purchase',f.owner_user_id);
+update c2_cancel_fixture f set review=public.review_sellertray_commercial_purchase_recovery_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.request->>'requestId')::uuid,gen_random_uuid(),
+  'unpaid_candidate','Reviewed unpaid purchase',f.request->'assessmentAtRequest',f.admin_user_id);
+select extensions.throws_ok(
+  (select format('select public.cancel_sellertray_unpaid_commercial_purchase_internal(%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',review->>'reviewId',command_id,'Cancel unpaid purchase',owner_user_id) from c2_cancel_fixture),
+  '42501','Commercial installment management capability required','Owner cannot execute cancellation');
+update c2_cancel_fixture f set cancellation=public.cancel_sellertray_unpaid_commercial_purchase_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.review->>'reviewId')::uuid,f.command_id,
+  'Cancel unpaid purchase',f.admin_user_id);
+select extensions.ok((select cancellation->>'status'='cancelled' and cancellation->>'idempotentReplay'='false'
+  and cancellation->>'replacementAuthorized'='false' and not public.orderdesk_subscription_can_write(tenant_id)
+  from c2_cancel_fixture),'Cancellation is recorded without restoring runtime access');
+select extensions.ok((select r->>'purchaseDisposition'='cancelled'
+  and (r->>'collectibleOutstandingAmount')::numeric=0
+  and (r#>>'{historicalSettlement,outstandingAmount}')::numeric>0
+  and (r#>>'{historicalSettlement,totalConfirmedPaymentAmount}')::numeric=0
+  from c2_cancel_fixture f cross join lateral (select public.get_sellertray_commercial_purchase_disposition_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),'Cancelled obligation is noncollectible but historical financial facts remain unchanged');
+select extensions.ok((select count(*)=1 from public.sellertray_commercial_orders o join c2_cancel_fixture f on o.tenant_id=f.tenant_id),
+  'Cancellation preserves original purchase history');
+select extensions.ok((select r->>'idempotentReplay'='true' and r->>'cancellationId'=f.cancellation->>'cancellationId'
+  from c2_cancel_fixture f cross join lateral (select public.cancel_sellertray_unpaid_commercial_purchase_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.review->>'reviewId')::uuid,f.command_id,'Cancel unpaid purchase',f.admin_user_id) r) q),
+  'Exact cancellation replay returns same fact');
+select extensions.throws_ok(
+  (select format('select public.cancel_sellertray_unpaid_commercial_purchase_internal(%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',review->>'reviewId',gen_random_uuid(),'Cancel unpaid purchase',admin_user_id) from c2_cancel_fixture),
+  '23514','Commercial purchase is already cancelled','New cancellation command cannot duplicate disposition');
+select extensions.throws_ok(
+  (select format('update public.sellertray_commercial_purchase_cancellations set reason=%L where id=%L','Changed cancellation',cancellation->>'cancellationId') from c2_cancel_fixture),
+  '55000','SellerTray commercial history is immutable','Cancellation is immutable');
+select extensions.throws_ok(
+  (select format('select public.record_sellertray_commercial_direct_payment_internal(%L,%L,%L,%L,%L,100,now(),%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',gen_random_uuid(),'qa-cancel-payment-'||tenant_id::text,'bank_transfer','Synthetic late payment','{"test":true}',admin_user_id) from c2_cancel_fixture),
+  '23514','Cancelled commercial purchase cannot receive new commercial commitments','Cancelled order cannot receive a new ordinary direct payment');
+select extensions.ok((select count(*)=1 from public.platform_admin_audit a join c2_cancel_fixture f on a.tenant_id=f.tenant_id
+  where a.action='sellertray_commercial_purchase_cancelled' and a.detail->>'cancellationId'=f.cancellation->>'cancellationId'),
+  'Cancellation emits exactly one Admin audit fact');
+
 select * from extensions.finish();
 rollback;
