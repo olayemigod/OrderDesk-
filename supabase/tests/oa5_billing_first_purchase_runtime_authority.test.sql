@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(26);
+select extensions.plan(30);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -317,6 +317,33 @@ select extensions.ok((select not public.orderdesk_subscription_can_write(f.tenan
   and not exists (select 1 from public.sellertray_commercial_entitlement_events e where e.tenant_id=f.tenant_id)
   and (select count(*) from public.sellertray_commercial_orders o where o.tenant_id=f.tenant_id)=1
   from oa5_billing_runtime_fixture f),'Recovery assessment preserves the original purchase and restricted runtime');
+-- A provider charge may have no local checkout match. Do not classify it
+-- as safe merely because the canonical settlement has not yet received money.
+insert into public.billing_provider_events(provider,event_fingerprint,event_type,tenant_id,provider_reference,processed_at)
+select 'paystack','recovery-orphan-'||tenant_id::text,'charge.success',tenant_id,'unmatched-'||tenant_id::text,now()
+from oa5_billing_runtime_fixture;
+select extensions.ok((select r->>'reviewCode'='verify_provider_payment_history'
+  and (r->>'unmatchedChargeSuccessCount')::integer=1
+  and (r->>'providerVerificationRequired')::boolean
+  and not (r->>'cancellationAuthorized')::boolean
+  from oa5_billing_runtime_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),
+  'Tenant-attributed unmatched provider success prevents unpaid-only review');
+
+-- Historical locally failed legacy checkout is not proof of no collection.
+insert into public.billing_checkout_sessions(
+  tenant_id,plan_code,requested_by_user_id,billing_email,provider,reference,status
+)
+select tenant_id,'business',owner_user_id,'recovery-qa@example.com','paystack',
+       'legacy-recovery-'||tenant_id::text,'failed'
+from oa5_billing_runtime_fixture;
+select extensions.ok((select r->>'reviewCode'='verify_provider_payment_history'
+  and (r->>'unlinkedCheckoutCount')::integer=1
+  and (r->>'providerVerificationRequired')::boolean
+  from oa5_billing_runtime_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),
+  'Locally failed unlinked legacy attempt remains a provider review risk');
+
 -- Rollback-only synthetic payment evidence: exercise the real settlement
 -- authority, not a made-up assessment input or a hosted payment.
 select public.record_sellertray_commercial_direct_payment_internal(
@@ -331,5 +358,24 @@ select extensions.ok((select r->>'reviewCode'='review_partial_payment'
   from oa5_billing_runtime_fixture f
   cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),
   'Partially paid purchase requires review and preserves actual settlement evidence');
+select extensions.ok((select (r->>'providerVerificationRequired')::boolean
+  and (r->>'unmatchedChargeSuccessCount')::integer=1
+  and (r->>'unlinkedCheckoutCount')::integer=1
+  from oa5_billing_runtime_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),
+  'Partial settlement does not erase independent unresolved provider evidence');
+select public.record_sellertray_commercial_direct_payment_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,gen_random_uuid(),
+  'test-recovery-balance-'||f.tenant_id::text,'bank_transfer',
+  (public.get_sellertray_commercial_settlement_state(f.tenant_id,(f.purchase->>'commercialOrderId')::uuid)->>'outstandingAmount')::numeric,
+  now(),'Synthetic balance payment for recovery assessment',jsonb_build_object('test',true),f.admin_user_id)
+from oa5_billing_runtime_fixture f;
+select extensions.ok((select r->>'reviewCode'='review_settled_purchase'
+  and (r#>>'{settlement,outstandingAmount}')::numeric=0
+  and (r->>'providerVerificationRequired')::boolean
+  and not (r->>'replacementAuthorized')::boolean
+  from oa5_billing_runtime_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),
+  'Fully settled purchase is not classified as unpaid even without completed setup');
 select * from extensions.finish();
 rollback;
