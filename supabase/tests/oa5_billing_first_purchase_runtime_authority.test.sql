@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(20);
+select extensions.plan(26);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -295,5 +295,41 @@ select extensions.ok(
   'Changing synthetic compatibility trial expiry does not fabricate commercial entitlement evidence'
 );
 
+-- C2 read-only assessment: no mutation or access grant is implied.
+select extensions.ok(
+  has_function_privilege('service_role','public.assess_sellertray_commercial_purchase_recovery_internal(uuid,uuid)','EXECUTE')
+  and not has_function_privilege('authenticated','public.assess_sellertray_commercial_purchase_recovery_internal(uuid,uuid)','EXECUTE')
+  and not has_function_privilege('anon','public.assess_sellertray_commercial_purchase_recovery_internal(uuid,uuid)','EXECUTE'),
+  'Recovery assessment is internal only');
+select extensions.ok((select r->>'reviewCode'='review_unpaid_purchase'
+  and r->>'cancellationAuthorized'='false' and r->>'replacementAuthorized'='false'
+  and r->>'requiresAuthorizedReview'='true' and r->>'runtimeCutoverActive'='false'
+  from oa5_billing_runtime_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),
+  'Unpaid initial purchase is classified for review, never authorized for cancellation');
+select extensions.throws_ok(
+  (select format('select public.assess_sellertray_commercial_purchase_recovery_internal(%L::uuid,%L::uuid)',gen_random_uuid(),purchase->>'commercialOrderId') from oa5_billing_runtime_fixture),
+  '22023','Commercial purchase not found for this Business','Order lookup is scoped to the supplied Business');
+select extensions.throws_ok(
+  'select public.assess_sellertray_commercial_purchase_recovery_internal(null,null)',
+  '22023','Business and commercial purchase are required','Missing recovery subject is rejected');
+select extensions.ok((select not public.orderdesk_subscription_can_write(f.tenant_id)
+  and not exists (select 1 from public.sellertray_commercial_entitlement_events e where e.tenant_id=f.tenant_id)
+  and (select count(*) from public.sellertray_commercial_orders o where o.tenant_id=f.tenant_id)=1
+  from oa5_billing_runtime_fixture f),'Recovery assessment preserves the original purchase and restricted runtime');
+-- Rollback-only synthetic payment evidence: exercise the real settlement
+-- authority, not a made-up assessment input or a hosted payment.
+select public.record_sellertray_commercial_direct_payment_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,gen_random_uuid(),
+  'test-recovery-'||f.tenant_id::text,'bank_transfer',100,now(),
+  'Synthetic partial payment for recovery assessment',jsonb_build_object('test',true),f.admin_user_id)
+from oa5_billing_runtime_fixture f;
+select extensions.ok((select r->>'reviewCode'='review_partial_payment'
+  and (r#>>'{settlement,totalConfirmedPaymentAmount}')::numeric=100
+  and (r#>>'{settlement,outstandingAmount}')::numeric>0
+  and r->>'replacementAuthorized'='false'
+  from oa5_billing_runtime_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),
+  'Partially paid purchase requires review and preserves actual settlement evidence');
 select * from extensions.finish();
 rollback;
