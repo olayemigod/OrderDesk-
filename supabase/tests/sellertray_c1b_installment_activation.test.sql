@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(15);
+select extensions.plan(18);
 
 create temp table sellertray_c1b_fixture (
   admin_user_id uuid not null,
@@ -196,6 +196,15 @@ select extensions.is(
 );
 
 
+-- Master Agreement acceptance is Business-wide, not purchase-specific consent.
+select extensions.ok((select r->>'reviewCode'='review_unpaid_purchase'
+  and r->>'hasConfirmedContractEvidence'='false'
+  and r->>'hasSetupEvidence'='false'
+  and r->>'cancellationAuthorized'='false'
+  from sellertray_c1b_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,f.commercial_order_id) r) q),
+  'Accepted Master Agreement alone is not purchase-specific recovery evidence');
+
 -- OA5: preceding setup proof is a real canonical native test-job fixture,
 -- not a claim in the old C1/OA2 readiness JSON. Historical authority is unchanged.
 insert into public.sellertray_registers(
@@ -234,6 +243,14 @@ select extensions.is(
   )->>'entitlementState','awaiting_qualifying_settlement'::text,
   'Master Agreement plus setup readiness still waits for confirmed payment'
 );
+
+select extensions.ok((select r->>'reviewCode'='review_contract_or_setup_history'
+  and r->>'hasSetupEvidence'='true'
+  and r->>'cancellationAuthorized'='false'
+  and r->>'replacementAuthorized'='false'
+  from sellertray_c1b_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,f.commercial_order_id) r) q),
+  'Actual setup readiness requires recovery review even before any checkout or payment');
 
 with reserved as (
   select f.*,public.reserve_sellertray_installment_checkout(
@@ -386,6 +403,15 @@ select extensions.ok(
   and not has_table_privilege('authenticated','public.sellertray_commercial_branch_setup_readiness','SELECT'),
   'Branch setup readiness stays behind service authority'
 );
+
+select extensions.ok((select r->>'reviewCode'='review_entitlement_history'
+  and r->>'hasEntitlementEvidence'='true'
+  and r->>'hasSetupEvidence'='true'
+  and r->>'replacementAuthorized'='false'
+  and (r#>>'{settlement,outstandingAmount}')::numeric=0
+  from sellertray_c1b_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,f.commercial_order_id) r) q),
+  'Real provisional and full entitlement events remain recovery evidence after settlement and replay');
 
 select * from extensions.finish();
 rollback;
