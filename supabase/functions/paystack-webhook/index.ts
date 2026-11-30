@@ -1,4 +1,5 @@
 import { paystackWebhookModeForProject, paystackWebhookDomainMatches } from './environment-guard.mjs';
+import { processInstallmentProviderEvent } from './installment-provider-event.mjs';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -68,6 +69,25 @@ Deno.serve(withObservability('paystack-webhook', async (request) => {
 
   try {
     const resolution = await resolveTenant(eventType, data);
+    if (eventType === 'charge.success' && resolution?.checkoutKind === 'installment') {
+      // Persist the verified callback identity before confirmation. A terminal
+      // checkout or failed reconciliation must remain visible and retryable.
+      const reference = resolution.checkoutReference;
+      if (!reference) throw new Error('Installment checkout reference is required');
+      await processInstallmentProviderEvent({
+        rest,
+        fingerprint,
+        tenantId: resolution.tenantId,
+        reference,
+        apply: async () => {
+          if (asString(data.reference) !== reference) {
+            throw new Error('Installment charge reference does not match the governed checkout');
+          }
+          await applyInstallmentPaymentSuccess(resolution.tenantId, reference, data, resolution, fingerprint);
+        },
+      });
+      return new Response('OK', { status: 200 });
+    }
     if (resolution) {
       await applyEvent(eventType, data, resolution, fingerprint);
     }
