@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(58);
+select extensions.plan(64);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -535,6 +535,35 @@ select extensions.throws_ok(
 select extensions.ok((select count(*)=1 from public.platform_admin_audit a join c2_cancel_fixture f on a.tenant_id=f.tenant_id
   where a.action='sellertray_commercial_purchase_cancelled' and a.detail->>'cancellationId'=f.cancellation->>'cancellationId'),
   'Cancellation emits exactly one Admin audit fact');
+
+-- Replacement requires explicit Owner intent and a current governed Order Form.
+-- The existing cancel review must not authorize a successor.
+select extensions.ok(
+  has_function_privilege('service_role','public.replace_sellertray_unpaid_commercial_purchase_internal(uuid,uuid,uuid,uuid,text,uuid[],text,uuid)','EXECUTE')
+  and not has_function_privilege('authenticated','public.replace_sellertray_unpaid_commercial_purchase_internal(uuid,uuid,uuid,uuid,text,uuid[],text,uuid)','EXECUTE')
+  and not has_function_privilege('service_role','public.execute_sellertray_unpaid_purchase_disposition_internal(uuid,uuid,uuid,uuid,text,uuid,text)','EXECUTE')
+  and not has_table_privilege('service_role','public.sellertray_commercial_purchase_replacements','INSERT'),
+  'Replacement is service-only and raw disposition/lineage writers are not exposed');
+select extensions.throws_ok(
+  (select format('select public.replace_sellertray_unpaid_commercial_purchase_internal(%L,%L,%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',review->>'reviewId',gen_random_uuid(),'business',array[branch_id],'Replace cancelled purchase',owner_user_id) from c2_cancel_fixture),
+  '42501','Commercial installment management capability required','Owner cannot execute replacement');
+select extensions.throws_ok(
+  (select format('select public.replace_sellertray_unpaid_commercial_purchase_internal(%L,%L,%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',review->>'reviewId',gen_random_uuid(),'business',array[branch_id],'Replace cancelled purchase',admin_user_id) from c2_cancel_fixture),
+  '23514','Current Owner replacement request is required','Cancellation intent is not replacement intent');
+alter table c2_cancel_fixture add column replace_request jsonb;
+alter table c2_cancel_fixture add column replace_review jsonb;
+update c2_cancel_fixture f set replace_request=public.request_sellertray_commercial_purchase_recovery_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,gen_random_uuid(),'replace','Replace cancelled purchase',f.owner_user_id);
+update c2_cancel_fixture f set replace_review=public.review_sellertray_commercial_purchase_recovery_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.replace_request->>'requestId')::uuid,gen_random_uuid(),
+  'unpaid_candidate','Review replacement request',f.replace_request->'assessmentAtRequest',f.admin_user_id);
+select extensions.throws_ok(
+  (select format('select public.replace_sellertray_unpaid_commercial_purchase_internal(%L,%L,%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',replace_review->>'reviewId',gen_random_uuid(),'business',array[gen_random_uuid()],'Replace cancelled purchase',admin_user_id) from c2_cancel_fixture),
+  '23514','Replacement requires an active plan and active Branches belonging to this Business','Replacement cannot select another or missing Branch');
+select extensions.ok((select count(*)=1 from public.sellertray_commercial_orders o join c2_cancel_fixture f on o.tenant_id=f.tenant_id),
+  'Rejected replacement creates no competing order');
+select extensions.ok((select not public.orderdesk_subscription_can_write(tenant_id) from c2_cancel_fixture),
+  'Recovery intent does not restore runtime access');
 
 select * from extensions.finish();
 rollback;
