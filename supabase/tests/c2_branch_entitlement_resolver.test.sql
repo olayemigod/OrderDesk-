@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(34);
+select extensions.plan(39);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -297,5 +297,30 @@ select extensions.ok((select (s->>'entitledBranchCount')::integer=1
   from c2_branch_resolver_fixture f
   cross join lateral (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,'2026-10-15T00:00:00Z') s) r),
   'Aggregate counts actual full access rather than active lifecycle labels');
+-- Exercise actual JWT identities rather than relying on a postgres session bypass.
+-- Existing synthetic actor is not a merchant member yet.
+select set_config('request.jwt.claim.role','authenticated',true);
+select set_config('request.jwt.claim.sub',actor_user_id::text,true) from c2_branch_resolver_fixture;
+select extensions.throws_ok(
+  (select format('select public.resolve_sellertray_branch_entitlement(%L::uuid,%L::uuid,%L::timestamptz)',tenant_id,branch_b_id,'2026-10-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '42501','SellerTray Branch read access required','Authenticated nonmember cannot resolve Branch access');
+select extensions.throws_ok(
+  (select format('select public.get_sellertray_business_branch_subscription_summary(%L::uuid,%L::timestamptz)',tenant_id,'2026-10-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '42501','Branch subscription summary requires an Owner or Manager','Missing membership fails closed on aggregate reads');
+select set_config('request.jwt.claim.role','service_role',true);
+insert into public.tenant_members(tenant_id,user_id,role)
+select tenant_id,actor_user_id,'staff' from c2_branch_resolver_fixture;
+select set_config('request.jwt.claim.role','authenticated',true);
+select extensions.throws_ok(
+  (select format('select public.get_sellertray_business_branch_subscription_summary(%L::uuid,%L::timestamptz)',tenant_id,'2026-10-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '42501','Branch subscription summary requires an Owner or Manager','Cashier cannot read Business commercial aggregate');
+select extensions.throws_ok(
+  (select format('select public.resolve_sellertray_branch_entitlement(%L::uuid,%L::uuid,%L::timestamptz)',tenant_id,branch_b_id,'2026-10-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '42501','SellerTray Branch read access required','Cashier without Branch assignment cannot resolve nondefault Branch');
+select set_config('request.jwt.claim.role','service_role',true);
+update public.tenant_members m set role='owner' from c2_branch_resolver_fixture f where m.tenant_id=f.tenant_id and m.user_id=f.actor_user_id;
+select set_config('request.jwt.claim.role','authenticated',true);
+select extensions.ok((select (public.get_sellertray_business_branch_subscription_summary(tenant_id,'2026-10-15T00:00:00Z')->>'branchCount')::integer=3
+  from c2_branch_resolver_fixture),'Owner can read the Business aggregate under authenticated authority');
 select * from extensions.finish();
 rollback;
