@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(27);
+select extensions.plan(34);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -272,5 +272,30 @@ select extensions.ok(
   'Exact full-term end fails closed despite a writable legacy compatibility row'
 );
 
+-- Explanation is derived from the same C2 authority, not from the legacy flag.
+select extensions.ok((select a_oct15->>'accessProjectionVersion'='1'
+  and a_oct15 ? 'accessReasonCode' and a_oct15->'accessReasonCode'='null'::jsonb
+  from c2_branch_resolver_fixture),'Full entitlement has a versioned projection without a denial reason');
+select extensions.ok((select d_oct15->>'accessReasonCode'='subscription_missing'
+  and d_oct15->>'accessMode'='unresolved' from c2_branch_resolver_fixture),
+  'Missing Branch term is explicitly unresolved despite writable legacy compatibility');
+select extensions.ok((select a_inactive->>'accessReasonCode'='branch_inactive'
+  and a_inactive->>'effectiveStatus'='active' from c2_branch_resolver_fixture),
+  'Inactive Branch reason is independent of recorded subscription lifecycle');
+select extensions.ok((select a_suspended->>'accessReasonCode'='subscription_suspended'
+  from c2_branch_resolver_fixture),'Suspension exposes stable reason');
+select extensions.ok((select b_oct05->>'accessReasonCode'='subscription_expired'
+  from c2_branch_resolver_fixture),'Historical provisional lapse exposes expiry reason');
+select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_b_id,'2026-09-15T00:00:00Z')->>'accessReasonCode'='subscription_pending'
+  from c2_branch_resolver_fixture),'Pending Branch has an explicit preparation reason');
+-- Suspended Branch A has an active historical term before suspension, but a
+-- currently inactive Branch must never inflate the aggregate entitlement count.
+update public.branches b set is_active=false from c2_branch_resolver_fixture f where b.id=f.branch_a_id;
+select extensions.ok((select (s->>'entitledBranchCount')::integer=1
+  and (s->>'c2SubscriptionCount')::integer=2
+  and s->>'nearestRenewalAt'='2026-10-20T00:00:00+00:00'
+  from c2_branch_resolver_fixture f
+  cross join lateral (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,'2026-10-15T00:00:00Z') s) r),
+  'Aggregate counts actual full access rather than active lifecycle labels');
 select * from extensions.finish();
 rollback;
