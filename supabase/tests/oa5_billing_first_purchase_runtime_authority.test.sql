@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(90);
+select extensions.plan(95);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -724,6 +724,38 @@ select extensions.ok((select (public.get_sellertray_commercial_settlement_state(
   (f.purchase->>'commercialOrderId')::uuid)->>'totalConfirmedPaymentAmount')::numeric=0
   and not public.orderdesk_subscription_can_write(f.tenant_id) from c2_replace_fixture f),
   'Unmatched callback cannot settle a replaced order or activate runtime');
+
+select extensions.ok((select r#>>'{commercialOrder,id}'=f.replacement->>'commercialOrderId'
+  and r#>>'{purchaseRecovery,originalOrderId}'=f.purchase->>'commercialOrderId'
+  and r#>>'{purchaseRecovery,purchaseDisposition}'='open'
+  and (r#>>'{settlement,outstandingAmount}')::numeric>0
+  from c2_replace_fixture f cross join lateral (select public.get_sellertray_onboarding_state_core(f.tenant_id) r) q),
+  'Onboarding follows exact replacement lineage and its current unpaid obligation');
+select extensions.ok((select r#>>'{commercialOrder,id}'=f.purchase->>'commercialOrderId'
+  and r#>>'{nextAction,code}'='review_purchase_recovery'
+  and r#>>'{nextAction,surface}'='merchant_web'
+  and (r#>>'{settlement,outstandingAmount}')::numeric=0
+  and (r#>>'{settlement,historicalOutstandingAmount}')::numeric>0
+  and r#>>'{settlement,fullySettled}'='false'
+  and not public.orderdesk_subscription_can_write(f.tenant_id)
+  from c2_cancel_fixture f cross join lateral (select public.get_sellertray_onboarding_state_core(f.tenant_id) r) q),
+  'Cancelled-only onboarding retains history and routes to recovery without paid or active status');
+select extensions.ok(position('review_purchase_recovery' in pg_get_functiondef(
+  'public.get_sellertray_merchant_web_handoff_target(uuid)'::regprocedure))>0,
+  'Existing Mobile handoff routes recovery to Merchant Billing');
+select extensions.ok((select not exists(
+  select 1 from jsonb_array_elements(public.platform_admin_commercial_installment_portfolio(f.admin_user_id,o.order_reference,'open',null,null,20)->'items') j
+  where j->>'commercialOrderId'=o.id::text)
+  from c2_replace_fixture f join public.sellertray_commercial_orders o on o.tenant_id=f.tenant_id and o.id=(f.purchase->>'commercialOrderId')::uuid),
+  'Replaced obligation is excluded before collection queue pagination');
+select extensions.ok((select exists(
+  select 1 from jsonb_array_elements(public.platform_admin_commercial_installment_portfolio(f.admin_user_id,o.order_reference,'all',null,null,20)->'items') j
+  where j->>'commercialOrderId'=o.id::text and j->>'portfolioState'='replaced'
+    and (j->>'outstandingAmount')::numeric=0
+    and (j->>'historicalOutstandingAmount')::numeric>0
+    and j->>'nextSequenceNo' is null)
+  from c2_replace_fixture f join public.sellertray_commercial_orders o on o.tenant_id=f.tenant_id and o.id=(f.purchase->>'commercialOrderId')::uuid),
+  'All portfolio retains replaced purchase and historic amount without collectible obligation');
 
 select * from extensions.finish();
 rollback;
