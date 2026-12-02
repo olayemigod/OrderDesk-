@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(78);
+select extensions.plan(84);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -669,5 +669,32 @@ select extensions.ok((select r#>>'{purchaseRecovery,purchaseDisposition}'='open'
 select extensions.ok(not has_table_privilege('service_role','public.sellertray_commercial_purchase_cancellations','INSERT'),
   'Service role cannot directly insert cancellation facts outside governed commands');
 
+select extensions.ok((select r#>>'{request,requestedAction}'='replace'
+  and r#>>'{review,outcome}'='unpaid_candidate' and r->>'purchaseDisposition'='replaced'
+  and not (r ? 'currentAssessment') and not (r->'review' ? 'reason')
+  and not (r->'review' ? 'assessmentAtReview') and r->>'canRequestRecovery'='false'
+  from c2_replace_fixture f cross join lateral (select public.get_sellertray_commercial_recovery_status_internal(
+    f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,f.owner_user_id,false) r) q),
+  'Owner sees latest request and outcome but not internal review evidence');
+select extensions.ok((select r->>'canRequestRecovery'='true' and r->>'purchaseDisposition'='open'
+  from c2_replace_fixture f cross join lateral (select public.get_sellertray_commercial_recovery_status_internal(
+    f.tenant_id,(f.replacement->>'commercialOrderId')::uuid,f.owner_user_id,false) r) q),
+  'Successor remains available for Owner recovery requests');
+select extensions.ok((select r ? 'currentAssessment' and r#>>'{review,reason}'='Reviewed replacement request'
+  and r->>'cancellationAuthorized'='false'
+  from c2_replace_fixture f cross join lateral (select public.get_sellertray_commercial_recovery_status_internal(
+    f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,f.admin_user_id,true) r) q),
+  'Scoped ProcessEdge review status includes current evidence without authorizing execution');
+select extensions.throws_ok(
+  (select format('select public.get_sellertray_commercial_recovery_status_internal(%L,%L,%L,true)',
+    tenant_id,purchase->>'commercialOrderId',owner_user_id) from c2_replace_fixture),
+  '42501','Commercial installment management capability required','Merchant cannot impersonate ProcessEdge review');
+select extensions.throws_ok(
+  (select format('select public.get_sellertray_commercial_recovery_status_internal(%L,%L,%L,false)',
+    tenant_id,purchase->>'commercialOrderId',gen_random_uuid()) from c2_replace_fixture),
+  '42501','Merchant billing access requires an Owner or Manager','Unrelated user cannot inspect recovery');
+select extensions.ok(not has_function_privilege('authenticated','public.get_sellertray_commercial_recovery_status_internal(uuid,uuid,uuid,boolean)','EXECUTE')
+  and not has_function_privilege('anon','public.get_sellertray_commercial_recovery_status_internal(uuid,uuid,uuid,boolean)','EXECUTE'),
+  'Status query requires trusted transport');
 select * from extensions.finish();
 rollback;
