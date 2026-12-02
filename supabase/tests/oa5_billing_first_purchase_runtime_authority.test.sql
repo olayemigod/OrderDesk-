@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(64);
+select extensions.plan(78);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -564,6 +564,110 @@ select extensions.ok((select count(*)=1 from public.sellertray_commercial_orders
   'Rejected replacement creates no competing order');
 select extensions.ok((select not public.orderdesk_subscription_can_write(tenant_id) from c2_cancel_fixture),
   'Recovery intent does not restore runtime access');
+
+-- Fresh synthetic replacement, never a real hosted merchant.
+create temp table c2_replace_fixture as select admin_user_id,owner_user_id,agreement_version_id,
+  gen_random_uuid() as tenant_id,null::uuid as branch_id,
+  gen_random_uuid() as command_id,null::jsonb as purchase,null::jsonb as request,
+  null::jsonb as review,null::jsonb as cancellation
+from oa5_billing_runtime_fixture;
+insert into public.tenants(id,name,slug,merchant_code,subscription_status)
+select tenant_id,'C2 Replacement QA','c2-replace-'||substr(tenant_id::text,1,8),'C2Y','trial' from c2_replace_fixture;
+insert into public.tenant_members(tenant_id,user_id,role)
+select tenant_id,owner_user_id,'owner' from c2_replace_fixture;
+update c2_replace_fixture f set branch_id=b.id from public.branches b where b.tenant_id=f.tenant_id and b.is_default;
+update public.tenant_subscriptions s set status='trial',current_period_start=null,current_period_end=null,grace_ends_at=null
+from c2_replace_fixture f where s.tenant_id=f.tenant_id;
+select public.accept_sellertray_master_agreement(f.tenant_id,f.agreement_version_id,'QA Owner',
+  '{"channel":"merchant_web","authority_confirmed":true}'::jsonb,gen_random_uuid(),f.owner_user_id) from c2_replace_fixture f;
+update c2_replace_fixture f set purchase=public.create_sellertray_initial_installment_purchase_merchant(
+  f.tenant_id,'business','NGN',array[f.branch_id],'two_installment_70_30',gen_random_uuid(),f.owner_user_id);
+update c2_replace_fixture f set request=public.request_sellertray_commercial_purchase_recovery_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,gen_random_uuid(),'replace','Replace unpaid purchase',f.owner_user_id);
+update c2_replace_fixture f set review=public.review_sellertray_commercial_purchase_recovery_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.request->>'requestId')::uuid,gen_random_uuid(),
+  'unpaid_candidate','Reviewed replacement request',f.request->'assessmentAtRequest',f.admin_user_id);
+
+insert into public.sellertray_commercial_agreement_template_versions(
+  agreement_family,version_code,title,content_body,content_sha256,
+  effective_from,published_by_user_id,publication_scope,
+  production_authorized_at,production_authorized_by_user_id,production_authorization_reason
+)
+select 'installment_agreement','c2-replace-qa-'||left(tenant_id::text,8),
+  'Replacement QA Order Form','SellerTray replacement QA Order Form',repeat('0',64),
+  now()-interval '1 minute',admin_user_id,'production',now()-interval '30 seconds',
+  admin_user_id,'Rollback-only pgTAP Order Form authority'
+from c2_replace_fixture;
+
+-- Inject failure at the final lineage insert, AFTER cancellation, new order
+-- and contract issuance. The whole command must roll back.
+create function pg_temp.reject_replacement_lineage() returns trigger language plpgsql as $
+begin
+  raise exception 'Synthetic late replacement failure' using errcode='P0001';
+end;
+$;
+create trigger qa_reject_replacement_lineage before insert on public.sellertray_commercial_purchase_replacements
+for each row execute function pg_temp.reject_replacement_lineage();
+select extensions.throws_ok(
+  (select format('select public.replace_sellertray_unpaid_commercial_purchase_internal(%L,%L,%L,%L,%L,%L,%L,%L)',
+    tenant_id,purchase->>'commercialOrderId',review->>'reviewId',command_id,'business',array[branch_id],'Replace unpaid purchase',admin_user_id) from c2_replace_fixture),
+  'P0001','Synthetic late replacement failure','Failure after new legal and financial facts rolls back the whole replacement');
+drop trigger qa_reject_replacement_lineage on public.sellertray_commercial_purchase_replacements;
+select extensions.ok((select not exists(select 1 from public.sellertray_commercial_purchase_cancellations c where c.tenant_id=f.tenant_id)
+  and (select count(*) from public.sellertray_commercial_orders o where o.tenant_id=f.tenant_id)=1
+  and not exists(select 1 from public.sellertray_commercial_purchase_replacements l where l.tenant_id=f.tenant_id)
+  from c2_replace_fixture f),'Failed replacement leaves original purchase open without duplicate order or cancellation');
+alter table c2_replace_fixture add column replacement jsonb;
+update c2_replace_fixture f set replacement=public.replace_sellertray_unpaid_commercial_purchase_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.review->>'reviewId')::uuid,
+  f.command_id,'business',array[f.branch_id],'Replace unpaid purchase',f.admin_user_id);
+select extensions.ok((select replacement->>'idempotentReplay'='false'
+  and replacement->>'commercialOrderId'<>purchase->>'commercialOrderId'
+  and replacement->>'requiresOrderFormConfirmation'='true'
+  and not public.orderdesk_subscription_can_write(tenant_id)
+  from c2_replace_fixture),'Replacement executes atomically without granting runtime access');
+select extensions.ok((select count(*)=2 from public.sellertray_commercial_orders o join c2_replace_fixture f on o.tenant_id=f.tenant_id),
+  'Original and successor are both retained');
+select extensions.ok((select count(*)=1 from public.sellertray_commercial_purchase_replacements l join c2_replace_fixture f on l.tenant_id=f.tenant_id
+  where l.original_order_id=(f.purchase->>'commercialOrderId')::uuid and l.replacement_order_id=(f.replacement->>'commercialOrderId')::uuid),
+  'Lineage permanently identifies the exact predecessor and successor');
+select extensions.ok((select count(*)=1 from public.sellertray_commercial_order_forms o join c2_replace_fixture f
+  on o.tenant_id=f.tenant_id and o.commercial_order_id=(f.replacement->>'commercialOrderId')::uuid
+  where not exists(select 1 from public.sellertray_order_form_confirmations c where c.tenant_id=o.tenant_id and c.order_form_id=o.id)),
+  'Successor receives a fresh unconfirmed Order Form');
+select extensions.throws_ok(
+  (select format('select public.reserve_sellertray_installment_checkout(%L,%L,%L,%L,%L)',f.tenant_id,s.id,gen_random_uuid(),f.owner_user_id,'qa@example.com')
+   from c2_replace_fixture f join public.sellertray_commercial_installment_obligations o on o.tenant_id=f.tenant_id and o.commercial_order_id=(f.replacement->>'commercialOrderId')::uuid
+   join public.sellertray_commercial_installment_schedule s on s.tenant_id=o.tenant_id and s.installment_obligation_id=o.id and s.sequence_no=1),
+  '23514','Review and confirm this SellerTray Order Form before payment','Replacement cannot reach payment before fresh confirmation');
+select extensions.throws_ok(
+  (select format('select public.reserve_sellertray_installment_checkout(%L,%L,%L,%L,%L)',f.tenant_id,s.id,gen_random_uuid(),f.owner_user_id,'qa@example.com')
+   from c2_replace_fixture f join public.sellertray_commercial_installment_obligations o on o.tenant_id=f.tenant_id and o.commercial_order_id=(f.purchase->>'commercialOrderId')::uuid
+   join public.sellertray_commercial_installment_schedule s on s.tenant_id=o.tenant_id and s.installment_obligation_id=o.id and s.sequence_no=1),
+  '23514','This SellerTray purchase has been cancelled or replaced and cannot be paid','Old checkout command receives explicit cancellation denial');
+select extensions.ok((select r->>'idempotentReplay'='true' and r->>'replacementId'=f.replacement->>'replacementId'
+  from c2_replace_fixture f cross join lateral (select public.replace_sellertray_unpaid_commercial_purchase_internal(
+    f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.review->>'reviewId')::uuid,f.command_id,'business',array[f.branch_id],'Replace unpaid purchase',f.admin_user_id) r) q),
+  'Exact replacement replay returns original lineage');
+select extensions.throws_ok(
+  (select format('select public.replace_sellertray_unpaid_commercial_purchase_internal(%L,%L,%L,%L,%L,%L,%L,%L)',
+    tenant_id,purchase->>'commercialOrderId',review->>'reviewId',gen_random_uuid(),'business',array[branch_id],'Replace unpaid purchase',admin_user_id) from c2_replace_fixture),
+  '23514','Commercial purchase already has a replacement','Different command cannot create a second successor');
+select extensions.ok((select count(*)=1 from public.platform_admin_audit a join c2_replace_fixture f on a.tenant_id=f.tenant_id
+  where a.action='sellertray_commercial_purchase_replaced'),'Exactly one replacement audit fact after replay');
+select extensions.ok((select r#>>'{purchaseRecovery,purchaseDisposition}'='replaced'
+  and r#>>'{purchaseRecovery,replacementOrderId}'=f.replacement->>'commercialOrderId'
+  and (r#>>'{purchaseRecovery,collectibleOutstandingAmount}')::numeric=0
+  and (r#>>'{settlement,outstandingAmount}')::numeric>0
+  from c2_replace_fixture f cross join lateral (select public.get_sellertray_commercial_settlement_detail_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid) r) q),'Shared commercial detail separates collectible amount from historical replaced obligation');
+select extensions.ok((select r#>>'{purchaseRecovery,purchaseDisposition}'='open'
+  and r#>>'{purchaseRecovery,originalOrderId}'=f.purchase->>'commercialOrderId'
+  and (r#>>'{purchaseRecovery,collectibleOutstandingAmount}')::numeric>0
+  from c2_replace_fixture f cross join lateral (select public.get_sellertray_commercial_settlement_detail_internal(
+  f.tenant_id,(f.replacement->>'commercialOrderId')::uuid) r) q),'Successor detail retains payable amount and original purchase reference');
+select extensions.ok(not has_table_privilege('service_role','public.sellertray_commercial_purchase_cancellations','INSERT'),
+  'Service role cannot directly insert cancellation facts outside governed commands');
 
 select * from extensions.finish();
 rollback;
