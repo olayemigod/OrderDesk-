@@ -105,7 +105,7 @@ begin
            when c.id is not null then 'cancelled' else 'open' end purchase_disposition,
       l.replacement_order_id,
       t.name merchant_name,$patch$);
-  v_anchor:=$anchor$    join public.tenants t on t.id=io.tenant_id$anchor$;
+  v_anchor:=$anchor$    join (select * from public.tenants where retired_at is null) t on t.id=io.tenant_id$anchor$;
   if position(v_anchor in v_source)=0 then raise exception 'Installment portfolio tenant join changed' using errcode='23514'; end if;
   v_source:=replace(v_source,v_anchor,v_anchor||$patch$
     left join public.sellertray_commercial_purchase_cancellations c
