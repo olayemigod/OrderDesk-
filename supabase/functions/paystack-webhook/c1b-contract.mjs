@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 const source = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
 
 const required = [
+  'await processInstallmentProviderEvent({',
+  'await applyInstallmentPaymentSuccess(resolution.tenantId, reference, data, resolution, fingerprint)',
   'providerPaidAt(data)',
   'Verified provider payment time is required for installment confirmation',
   "p_provider_event_fingerprint: fingerprint",

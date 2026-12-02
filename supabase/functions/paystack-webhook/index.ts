@@ -1,4 +1,5 @@
 import { paystackWebhookModeForProject, paystackWebhookDomainMatches } from './environment-guard.mjs';
+import { processInstallmentProviderEvent } from './installment-provider-event.mjs';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -68,6 +69,41 @@ Deno.serve(withObservability('paystack-webhook', async (request) => {
 
   try {
     const resolution = await resolveTenant(eventType, data);
+    if (eventType === 'charge.success' && (!resolution || resolution.checkoutKind === 'installment')) {
+      // Keep monetary observations independent of settlement. An unmatched
+      // callback remains unattributed, even if its payload contains metadata.
+      const amount = toNumber(data.amount);
+      const currency = asString(data.currency)?.toUpperCase() ?? null;
+      const reference = asString(data.reference) ?? nestedString(data, ['transaction', 'reference']);
+      const transactionReference = providerTransactionRef(data);
+      await rpc<JsonRecord>('record_sellertray_provider_charge_observation_internal', {
+        p_event_fingerprint: fingerprint,
+        p_provider_reference: reference && reference.length <= 200 ? reference : null,
+        p_provider_transaction_reference: transactionReference && transactionReference.length <= 200 ? transactionReference : null,
+        p_amount_subunit: amount !== null && Number.isSafeInteger(amount) && amount > 0 ? amount : null,
+        p_currency: currency && /^[A-Z]{3}$/.test(currency) ? currency : null,
+        p_provider_paid_at: providerPaidAt(data),
+      });
+    }
+    if (eventType === 'charge.success' && resolution?.checkoutKind === 'installment') {
+      // Persist the verified callback identity before confirmation. A terminal
+      // checkout or failed reconciliation must remain visible and retryable.
+      const reference = resolution.checkoutReference;
+      if (!reference) throw new Error('Installment checkout reference is required');
+      await processInstallmentProviderEvent({
+        rest,
+        fingerprint,
+        tenantId: resolution.tenantId,
+        reference,
+        apply: async () => {
+          if (asString(data.reference) !== reference) {
+            throw new Error('Installment charge reference does not match the governed checkout');
+          }
+          await applyInstallmentPaymentSuccess(resolution.tenantId, reference, data, resolution, fingerprint);
+        },
+      });
+      return new Response('OK', { status: 200 });
+    }
     if (resolution) {
       await applyEvent(eventType, data, resolution, fingerprint);
     }

@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(6);
+select extensions.plan(7);
 
 create temp table c1b_checkout_fixture (
   admin_user_id uuid not null,
@@ -154,5 +154,13 @@ select extensions.ok(
   'missing Master Agreement acceptance blocks service delivery/activation without blocking payment'
 ) from c1b_checkout_fixture;
 
+select extensions.ok((select r->>'reviewCode'='verify_provider_payment_history'
+  and (r->>'linkedCheckoutCount')::integer=1
+  and (r->>'unlinkedCheckoutCount')::integer=0
+  and (r->>'providerVerificationRequired')::boolean
+  and not (r->>'cancellationAuthorized')::boolean
+  from c1b_checkout_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,f.order_id) r) q),
+  'Actual governed checkout reservation blocks unpaid-only recovery classification');
 select * from extensions.finish();
 rollback;

@@ -30,6 +30,41 @@ Deno.serve(async (request) => {
   try { body = JSON.parse(bodyRead.text) as JsonRecord; }
   catch { return json({ error: 'Invalid JSON' }, 400); }
 
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'Invalid request' }, 400);
+  // Existing verified identity and AAL2 gate above applies to both recovery actions.
+  if (body.action === 'recovery_status' || body.action === 'review_recovery') {
+    const tenantId = cleanUuid(body.tenantId);
+    const orderId = cleanUuid(body.commercialOrderId);
+    if (!tenantId || !orderId) return json({ error: 'Business and commercial purchase are required' }, 400);
+    const subject = { p_tenant_id: tenantId, p_commercial_order_id: orderId, p_actor_user_id: identity.userId };
+    try {
+      if (body.action === 'recovery_status') {
+        const recovery = await rpc<JsonRecord>('get_sellertray_commercial_recovery_status_internal', { ...subject, p_admin: true });
+        return json({ ok: true, recovery });
+      }
+      const requestId = cleanUuid(body.requestId);
+      const commandId = cleanUuid(body.commandId);
+      const outcome = cleanEnum(body.outcome, ['declined', 'further_review_required', 'unpaid_candidate']);
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+      const assessment = body.expectedAssessment;
+      if (!requestId || !commandId || !outcome || reason.length < 6 || reason.length > 1000 ||
+          !assessment || typeof assessment !== 'object' || Array.isArray(assessment)) {
+        return json({ error: 'Recovery request, review outcome, current assessment and reason are required' }, 400);
+      }
+      const review = await rpc<JsonRecord>('review_sellertray_commercial_purchase_recovery_internal', {
+        ...subject, p_request_id: requestId, p_command_id: commandId, p_outcome: outcome,
+        p_reason: reason, p_expected_assessment: assessment,
+      });
+      return json({ ok: true, review });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Commercial installment management capability required') return json({ error: message }, 403);
+      if (/^(Commercial recovery evidence changed; refresh the assessment before reviewing|Commercial purchase requires further evidence review|Recovery review command id already belongs to different facts)$/.test(message)) return json({ error: message }, 409);
+      if (/^(Commercial purchase not found for this Business|Recovery request not found for this purchase)$/.test(message)) return json({ error: 'Commercial recovery subject not found' }, 404);
+      return json({ error: 'Unable to process SellerTray purchase recovery' }, 400);
+    }
+  }
+
   const action = cleanAction(body.action);
   if (!action) return json({ error: 'Unsupported commercial portfolio action' }, 400);
 
