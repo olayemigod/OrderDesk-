@@ -179,7 +179,8 @@ for (const permission of requiredBlockedAndroidPermissions) {
 }
 requireValue(app.android?.versionCode === 19, 'Android versionCode must be 19 for the merchant-reference QA line');
 requireValue(app.ios?.bundleIdentifier === 'ng.processedge.sellertray', 'iOS bundle ID must match SellerTray identity');
-requireValue(pkg.dependencies?.['expo-notifications'] === '~58.1.10', 'SellerTray mobile must pin expo-notifications for native push');
+requireValue(pkg.dependencies?.['expo-notifications'] === '~58.1.11', 'SellerTray mobile must pin the reviewed Expo SDK 58 notifications dependency for native push');
+requireValue(lock.packages?.['']?.dependencies?.['expo-notifications'] === '~58.1.11' && lock.packages?.['node_modules/expo-notifications']?.version === '58.1.11', 'SellerTray mobile must lock the reviewed expo-notifications 58.1.11 package');
 requireValue(pkg.dependencies?.['expo-constants'] === '~58.0.16', 'SellerTray mobile must pin expo-constants for Expo push project identity');
 requireValue(
   (app.plugins ?? []).some((plugin) => Array.isArray(plugin) ? plugin[0] === 'expo-notifications' : plugin === 'expo-notifications'),
