@@ -601,11 +601,11 @@ from c2_replace_fixture;
 
 -- Inject failure at the final lineage insert, AFTER cancellation, new order
 -- and contract issuance. The whole command must roll back.
-create function pg_temp.reject_replacement_lineage() returns trigger language plpgsql as $
+create function pg_temp.reject_replacement_lineage() returns trigger language plpgsql as $qa_failure$
 begin
   raise exception 'Synthetic late replacement failure' using errcode='P0001';
 end;
-$;
+$qa_failure$;
 create trigger qa_reject_replacement_lineage before insert on public.sellertray_commercial_purchase_replacements
 for each row execute function pg_temp.reject_replacement_lineage();
 select extensions.throws_ok(
