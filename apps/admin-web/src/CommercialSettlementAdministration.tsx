@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import MerchantSelector from './MerchantSelector';
+import PurchaseRecoveryReview from './PurchaseRecoveryReview';
 import { invokeJson } from './supabase';
 
 type CapabilitySet = { canAdjust: boolean; canConfirmDirectPayment: boolean; canManageInstallments: boolean };
@@ -45,6 +46,10 @@ type SettlementOrder = {
   billingCycle: string | null;
   installmentObligationId: string | null;
   settlement: Settlement;
+  recoveryAvailable: boolean;
+  purchaseDisposition: string;
+  collectibleOutstandingAmount: number;
+  replacementOrderId: string | null;
   currentInstallmentPolicy: Record<string, unknown> | null;
   contractSnapshot: Record<string, unknown> | null;
   adjustments: History[];
@@ -128,7 +133,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
   }
 
   async function recordAdjustment() {
-    if (!tenantId || !selectedOrder || saving) return;
+    if (!tenantId || !selectedOrder || selectedOrder.purchaseDisposition !== 'open' || saving) return;
     const discountValue = positiveValue(adjustment.value);
     const reason = adjustment.reason.trim();
     if (discountValue === null) return setError('Enter a positive discount value.');
@@ -150,7 +155,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
   }
 
   async function recordDirectPayment() {
-    if (!tenantId || !selectedOrder || saving) return;
+    if (!tenantId || !selectedOrder || selectedOrder.purchaseDisposition !== 'open' || saving) return;
     const amount = positiveNumber(directPayment.amount);
     const paidAt = isoFromLocal(directPayment.paidAt);
     const reason = directPayment.reason.trim();
@@ -182,6 +187,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
     const reason = policy.reason.trim();
     if (!effectiveFrom || (policy.effectiveUntil && !effectiveUntil)) return setError('Enter a valid installment-policy effective period.');
     if (reason.length < 6) return setError('Enter an installment-policy reason of at least 6 characters.');
+    if (policy.scopeKind === 'commercial_order' && selectedOrder?.purchaseDisposition !== 'open') return setError('Choose an open commercial order for the override.');
     if (policy.scopeKind === 'commercial_order' && !selectedOrder) return setError('Choose a commercial order for the order-specific override.');
     if (policy.enabled && !policy.templateId) return setError('Choose a governed installment template.');
     setSaving('installment-policy'); setError(null); setMessage(null);
@@ -223,8 +229,8 @@ export default function CommercialSettlementAdministration({ session, initialTen
         {!center.orders.length ? <div className="workspace-empty"><strong>No commercial orders</strong><p>Create the initial commercial purchase under Commercial Orders first.</p></div> : <div className="workspace-tenant-list">
           {center.orders.map((order) => <button type="button" key={order.commercialOrderId} className={selectedOrder?.commercialOrderId === order.commercialOrderId ? 'workspace-tenant-row selected' : 'workspace-tenant-row'} onClick={() => { setSelectedOrderId(order.commercialOrderId); setTab('overview'); }}>
             <span><strong>{order.orderReference || shortId(order.commercialOrderId)}</strong><small>{formatDate(order.orderedAt)} · {order.planCode ?? 'Commercial order'}</small></span>
-            <span className="workspace-status-pill neutral">{money(order.settlement.outstandingAmount, order.currency)} due</span>
-            <span className={`workspace-status-pill ${order.settlement.settlementStatus === 'settled' ? 'good' : order.settlement.settlementStatus === 'partially_settled' ? 'warn' : 'neutral'}`}>{friendly(order.settlement.settlementStatus)}</span>
+            <span className="workspace-status-pill neutral">{money(order.collectibleOutstandingAmount, order.currency)} due</span>
+            <span className={`workspace-status-pill ${order.settlement.settlementStatus === 'settled' ? 'good' : order.settlement.settlementStatus === 'partially_settled' ? 'warn' : 'neutral'}`}>{friendly(order.purchaseDisposition !== 'open' ? order.purchaseDisposition : order.settlement.settlementStatus)}</span>
           </button>)}
         </div>}
       </section>
@@ -232,18 +238,21 @@ export default function CommercialSettlementAdministration({ session, initialTen
       {selectedOrder ? <>
         <WorkspaceTabs value={tab} onChange={setTab} />
         {tab === 'overview' ? <section className="workspace-card">
-          <div className="workspace-card-heading"><div><p className="workspace-eyebrow">{selectedOrder.orderReference || 'Commercial order'}</p><h2>Authoritative balance</h2><p className="workspace-muted">Settlement remains server-calculated from immutable order value, approved adjustments and confirmed payment facts.</p></div><span className={`workspace-status-pill ${selectedOrder.settlement.settlementStatus === 'settled' ? 'good' : 'warn'}`}>{friendly(selectedOrder.settlement.settlementStatus)}</span></div>
+          <div className="workspace-card-heading"><div><p className="workspace-eyebrow">{selectedOrder.orderReference || 'Commercial order'}</p><h2>Authoritative balance</h2><p className="workspace-muted">Settlement remains server-calculated from immutable order value, approved adjustments and confirmed payment facts.</p></div><span className={`workspace-status-pill ${selectedOrder.settlement.settlementStatus === 'settled' ? 'good' : 'warn'}`}>{friendly(selectedOrder.purchaseDisposition !== 'open' ? selectedOrder.purchaseDisposition : selectedOrder.settlement.settlementStatus)}</span></div>
           <div className="workspace-stat-grid">
             <Stat label="Gross order" value={money(selectedOrder.settlement.grossAmount || selectedOrder.grossAmount, selectedOrder.currency)} />
             <Stat label="Approved discounts" value={money(selectedOrder.settlement.approvedAdjustmentAmount, selectedOrder.currency)} />
             <Stat label="Gateway payments" value={money(selectedOrder.settlement.gatewayPaymentAmount, selectedOrder.currency)} />
             <Stat label="Direct payments" value={money(selectedOrder.settlement.directPaymentAmount, selectedOrder.currency)} />
-            <Stat label="Outstanding" value={money(selectedOrder.settlement.outstandingAmount, selectedOrder.currency)} />
-            <Stat label="Next payable" value={money(selectedOrder.settlement.nextPayableAmount, selectedOrder.currency)} />
+            <Stat label="Outstanding payable" value={money(selectedOrder.collectibleOutstandingAmount, selectedOrder.currency)} />
+            <Stat label="Next payable" value={money(selectedOrder.purchaseDisposition === 'open' ? selectedOrder.settlement.nextPayableAmount : 0, selectedOrder.currency)} />
           </div>
         </section> : null}
 
-        {tab === 'payment' ? <article className="workspace-card workspace-form-stack">
+        {selectedOrder.purchaseDisposition !== 'open' ? <div className="workspace-banner info">This purchase is {selectedOrder.purchaseDisposition}. Historical payment and adjustment records are retained. Ordinary payment and discount commands are unavailable.{selectedOrder.replacementOrderId ? ' Replacement: ' + (center.orders.find((item) => item.commercialOrderId === selectedOrder.replacementOrderId)?.orderReference ?? 'see commercial orders') : ''}</div> : null}
+        {tab === 'overview' && selectedOrder.recoveryAvailable && center.capabilities.canManageInstallments ? <PurchaseRecoveryReview key={center.tenantId + ':' + selectedOrder.commercialOrderId} session={session} tenantId={center.tenantId} commercialOrderId={selectedOrder.commercialOrderId} /> : null}
+
+        {tab === 'payment' && selectedOrder.purchaseDisposition === 'open' ? <article className="workspace-card workspace-form-stack">
           <div className="workspace-card-heading"><div><p className="workspace-eyebrow">ProcessEdge payment</p><h3>Confirm direct payment</h3></div><Capability allowed={center.capabilities.canConfirmDirectPayment} /></div>
           <p className="workspace-muted">Records a separately governed direct payment. It never creates a Paystack transaction, provider confirmation or synthetic webhook.</p>
           <label>Amount<input type="number" min="0.01" step="0.01" value={directPayment.amount} onChange={(event) => setDirectPayment((current) => ({ ...current, amount: event.target.value }))} disabled={!center.capabilities.canConfirmDirectPayment} /></label>
@@ -254,7 +263,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
           <button className="workspace-button primary" type="button" disabled={!center.capabilities.canConfirmDirectPayment || saving !== null} onClick={() => void recordDirectPayment()}>{saving === 'direct-payment' ? 'Confirming…' : 'Confirm direct payment'}</button>
         </article> : null}
 
-        {tab === 'adjustments' ? <article className="workspace-card workspace-form-stack">
+        {tab === 'adjustments' && selectedOrder.purchaseDisposition === 'open' ? <article className="workspace-card workspace-form-stack">
           <div className="workspace-card-heading"><div><p className="workspace-eyebrow">Commercial adjustment</p><h3>Record discount</h3></div><Capability allowed={center.capabilities.canAdjust} /></div>
           <p className="workspace-muted">Creates an audited discount against this order without editing its original gross price. Percentage discounts are calculated by the server from the immutable order gross.</p>
           <div className="workspace-field-grid two">
@@ -314,7 +323,10 @@ function parseOrder(value: unknown): SettlementOrder {
   const row = record(value); const settlementRaw = record(row.settlement); const commercialOrderId = String(row.commercialOrderId ?? '');
   if (!commercialOrderId) throw new Error('Settlement order response is invalid.');
   const settlement: Settlement = { grossAmount: numberValue(settlementRaw.grossAmount), approvedAdjustmentAmount: numberValue(settlementRaw.approvedAdjustmentAmount), gatewayPaymentAmount: numberValue(settlementRaw.gatewayPaymentAmount), directPaymentAmount: numberValue(settlementRaw.directPaymentAmount), totalConfirmedPaymentAmount: numberValue(settlementRaw.totalConfirmedPaymentAmount), netAmountDue: numberValue(settlementRaw.netAmountDue), outstandingAmount: numberValue(settlementRaw.outstandingAmount), overpaymentAmount: numberValue(settlementRaw.overpaymentAmount), settlementStatus: String(settlementRaw.settlementStatus ?? 'unsettled'), nextInstallmentScheduleId: stringOrNull(settlementRaw.nextInstallmentScheduleId), nextPayableAmount: numberValue(settlementRaw.nextPayableAmount) };
-  return { commercialOrderId, orderReference: String(row.orderReference ?? ''), orderedAt: String(row.orderedAt ?? ''), currency: String(row.currency ?? settlementRaw.currency ?? 'NGN'), grossAmount: numberValue(row.grossAmount), planCode: stringOrNull(row.planCode), billingCycle: stringOrNull(row.billingCycle), installmentObligationId: stringOrNull(row.installmentObligationId), settlement, currentInstallmentPolicy: Object.keys(record(row.currentInstallmentPolicy)).length ? record(row.currentInstallmentPolicy) : null, contractSnapshot: Object.keys(record(row.contractSnapshot)).length ? record(row.contractSnapshot) : null, adjustments: parseHistory(row.adjustments), directPayments: parseHistory(row.directPayments), gatewayPayments: parseHistory(row.gatewayPayments) };
+  const recovery = record(row.purchaseRecovery);
+  const recoveryAvailable = ['open', 'cancelled', 'replaced'].includes(String(recovery.purchaseDisposition));
+  const purchaseDisposition = recoveryAvailable ? String(recovery.purchaseDisposition) : 'open';
+  return { recoveryAvailable, purchaseDisposition, collectibleOutstandingAmount: recoveryAvailable ? numberValue(recovery.collectibleOutstandingAmount) : settlement.outstandingAmount, replacementOrderId: stringOrNull(recovery.replacementOrderId), commercialOrderId, orderReference: String(row.orderReference ?? ''), orderedAt: String(row.orderedAt ?? ''), currency: String(row.currency ?? settlementRaw.currency ?? 'NGN'), grossAmount: numberValue(row.grossAmount), planCode: stringOrNull(row.planCode), billingCycle: stringOrNull(row.billingCycle), installmentObligationId: stringOrNull(row.installmentObligationId), settlement, currentInstallmentPolicy: Object.keys(record(row.currentInstallmentPolicy)).length ? record(row.currentInstallmentPolicy) : null, contractSnapshot: Object.keys(record(row.contractSnapshot)).length ? record(row.contractSnapshot) : null, adjustments: parseHistory(row.adjustments), directPayments: parseHistory(row.directPayments), gatewayPayments: parseHistory(row.gatewayPayments) };
 }
 function parseCenter(value: unknown): SettlementCenter {
   const root = record(value); const capabilitiesRaw = record(root.capabilities);
