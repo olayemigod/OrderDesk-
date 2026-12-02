@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(84);
+select extensions.plan(90);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -696,5 +696,34 @@ select extensions.throws_ok(
 select extensions.ok(not has_function_privilege('authenticated','public.get_sellertray_commercial_recovery_status_internal(uuid,uuid,uuid,boolean)','EXECUTE')
   and not has_function_privilege('anon','public.get_sellertray_commercial_recovery_status_internal(uuid,uuid,uuid,boolean)','EXECUTE'),
   'Status query requires trusted transport');
+-- A signed but unlinked late provider callback is not assigned to a
+-- Business by speculation. Retain its monetary facts without settling any
+-- purchase or granting access. Use the synthetic cancelled fixture only.
+select public.record_sellertray_provider_charge_observation_internal(
+  repeat('a',64),'qa-orphan-recovery','qa-provider-transaction',105000,'NGN',now());
+select extensions.ok((select amount_subunit=105000 and currency='NGN' and provider_paid_at=now()
+  and tenant_id is null and commercial_order_id is null and checkout_session_id is null
+  from public.sellertray_provider_charge_observations where event_fingerprint=repeat('a',64)),
+  'Unattributed provider charge retains reported money without inventing a Business or order');
+select extensions.ok((public.record_sellertray_provider_charge_observation_internal(
+  repeat('a',64),'qa-orphan-recovery','qa-provider-transaction',105000,'NGN',now())->>'idempotentReplay')::boolean,
+  'Exact signed observation replay is idempotent');
+select extensions.throws_ok(
+  $qa$select public.record_sellertray_provider_charge_observation_internal(
+    repeat('a',64),'qa-orphan-recovery','qa-provider-transaction',205000,'NGN',now())$qa$,
+  '23505','Provider callback fingerprint already belongs to different facts','Changed amount cannot rewrite a signed observation');
+select extensions.ok(
+  not has_table_privilege('service_role','public.sellertray_provider_charge_observations','INSERT')
+  and not has_function_privilege('authenticated','public.record_sellertray_provider_charge_observation_internal(text,text,text,bigint,text,timestamptz)','EXECUTE')
+  and not has_table_privilege('authenticated','public.sellertray_provider_charge_observations','SELECT'),
+  'Observation facts are not client-accessible or directly service writable');
+select extensions.throws_ok(
+  $qa$update public.sellertray_provider_charge_observations set amount_subunit=1 where event_fingerprint=repeat('a',64)$qa$,
+  '55000','SellerTray commercial history is immutable','Provider charge observation remains immutable');
+select extensions.ok((select (public.get_sellertray_commercial_settlement_state(f.tenant_id,
+  (f.purchase->>'commercialOrderId')::uuid)->>'totalConfirmedPaymentAmount')::numeric=0
+  and not public.orderdesk_subscription_can_write(f.tenant_id) from c2_replace_fixture f),
+  'Unmatched callback cannot settle a replaced order or activate runtime');
+
 select * from extensions.finish();
 rollback;

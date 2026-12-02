@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { supabase } from './supabase';
+import { SellerTraySelect, SellerTrayTextarea } from './SellerTrayElements';
 
 type RecoveryStatus = {
   canRequestRecovery: boolean;
@@ -78,8 +79,8 @@ export default function PurchaseRecoveryRequest({ tenantId, commercialOrderId }:
     {status ? <>
       {status.request ? <div className="access-card"><span><strong>{status.request.requestedAction === 'replace' ? 'Replacement request' : 'Cancellation request'}</strong><small>{outcomeLabel(status.review?.outcome)} · {status.request.reason}</small></span></div> : <p className="muted">No recovery request recorded.</p>}
       {status.canRequestRecovery && status.purchaseDisposition !== 'replaced' && (!status.request || status.review?.outcome === 'declined' || (status.purchaseDisposition === 'cancelled' && status.request.requestedAction === 'cancel') || pending.current) ? <>
-        <label>Recovery action<select value={action} disabled={busy || pending.current !== null} onChange={(event) => setAction(event.target.value === 'cancel' ? 'cancel' : 'replace')}><option value="replace">Request replacement</option>{status.purchaseDisposition === 'open' ? <option value="cancel">Request cancellation</option> : null}</select></label>
-        <label>Reason<textarea value={reason} maxLength={1000} disabled={busy || pending.current !== null} onChange={(event) => setReason(event.target.value)} /></label>
+        <label>Recovery action<SellerTraySelect value={action} disabled={busy || pending.current !== null} onChange={(event) => setAction(event.target.value === 'cancel' ? 'cancel' : 'replace')}><option value="replace">Request replacement</option>{status.purchaseDisposition === 'open' ? <option value="cancel">Request cancellation</option> : null}</SellerTraySelect></label>
+        <label>Reason<SellerTrayTextarea value={reason} maxLength={1000} disabled={busy || pending.current !== null} onChange={(event) => setReason(event.target.value)} /></label>
         <button type="button" className="primary-button" disabled={busy || reason.trim().length < 6} onClick={() => void submit()}>{busy ? 'Submitting…' : pending.current ? 'Retry same request' : 'Submit recovery request'}</button>
       </> : null}
     </> : null}

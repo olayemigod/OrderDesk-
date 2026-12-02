@@ -69,6 +69,22 @@ Deno.serve(withObservability('paystack-webhook', async (request) => {
 
   try {
     const resolution = await resolveTenant(eventType, data);
+    if (eventType === 'charge.success' && (!resolution || resolution.checkoutKind === 'installment')) {
+      // Keep monetary observations independent of settlement. An unmatched
+      // callback remains unattributed, even if its payload contains metadata.
+      const amount = toNumber(data.amount);
+      const currency = asString(data.currency)?.toUpperCase() ?? null;
+      const reference = asString(data.reference) ?? nestedString(data, ['transaction', 'reference']);
+      const transactionReference = providerTransactionRef(data);
+      await rpc<JsonRecord>('record_sellertray_provider_charge_observation_internal', {
+        p_event_fingerprint: fingerprint,
+        p_provider_reference: reference && reference.length <= 200 ? reference : null,
+        p_provider_transaction_reference: transactionReference && transactionReference.length <= 200 ? transactionReference : null,
+        p_amount_subunit: amount !== null && Number.isSafeInteger(amount) && amount > 0 ? amount : null,
+        p_currency: currency && /^[A-Z]{3}$/.test(currency) ? currency : null,
+        p_provider_paid_at: providerPaidAt(data),
+      });
+    }
     if (eventType === 'charge.success' && resolution?.checkoutKind === 'installment') {
       // Persist the verified callback identity before confirmation. A terminal
       // checkout or failed reconciliation must remain visible and retryable.
