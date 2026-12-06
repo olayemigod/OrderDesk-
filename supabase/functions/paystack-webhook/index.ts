@@ -69,7 +69,7 @@ Deno.serve(withObservability('paystack-webhook', async (request) => {
 
   try {
     const resolution = await resolveTenant(eventType, data);
-    if (eventType === 'charge.success' && (!resolution || resolution.checkoutKind === 'installment')) {
+    if (eventType === 'charge.success' && (!resolution || resolution.checkoutKind === 'installment' || !asString(data.reference))) {
       // Keep monetary observations independent of settlement. An unmatched
       // callback remains unattributed, even if its payload contains metadata.
       const amount = toNumber(data.amount);
@@ -101,6 +101,19 @@ Deno.serve(withObservability('paystack-webhook', async (request) => {
           }
           await applyInstallmentPaymentSuccess(resolution.tenantId, reference, data, resolution, fingerprint);
         },
+      });
+      return new Response('OK', { status: 200 });
+    }
+    // Acknowledging a captured exception is not confirmation of money.
+    // A charge with no canonical transaction reference cannot settle via a
+    // subscription/customer association or the generic legacy path.
+    if (eventType === 'charge.success' && (!resolution || !asString(data.reference))) {
+      await recordEvent({
+        fingerprint,
+        eventType,
+        tenantId: null,
+        providerReference: asString(data.reference) ?? nestedString(data, ['transaction', 'reference']),
+        error: 'provider_charge_requires_reconciliation',
       });
       return new Response('OK', { status: 200 });
     }
@@ -168,6 +181,10 @@ async function resolveTenant(eventType: string, data: JsonRecord): Promise<Tenan
     }
     return null;
   }
+
+  // Charge observations must never fall back to subscription/customer identity
+  // when the actual payment reference is absent.
+  if (eventType === 'charge.success') return null;
 
   const subscriptionCode = subscriptionRef(data);
   if (subscriptionCode) {
