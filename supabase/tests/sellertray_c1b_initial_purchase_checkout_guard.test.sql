@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(39);
+select extensions.plan(46);
 
 create temp table c1b_checkout_fixture (
   admin_user_id uuid not null,
@@ -318,6 +318,42 @@ select extensions.ok(not has_table_privilege('service_role','public.sellertray_p
   and not has_function_privilege('authenticated','public.allocate_sellertray_verified_provider_charge_internal(uuid,uuid,text,uuid,uuid,text)','EXECUTE')
   and not has_function_privilege('anon','public.allocate_sellertray_verified_provider_charge_internal(uuid,uuid,text,uuid,uuid,text)','EXECUTE'),
   'Allocation evidence writes remain behind trusted service command');
+
+
+-- Allocation and reconciliation are distinct commands. No agreement exists.
+create temp table qa_reconcile as select gen_random_uuid() command_id,null::jsonb result;
+select extensions.throws_ok((select format('select public.reconcile_sellertray_allocated_provider_charge_internal(%L,%L,%L,%L)',
+ f.owner_user_id,f.tenant_id,a.result->>'allocationId',r.command_id) from c1b_checkout_fixture f cross join qa_allocate a cross join qa_reconcile r),
+ '42501','Business payment reconciliation capability required','Merchant cannot execute reconciliation');
+update qa_reconcile r set result=public.reconcile_sellertray_allocated_provider_charge_internal(
+ f.admin_user_id,f.tenant_id,(a.result->>'allocationId')::uuid,r.command_id)
+from c1b_checkout_fixture f cross join qa_allocate a;
+select extensions.ok((select result->>'outcome'='evaluated' and result->>'entitlementState'='pending_agreement'
+ and result->>'paymentConfirmed'='true' and result->>'providerProcessingCompleted'='false' from qa_reconcile),
+ 'Reconciliation evaluates agreement prerequisite without claiming activation or webhook completion');
+select extensions.ok((select x->>'idempotentReplay'='true' and x->>'attemptId'=r.result->>'attemptId'
+ from c1b_checkout_fixture f cross join qa_allocate a cross join qa_reconcile r cross join lateral
+ (select public.reconcile_sellertray_allocated_provider_charge_internal(f.admin_user_id,f.tenant_id,(a.result->>'allocationId')::uuid,r.command_id) x) q),
+ 'Reconciliation command replays immutable result');
+select extensions.ok((select exists(select 1 from jsonb_array_elements(public.list_sellertray_provider_charge_exceptions_internal(
+ f.admin_user_id,f.tenant_id,null,null,20)->'items') j where j->>'eventFingerprint'=repeat('4',64)
+ and j->>'allocationId'=a.result->>'allocationId' and j->>'reconciliationOutcome'='evaluated' and j->>'entitlementState'='pending_agreement'
+ and j->>'checkoutPaymentConfirmed'='true') from c1b_checkout_fixture f cross join qa_allocate a),
+ 'Exception queue shows allocation and reconciliation separately');
+select public.record_sellertray_provider_charge_verification_internal(f.admin_user_id,f.tenant_id,repeat('4',64),gen_random_uuid(),
+ jsonb_build_object('reference',s.reference,'providerStatus','reversed')) from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
+select extensions.ok((select x->>'outcome'='retry_required' and x->>'failureCode'='provider_evidence_requires_review'
+ from c1b_checkout_fixture f cross join qa_allocate a cross join lateral
+ (select public.reconcile_sellertray_allocated_provider_charge_internal(f.admin_user_id,f.tenant_id,(a.result->>'allocationId')::uuid,gen_random_uuid()) x) q),
+ 'Later reversal stops a new Admin reconciliation attempt');
+select extensions.ok((select count(*)=1 from public.sellertray_commercial_installment_payment_confirmations p join c1b_checkout_fixture f on f.tenant_id=p.tenant_id)
+ and not exists(select 1 from public.sellertray_commercial_entitlement_events e join c1b_checkout_fixture f on f.tenant_id=e.tenant_id)
+ and not exists(select 1 from public.billing_provider_events where event_fingerprint=repeat('4',64) and processed_at is not null),
+ 'Reconciliation retries never erase payment, grant unearned access, or falsely complete provider processing');
+select extensions.ok((select count(*)=2 from public.sellertray_provider_charge_reconciliation_attempts)
+ and not has_table_privilege('service_role','public.sellertray_provider_charge_reconciliation_attempts','INSERT')
+ and not has_function_privilege('authenticated','public.reconcile_sellertray_allocated_provider_charge_internal(uuid,uuid,uuid,uuid)','EXECUTE'),
+ 'Only two deliberate attempts are retained and direct client writes forbidden');
 
 select * from extensions.finish();
 rollback;

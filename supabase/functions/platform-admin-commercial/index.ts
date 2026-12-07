@@ -169,6 +169,55 @@ Deno.serve(async (request) => {
     }
   }
 
+  if (body.action === 'allocate_verified_payment' || body.action === 'reconcile_allocated_payment') {
+    const tenantId = cleanUuid(body.tenantId);
+    const commandId = cleanUuid(body.commandId);
+    if (!tenantId || !commandId) return json({ error: 'Business and command required' }, 400);
+    try {
+      if (body.action === 'reconcile_allocated_payment') {
+        const allocationId = cleanUuid(body.allocationId);
+        if (!allocationId) return json({ error: 'Payment allocation required' }, 400);
+        const reconciliation = await rpc<JsonRecord>('reconcile_sellertray_allocated_provider_charge_internal', {
+          p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_allocation_id: allocationId, p_command_id: commandId,
+        });
+        return json({ ok: true, reconciliation });
+      }
+      const fingerprint = body.eventFingerprint;
+      const verificationId = cleanUuid(body.verificationId);
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+      if (typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint) || !verificationId || reason.length < 6 || reason.length > 1000) {
+        return json({ error: 'Payment observation, verification, command and reason required' }, 400);
+      }
+      const allocation = await rpc<JsonRecord>('allocate_sellertray_verified_provider_charge_internal', {
+        p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_event_fingerprint: fingerprint,
+        p_verification_id: verificationId, p_command_id: commandId, p_reason: reason,
+      });
+      const allocationId = cleanUuid(allocation.allocationId);
+      if (!allocationId || allocation.paymentConfirmed !== true) return json({ error: 'Allocation outcome requires review; retry the same command' }, 502);
+      // A distinct RPC transaction: failure must never undo a payment that
+      // already committed. An exact allocation retry safely reuses this command.
+      let reconciliation: JsonRecord | null = null;
+      try {
+        reconciliation = await rpc<JsonRecord>('reconcile_sellertray_allocated_provider_charge_internal', {
+          p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_allocation_id: allocationId, p_command_id: commandId,
+        });
+      } catch { /* allocation committed; explicit retry remains available */ }
+      return json({ ok: true, allocation, reconciliation });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Business payment reconciliation capability required') return json({ error: message }, 403);
+      const safe = ['Payment must have an exact linked Business installment checkout','Fresh latest exact provider verification required',
+        'Payment does not match the reserved installment money and identity','Existing confirmed payment requires matching, not allocation',
+        'Provider processing receipt requires further review','Provider reference belongs to a usage settlement',
+        'Allocation command already belongs to different facts','Payment allocation not found in this Business',
+        'Reconciliation command already belongs to different facts','Installment checkout cannot be confirmed from its current state',
+        'Installment checkout provider initialization was not begun','Installment checkout was superseded by newer commercial settlement facts',
+        'SellerTray installment is already paid by another provider transaction'];
+      if (safe.includes(message)) return json({ error: message }, 409);
+      return json({ error: 'Payment command outcome requires review; retry the same command' }, 502);
+    }
+  }
+
   const action = cleanAction(body.action);
   if (!action) return json({ error: 'Unsupported commercial portfolio action' }, 400);
 
