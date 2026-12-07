@@ -100,3 +100,29 @@ test('a completion write that matches no row and remains pending is not acknowle
     apply: async () => {},
   }), /completion could not be verified/);
 });
+
+test('a previously acknowledged exception cannot be treated as successfully processed', async () => {
+  const f = fixture();
+  await run(f, async () => { throw new Error('pending'); }).catch(() => {});
+  f.row().processed_at = new Date().toISOString();
+  f.row().processing_error = 'provider_charge_requires_reconciliation';
+  await assert.rejects(run(f, async () => assert.fail('closed exception is not payment success')), /previously closed with an exception/);
+  assert.equal(f.patches(), 0);
+});
+
+test('authorization capture failure after confirmed payment remains pending until complete signed replay', async () => {
+  const f = fixture();
+  let confirmations = 0, captures = 0;
+  let paymentConfirmed = false;
+  const apply = async () => {
+    if (!paymentConfirmed) { paymentConfirmed = true; confirmations++; }
+    if (++captures === 1) throw new Error('authorization capture failed');
+  };
+  await assert.rejects(run(f, apply), /authorization capture failed/);
+  assert.equal(f.row().processed_at, null);
+  await run(f, apply);
+  assert.equal(confirmations, 1);
+  assert.equal(captures, 2);
+  assert.ok(f.row().processed_at);
+  assert.equal(f.row().processing_error, null);
+});

@@ -87,3 +87,12 @@ const genericApply = source.indexOf('await applyEvent(eventType, data, resolutio
 assert.ok(observation >= 0 && exception > observation && genericApply > exception, 'Durable exception evidence must precede acknowledgement and generic application');
 assert.ok(source.slice(observation, exception).includes('tenantId: null'), 'Unmatched charge must not infer tenant identity');
 console.log('Paystack charge exception routing contract passed (mocked resolver and source ordering)');
+
+const signedRecovery = source.indexOf("is_sellertray_allocated_installment_callback_internal");
+assert.ok(signedRecovery > observation && signedRecovery < genericApply, 'Nested-only recovery is restricted to exact stored allocated callback');
+assert.ok(source.includes('p_event_fingerprint: fingerprint') && source.includes('!Number.isSafeInteger(providerAmountSubunit)'));
+const applyStart = source.indexOf('async function applyInstallmentPaymentSuccess(');
+const applyEnd = source.indexOf('async function applyUsageSettlementSuccess(', applyStart);
+const applyBody = source.slice(applyStart,applyEnd);
+assert.ok(applyBody.indexOf('confirm_sellertray_installment_payment_from_checkout') < applyBody.indexOf('reconcile_sellertray_installment_entitlement'));
+assert.ok(applyBody.indexOf('reconcile_sellertray_installment_entitlement') < applyBody.indexOf('await captureReusableAuthorization'));

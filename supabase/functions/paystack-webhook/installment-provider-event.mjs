@@ -14,7 +14,7 @@ export async function processInstallmentProviderEvent({ rest, fingerprint, tenan
   };
   const query = `${endpoint}?event_fingerprint=eq.${encodeURIComponent(fingerprint)}`;
   const read = async () => {
-    const rows = await rest(`${query}&select=id,provider,event_fingerprint,event_type,tenant_id,provider_reference,processed_at&limit=1`);
+    const rows = await rest(`${query}&select=id,provider,event_fingerprint,event_type,tenant_id,provider_reference,processed_at,processing_error&limit=1`);
     const row = rows?.[0];
     if (!row || Object.entries(identity).some(([key, value]) => row[key] !== value)) {
       throw new Error('Installment provider event identity could not be verified');
@@ -30,7 +30,10 @@ export async function processInstallmentProviderEvent({ rest, fingerprint, tenan
     body: JSON.stringify({ ...identity, processed_at: null, processing_error: pending }),
   });
   const receipt = await read();
-  if (receipt.processed_at) return;
+  if (receipt.processed_at) {
+    if (receipt.processing_error) throw new Error('Installment provider event was previously closed with an exception');
+    return;
+  }
 
   // A failed apply leaves the durable pending receipt untouched. The caller
   // returns 500 and the existing canonical confirmation/reconciliation RPCs
@@ -44,7 +47,8 @@ export async function processInstallmentProviderEvent({ rest, fingerprint, tenan
     headers: { Prefer: 'return=minimal' },
     body: JSON.stringify({ processed_at: new Date().toISOString(), processing_error: null }),
   });
-  if (!(await read()).processed_at) {
+  const completed = await read();
+  if (!completed.processed_at || completed.processing_error) {
     throw new Error('Installment provider event completion could not be verified');
   }
 }

@@ -62,8 +62,8 @@ Deno.serve(withObservability('paystack-webhook', async (request) => {
   }
   const fingerprint = await sha256Hex(rawBody);
 
-  const existing = await rest<Array<{ processed_at: string | null }>>(
-    `/rest/v1/billing_provider_events?select=processed_at&event_fingerprint=eq.${encodeURIComponent(fingerprint)}&limit=1`,
+  const existing = await rest<Array<{ processed_at: string | null; processing_error: string | null }>>(
+    `/rest/v1/billing_provider_events?select=processed_at,processing_error&event_fingerprint=eq.${encodeURIComponent(fingerprint)}&limit=1`,
   );
   if (existing[0]?.processed_at) return new Response('OK', { status: 200 });
 
@@ -97,7 +97,15 @@ Deno.serve(withObservability('paystack-webhook', async (request) => {
         reference,
         apply: async () => {
           if (asString(data.reference) !== reference) {
-            throw new Error('Installment charge reference does not match the governed checkout');
+            // Only an exact, already allocated signed callback can recover
+            // a nested-only reference; ordinary confirmation stays strict.
+            if (asString(data.reference) || nestedString(data, ['transaction', 'reference']) !== reference
+              || !resolution.checkoutSessionId || !await rpc<boolean>('is_sellertray_allocated_installment_callback_internal', {
+                p_tenant_id: resolution.tenantId, p_checkout_session_id: resolution.checkoutSessionId,
+                p_event_fingerprint: fingerprint, p_provider_reference: reference,
+              })) {
+              throw new Error('Installment charge reference does not match the governed checkout');
+            }
           }
           await applyInstallmentPaymentSuccess(resolution.tenantId, reference, data, resolution, fingerprint);
         },
@@ -357,7 +365,8 @@ async function applyInstallmentPaymentSuccess(
   if (
     expectedAmount === null
     || providerAmountSubunit === null
-    || Math.round(expectedAmount * 100) !== Math.round(providerAmountSubunit)
+    || !Number.isSafeInteger(providerAmountSubunit) || providerAmountSubunit <= 0
+    || Math.round(expectedAmount * 100) !== providerAmountSubunit
     || providerCurrency !== resolution.checkoutCurrency
   ) {
     throw new Error('Installment charge does not match the governed amount/currency');

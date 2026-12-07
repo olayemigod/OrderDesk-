@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(46);
+select extensions.plan(50);
 
 create temp table c1b_checkout_fixture (
   admin_user_id uuid not null,
@@ -354,6 +354,27 @@ select extensions.ok((select count(*)=2 from public.sellertray_provider_charge_r
  and not has_table_privilege('service_role','public.sellertray_provider_charge_reconciliation_attempts','INSERT')
  and not has_function_privilege('authenticated','public.reconcile_sellertray_allocated_provider_charge_internal(uuid,uuid,uuid,uuid)','EXECUTE'),
  'Only two deliberate attempts are retained and direct client writes forbidden');
+
+
+select extensions.throws_ok((select format('select public.reconcile_sellertray_installment_entitlement(%L,%L)',tenant_id,obligation_id)
+  from c1b_checkout_fixture),'23514','Allocated provider payment evidence requires review','Canonical reconciliation cannot bypass known allocated provider conflict');
+select extensions.ok((select public.is_sellertray_allocated_installment_callback_internal(f.tenant_id,f.checkout_id,repeat('4',64),s.reference)
+  and not public.is_sellertray_allocated_installment_callback_internal(f.tenant_id,f.checkout_id,repeat('1',64),s.reference)
+  and not public.is_sellertray_allocated_installment_callback_internal(gen_random_uuid(),f.checkout_id,repeat('4',64),s.reference)
+  from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id),
+  'Signed callback recovery requires identical allocated fingerprint and Business');
+select extensions.ok(not has_function_privilege('authenticated','public.is_sellertray_allocated_installment_callback_internal(uuid,uuid,text,text)','EXECUTE')
+  and not has_function_privilege('anon','public.assert_sellertray_allocated_provider_evidence_current_internal(uuid,uuid)','EXECUTE'),
+  'Recovery helpers remain server-only');
+-- Simulate successful processing receipt for this already-confirmed synthetic
+-- payment: a later reversal must still remain visible to authorized reviewers.
+insert into public.billing_provider_events(provider,event_fingerprint,event_type,tenant_id,provider_reference,processed_at)
+select 'paystack',repeat('4',64),'charge.success',f.tenant_id,s.reference,now()
+from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
+select extensions.ok((select exists(select 1 from jsonb_array_elements(public.list_sellertray_provider_charge_exceptions_internal(
+  f.admin_user_id,f.tenant_id,null,null,20)->'items') j where j->>'eventFingerprint'=repeat('4',64)
+  and j->>'exceptionCode'='provider_evidence_conflict' and j->>'callbackProcessedAt' is not null)
+  from c1b_checkout_fixture f),'Known reversal remains visible even after original callback acknowledgement');
 
 select * from extensions.finish();
 rollback;
