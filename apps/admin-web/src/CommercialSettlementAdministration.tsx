@@ -73,6 +73,8 @@ export default function CommercialSettlementAdministration({ session, initialTen
   const [message, setMessage] = useState<string | null>(null);
   const commands = useRef(new Map<CommandSlot, string>());
   const loadSequence = useRef(0);
+  const currentTenant = useRef(tenantId);
+  currentTenant.current = tenantId;
 
   const [adjustment, setAdjustment] = useState({ type: 'fixed_amount' as DiscountInputType, value: '', reason: '', evidenceReference: '', evidenceNote: '' });
   const [directPayment, setDirectPayment] = useState({ amount: '', reference: '', method: 'bank_transfer', paidAt: nowLocal(), reason: '', evidenceNote: '' });
@@ -87,7 +89,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
   }, [initialTenantId]);
 
   useEffect(() => {
-    if (!tenantId) { setCenter(null); setSelectedOrderId(''); return; }
+    if (!tenantId) { ++loadSequence.current; setCenter(null); setSelectedOrderId(''); setLoading(false); return; }
     void loadCenter(tenantId);
   }, [tenantId]);
 
@@ -108,7 +110,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
     setLoading(true); setError(null);
     try {
       const response = await invoke({ action: 'center', tenantId: nextTenantId });
-      if (sequence !== loadSequence.current) return;
+      if (sequence !== loadSequence.current || currentTenant.current !== nextTenantId) return;
       setCenter(parseCenter(response.center));
     } catch (cause) {
       if (sequence !== loadSequence.current) return;
@@ -225,7 +227,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
     {error ? <div className="workspace-banner error">{error}<button className="workspace-button text" type="button" onClick={() => setError(null)}>Dismiss</button></div> : null}
     {message ? <div className="workspace-banner success">{message}<button className="workspace-button text" type="button" onClick={() => setMessage(null)}>Dismiss</button></div> : null}
 
-    {center ? <>
+    {center && center.tenantId === tenantId ? <>
       <section className="workspace-card">
         <div className="workspace-card-heading"><div><p className="workspace-eyebrow">Settlement authority</p><h2>Commercial orders</h2><p className="workspace-muted">Discounts, direct payments and provider confirmations remain separate facts. All balances below are server-calculated.</p></div><button className="workspace-button subtle compact" type="button" onClick={() => void loadCenter()} disabled={loading}>Refresh settlement</button></div>
         {!center.orders.length ? <div className="workspace-empty"><strong>No commercial orders</strong><p>Create the initial commercial purchase under Commercial Orders first.</p></div> : <div className="workspace-tenant-list">
@@ -252,7 +254,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
         </section> : null}
 
         {selectedOrder.purchaseDisposition !== 'open' ? <div className="workspace-banner info">This purchase is {selectedOrder.purchaseDisposition}. Historical payment and adjustment records are retained. Ordinary payment and discount commands are unavailable.{selectedOrder.replacementOrderId ? ' Replacement: ' + (center.orders.find((item) => item.commercialOrderId === selectedOrder.replacementOrderId)?.orderReference ?? 'see commercial orders') : ''}</div> : null}
-        {tab === 'overview' && selectedOrder.recoveryAvailable && center.capabilities.canManageInstallments ? <PurchaseRecoveryReview key={center.tenantId + ':' + selectedOrder.commercialOrderId} session={session} tenantId={center.tenantId} commercialOrderId={selectedOrder.commercialOrderId} /> : null}
+        {tab === 'overview' && selectedOrder.recoveryAvailable && center.capabilities.canManageInstallments ? <PurchaseRecoveryReview key={center.tenantId + ':' + selectedOrder.commercialOrderId} session={session} tenantId={center.tenantId} commercialOrderId={selectedOrder.commercialOrderId} onExecuted={(scope, orderId) => { if (currentTenant.current !== scope) return; setCenter(null); setSelectedOrderId(orderId); void loadCenter(scope); }} /> : null}
 
         {tab === 'payment' && selectedOrder.purchaseDisposition === 'open' ? <article className="workspace-card workspace-form-stack">
           <div className="workspace-card-heading"><div><p className="workspace-eyebrow">ProcessEdge payment</p><h3>Confirm direct payment</h3></div><Capability allowed={center.capabilities.canConfirmDirectPayment} /></div>

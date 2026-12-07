@@ -11,10 +11,13 @@ test('recovery review remains inside approved settlement workspace and is capabi
   assert.ok(ui.includes("tab === 'payment' && selectedOrder.purchaseDisposition === 'open'"));
   assert.ok(ui.includes("tab === 'adjustments' && selectedOrder.purchaseDisposition === 'open'"));
 });
-test('review submits unchanged evidence and retry identity, never execution', () => {
+test('review submits unchanged evidence and execution has separate command identity', () => {
   assert.ok(review.includes('expectedAssessment: status.currentAssessment'));
   assert.ok(review.includes("action: 'review_recovery', ...pending.current"));
   assert.ok(review.includes("status.currentAssessment.reviewCode !== 'review_unpaid_purchase'"));
-  assert.ok(!review.includes("action: 'cancel_purchase'") && !review.includes("action: 'replace_purchase'"));
+  assert.ok(review.includes("action: 'execute_purchase_recovery', ...command"));
+  assert.ok(review.includes('executionPending.current ??=') && review.includes('!confirmExecution'));
+  assert.ok(edge.indexOf("identity.aal !== 'aal2'") < edge.indexOf("body.action === 'execute_purchase_recovery'"));
+  assert.ok(edge.includes("rpc<JsonRecord>('execute_sellertray_admin_purchase_recovery_internal'"));
   assert.ok(edge.indexOf("identity.aal !== 'aal2'") < edge.indexOf("body.action === 'review_recovery'"));
 });

@@ -66,6 +66,37 @@ Deno.serve(async (request) => {
     }
   }
 
+  if (body.action === 'execute_purchase_recovery') {
+    const tenantId = cleanUuid(body.tenantId);
+    const orderId = cleanUuid(body.commercialOrderId);
+    const reviewId = cleanUuid(body.reviewId);
+    const commandId = cleanUuid(body.commandId);
+    const requestedAction = cleanEnum(body.requestedAction, ['cancel', 'replace']);
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+    if (!tenantId || !orderId || !reviewId || !commandId || !requestedAction || reason.length < 6 || reason.length > 1000)
+      return json({ error: 'Purchase, review, command and execution reason required' }, 400);
+    try {
+      const execution = await rpc<JsonRecord>('execute_sellertray_admin_purchase_recovery_internal', {
+        p_tenant_id: tenantId, p_order_id: orderId, p_review_id: reviewId, p_command_id: commandId,
+        p_action: requestedAction, p_reason: reason, p_actor_user_id: identity.userId,
+      });
+      return json({ ok: true, execution });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Commercial installment management capability required' || message === 'Replacement request must remain authorized by the Business Owner')
+        return json({ error: message }, 403);
+      const conflicts = ['Current recovery execution evidence changed; inspect purchase again','Commercial recovery evidence changed or requires further review',
+        'Commercial purchase is already cancelled','Commercial purchase already has a replacement','Current unpaid candidate review is required',
+        'Current Owner replacement request is required','Current recovery request is required','Replacement cannot create a competing subscription purchase',
+        'Current governed replacement prices are unavailable','Current replacement Order Form is not ready','Active Business is required for replacement',
+        'Replacement requires an active plan and active Branches belonging to this Business','Replacement requires the current Master Agreement and initial purchase preparation state',
+        'Cancellation command id already belongs to different facts','Replacement command id already belongs to different facts',
+        'Zero-value replacement requires separate review'];
+      if (conflicts.includes(message)) return json({ error: message }, 409);
+      return json({ error: 'Recovery execution outcome requires review; retry the same command' }, 502);
+    }
+  }
+
   // Explicit Business scope, or a separate platform-authorized unattributed
   // queue. The browser never supplies the actor identity.
   if (body.action === 'payment_exceptions') {

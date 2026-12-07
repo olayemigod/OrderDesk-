@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(95);
+select extensions.plan(101);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -505,9 +505,18 @@ update c2_cancel_fixture f set review=public.review_sellertray_commercial_purcha
 select extensions.throws_ok(
   (select format('select public.cancel_sellertray_unpaid_commercial_purchase_internal(%L,%L,%L,%L,%L,%L)',tenant_id,purchase->>'commercialOrderId',review->>'reviewId',command_id,'Cancel unpaid purchase',owner_user_id) from c2_cancel_fixture),
   '42501','Commercial installment management capability required','Owner cannot execute cancellation');
-update c2_cancel_fixture f set cancellation=public.cancel_sellertray_unpaid_commercial_purchase_internal(
+select extensions.ok((select r#>>'{execution,eligibleForExecutionReview}'='true' and r#>>'{execution,requestedAction}'='cancel'
+  and r->>'cancellationAuthorized'='false' from c2_cancel_fixture f cross join lateral (select public.get_sellertray_commercial_recovery_status_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,f.admin_user_id,true) r) q),'Current unpaid review projects candidate without granting authority');
+select extensions.throws_ok((select format('select public.execute_sellertray_admin_purchase_recovery_internal(%L,%L,%L,%L,%L,%L,%L)',
+ tenant_id,purchase->>'commercialOrderId',review->>'reviewId',command_id,'replace','Wrong intent',admin_user_id) from c2_cancel_fixture),
+ '23514','Current recovery execution evidence changed; inspect purchase again','Execution must match current Owner intent');
+select extensions.throws_ok((select format('select public.execute_sellertray_admin_purchase_recovery_internal(%L,%L,%L,%L,%L,%L,%L)',
+ tenant_id,purchase->>'commercialOrderId',review->>'reviewId',command_id,'cancel','Merchant execution',owner_user_id) from c2_cancel_fixture),
+ '42501','Commercial installment management capability required','Execution wrapper rejects merchant');
+update c2_cancel_fixture f set cancellation=public.execute_sellertray_admin_purchase_recovery_internal(
   f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.review->>'reviewId')::uuid,f.command_id,
-  'Cancel unpaid purchase',f.admin_user_id);
+  'cancel','Cancel unpaid purchase',f.admin_user_id);
 select extensions.ok((select cancellation->>'status'='cancelled' and cancellation->>'idempotentReplay'='false'
   and cancellation->>'replacementAuthorized'='false' and not public.orderdesk_subscription_can_write(tenant_id)
   from c2_cancel_fixture),'Cancellation is recorded without restoring runtime access');
@@ -618,9 +627,13 @@ select extensions.ok((select not exists(select 1 from public.sellertray_commerci
   and not exists(select 1 from public.sellertray_commercial_purchase_replacements l where l.tenant_id=f.tenant_id)
   from c2_replace_fixture f),'Failed replacement leaves original purchase open without duplicate order or cancellation');
 alter table c2_replace_fixture add column replacement jsonb;
-update c2_replace_fixture f set replacement=public.replace_sellertray_unpaid_commercial_purchase_internal(
+select extensions.ok((select r->>'eligibleForExecutionReview'='true'
+  and r#>>'{replacementSelection,planCode}'='business' and r#>'{replacementSelection,branchIds}'=to_jsonb(array[f.branch_id])
+  from c2_replace_fixture f cross join lateral (select public.get_sellertray_purchase_recovery_execution_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,f.admin_user_id) r) q),'Replacement derives exact original plan and Branches');
+update c2_replace_fixture f set replacement=public.execute_sellertray_admin_purchase_recovery_internal(
   f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.review->>'reviewId')::uuid,
-  f.command_id,'business',array[f.branch_id],'Replace unpaid purchase',f.admin_user_id);
+  f.command_id,'replace','Replace unpaid purchase',f.admin_user_id);
 select extensions.ok((select replacement->>'idempotentReplay'='false'
   and replacement->>'commercialOrderId'<>purchase->>'commercialOrderId'
   and replacement->>'requiresOrderFormConfirmation'='true'
@@ -757,5 +770,12 @@ select extensions.ok((select exists(
   from c2_replace_fixture f join public.sellertray_commercial_orders o on o.tenant_id=f.tenant_id and o.id=(f.purchase->>'commercialOrderId')::uuid),
   'All portfolio retains replaced purchase and historic amount without collectible obligation');
 
+select extensions.ok((select r->>'idempotentReplay'='true' and r->>'replacementId'=f.replacement->>'replacementId'
+  from c2_replace_fixture f cross join lateral (select public.execute_sellertray_admin_purchase_recovery_internal(
+  f.tenant_id,(f.purchase->>'commercialOrderId')::uuid,(f.review->>'reviewId')::uuid,f.command_id,'replace','Replace unpaid purchase',f.admin_user_id) r) q),
+  'Admin execution replays original replacement even after closure');
+select extensions.ok(not has_function_privilege('authenticated','public.execute_sellertray_admin_purchase_recovery_internal(uuid,uuid,uuid,uuid,text,text,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.get_sellertray_purchase_recovery_execution_internal(uuid,uuid,uuid)','EXECUTE'),
+ 'Admin execution and candidate query remain service-only');
 select * from extensions.finish();
 rollback;
