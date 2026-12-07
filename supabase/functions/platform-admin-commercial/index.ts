@@ -93,6 +93,33 @@ Deno.serve(async (request) => {
     }
   }
 
+  if (body.action === 'match_existing_payment') {
+    const tenantId = body.tenantId === null ? null : cleanUuid(body.tenantId);
+    const fingerprint = body.eventFingerprint;
+    const commandId = cleanUuid(body.commandId);
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+    if ((body.tenantId !== null && !tenantId) || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint)
+      || !commandId || reason.length < 6 || reason.length > 1000) {
+      return json({ error: 'Payment observation, command and review reason required' }, 400);
+    }
+    try {
+      const match = await rpc<JsonRecord>('match_sellertray_provider_charge_existing_payment_internal', {
+        p_actor_user_id: identity.userId, p_scope_tenant_id: tenantId,
+        p_event_fingerprint: fingerprint, p_command_id: commandId, p_reason: reason,
+      });
+      return json({ ok: true, match });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Payment reconciliation capability required') return json({ error: message }, 403);
+      if (message === 'Payment observation not found in this scope') return json({ error: message }, 404);
+      if (['No authorized exact confirmed payment match; further reconciliation required',
+        'Payment match command already belongs to different facts','Payment observation already has a recorded match'].includes(message)) {
+        return json({ error: message }, 409);
+      }
+      return json({ error: 'Unable to record existing payment match' }, 400);
+    }
+  }
+
   const action = cleanAction(body.action);
   if (!action) return json({ error: 'Unsupported commercial portfolio action' }, 400);
 

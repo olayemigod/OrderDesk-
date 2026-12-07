@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(18);
+select extensions.plan(28);
 
 create temp table sellertray_c1b_fixture (
   admin_user_id uuid not null,
@@ -412,6 +412,50 @@ select extensions.ok((select r->>'reviewCode'='review_entitlement_history'
   from sellertray_c1b_fixture f
   cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,f.commercial_order_id) r) q),
   'Real provisional and full entitlement events remain recovery evidence after settlement and replay');
+
+
+-- Reuse actual synthetic canonical confirmation, not a second payment.
+select public.record_sellertray_provider_charge_observation_internal(
+  repeat('c',64),s.reference,'paystack-c1b-first',70000,'NGN',f.first_paid_at)
+from sellertray_c1b_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_1_id;
+select public.record_sellertray_provider_charge_observation_internal(
+  repeat('d',64),s.reference,'paystack-c1b-first',70001,'NGN',f.first_paid_at)
+from sellertray_c1b_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_1_id;
+create temp table c2_match_fixture as select gen_random_uuid() command_id,null::jsonb result;
+update c2_match_fixture m set result=public.match_sellertray_provider_charge_existing_payment_internal(
+  f.admin_user_id,f.tenant_id,repeat('c',64),m.command_id,'Reviewed existing confirmed payment')
+from sellertray_c1b_fixture f;
+select extensions.ok((select result->>'existingPaymentMatched'='true' and result->>'financialMutation'='false'
+  and result->>'providerProcessingCompleted'='false' from c2_match_fixture),'Exact canonical match records review only');
+select extensions.ok((select r->>'idempotentReplay'='true' and r->>'matchId'=m.result->>'matchId'
+  from sellertray_c1b_fixture f cross join c2_match_fixture m
+  cross join lateral (select public.match_sellertray_provider_charge_existing_payment_internal(
+  f.admin_user_id,f.tenant_id,repeat('c',64),m.command_id,'Reviewed existing confirmed payment') r) q),
+  'Match retries return the same review');
+select extensions.throws_ok((select format('select public.match_sellertray_provider_charge_existing_payment_internal(%L,%L,%L,%L,%L)',
+  f.admin_user_id,f.tenant_id,repeat('c',64),m.command_id,'Changed review reason') from sellertray_c1b_fixture f cross join c2_match_fixture m),
+  '23505','Payment match command already belongs to different facts','Changed retry is rejected');
+select extensions.throws_ok((select format('select public.match_sellertray_provider_charge_existing_payment_internal(%L,%L,%L,%L,%L)',
+  admin_user_id,tenant_id,repeat('d',64),gen_random_uuid(),'Incorrect observed amount') from sellertray_c1b_fixture),
+  '23514','No authorized exact confirmed payment match; further reconciliation required','One minor unit mismatch remains unresolved');
+select extensions.throws_ok((select format('select public.match_sellertray_provider_charge_existing_payment_internal(%L,%L,%L,%L,%L)',
+  owner_user_id,tenant_id,repeat('c',64),gen_random_uuid(),'Merchant attempted review') from sellertray_c1b_fixture),
+  '42501','Payment reconciliation capability required','Merchant cannot record match');
+select extensions.throws_ok((select format('select public.match_sellertray_provider_charge_existing_payment_internal(%L,null,%L,%L,%L)',
+  admin_user_id,repeat('c',64),gen_random_uuid(),'Wrong Business scope') from sellertray_c1b_fixture),
+  '22023','Payment observation not found in this scope','Business observation cannot be accessed via unassigned scope');
+select extensions.ok((select count(*)=1 from public.platform_admin_audit a join sellertray_c1b_fixture f on a.tenant_id=f.tenant_id
+  where a.action='sellertray_provider_charge_existing_payment_matched'),'One audit fact after exact replay');
+select extensions.ok((select count(*)=2 from public.sellertray_commercial_installment_payment_confirmations p join sellertray_c1b_fixture f on p.tenant_id=f.tenant_id)
+  and (select count(*)=2 from public.sellertray_commercial_entitlement_events e join sellertray_c1b_fixture f on e.installment_obligation_id=f.installment_obligation_id
+    where e.event_type in ('installment.provisional_activated','installment.full_entitlement_released')),
+  'Review creates neither duplicate payment nor entitlement');
+select extensions.ok((select exists(select 1 from jsonb_array_elements(public.list_sellertray_provider_charge_exceptions_internal(
+  f.admin_user_id,f.tenant_id,null,null,20)->'items') j where j->>'eventFingerprint'=repeat('c',64) and j->>'existingPaymentMatched'='true')
+  from sellertray_c1b_fixture f),'Matched observation remains visible until processing resolves');
+select extensions.ok(not has_function_privilege('authenticated','public.match_sellertray_provider_charge_existing_payment_internal(uuid,uuid,text,uuid,text)','EXECUTE')
+  and not has_table_privilege('service_role','public.sellertray_provider_charge_existing_payment_matches','INSERT'),
+  'Only governed server command can write match evidence');
 
 select * from extensions.finish();
 rollback;
