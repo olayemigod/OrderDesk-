@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(17);
+select extensions.plan(28);
 
 create temp table c1b_checkout_fixture (
   admin_user_id uuid not null,
@@ -220,6 +220,47 @@ select extensions.throws_ok(
 select extensions.throws_ok(
   (select format('select public.list_sellertray_provider_charge_exceptions_internal(%L,null,null,null,51)',admin_user_id) from c1b_checkout_fixture),
   '22023','Invalid payment exception page','Unbounded reads are denied');
+
+
+-- Synthetic normalized provider evidence; no gateway requests.
+create temp table qa_verification as select gen_random_uuid() command_id,null::jsonb result;
+select extensions.ok((select public.record_sellertray_provider_charge_verification_internal(
+  f.admin_user_id,null,repeat('2',64),v.command_id,null) is null from c1b_checkout_fixture f cross join qa_verification v),
+  'Replay lookup before provider request does not invent verification');
+update qa_verification v set result=public.record_sellertray_provider_charge_verification_internal(
+  f.admin_user_id,null,repeat('2',64),v.command_id,jsonb_build_object('reference','qa-unassigned-first',
+  'providerStatus','success','transactionId','123','amountSubunit',10000,'currency','NGN','paidAt',now(),'outcome','exact_evidence_match','secret','discard'))
+from c1b_checkout_fixture f;
+select extensions.ok((select result->>'outcome'='evidence_differs' and result->>'financialMutation'='false'
+  and not (result ? 'secret') and result->'differences' ? 'transaction' from qa_verification),
+  'Server recomputes discrepancy and drops unapproved provider fields');
+select extensions.ok((select r->>'idempotentReplay'='true' and r->>'verificationId'=v.result->>'verificationId'
+  from c1b_checkout_fixture f cross join qa_verification v cross join lateral
+  (select public.record_sellertray_provider_charge_verification_internal(f.admin_user_id,null,repeat('2',64),v.command_id,null) r) q),
+  'Retry reads original immutable verification without another provider result');
+select extensions.throws_ok((select format('select public.record_sellertray_provider_charge_verification_internal(%L,null,%L,%L,null)',f.admin_user_id,repeat('3',64),v.command_id)
+  from c1b_checkout_fixture f cross join qa_verification v),'23505','Verification command already belongs to different facts','Command cannot be reassigned');
+select extensions.throws_ok((select format('select public.record_sellertray_provider_charge_verification_internal(%L,null,%L,%L,null)',actor_id,repeat('2',64),gen_random_uuid())
+  from qa_payment_support),'42501','Payment reconciliation capability required','Scoped support cannot verify unattributed payment');
+select extensions.throws_ok((select format('select public.record_sellertray_provider_charge_verification_internal(%L,%L,%L,%L,null)',admin_user_id,tenant_id,repeat('2',64),gen_random_uuid())
+  from c1b_checkout_fixture),'22023','Payment observation not found in this scope','Unattributed evidence cannot be retrieved under a Business');
+select extensions.throws_ok((select format('select public.record_sellertray_provider_charge_verification_internal(%L,null,%L,%L,%L)',admin_user_id,repeat('2',64),gen_random_uuid(),
+  '{"reference":"wrong","providerStatus":"success"}') from c1b_checkout_fixture),'22023','Invalid provider verification evidence','Wrong provider reference is rejected');
+select public.record_sellertray_provider_charge_verification_internal(admin_user_id,null,repeat('2',64),gen_random_uuid(),
+  '{"reference":"qa-unassigned-first","providerStatus":"reversed"}'::jsonb) from c1b_checkout_fixture;
+select extensions.ok((select exists(select 1 from jsonb_array_elements(public.list_sellertray_provider_charge_exceptions_internal(
+  f.admin_user_id,null,null,null,20)->'items') j where j->>'eventFingerprint'=repeat('2',64)
+  and j#>>'{latestVerification,providerStatus}'='reversed' and j#>>'{latestVerification,outcome}'='not_verified_success') from c1b_checkout_fixture f),
+  'Later reversal is retained and projected instead of stale successful verification');
+select extensions.ok((select count(*)=2 from public.sellertray_provider_charge_verifications where event_fingerprint=repeat('2',64))
+  and (select count(*)=2 from public.platform_admin_audit a join c1b_checkout_fixture f on a.actor_user_id=f.admin_user_id where a.action='sellertray_provider_charge_verified'),
+  'Distinct verification attempts retain history and exact replay adds no audit');
+select extensions.throws_ok($qa$update public.sellertray_provider_charge_verifications set evidence='{}' where event_fingerprint=repeat('2',64)$qa$,
+  '55000','SellerTray commercial history is immutable','Verification evidence cannot be rewritten');
+select extensions.ok(not has_table_privilege('service_role','public.sellertray_provider_charge_verifications','INSERT')
+  and not has_function_privilege('authenticated','public.record_sellertray_provider_charge_verification_internal(uuid,uuid,text,uuid,jsonb)','EXECUTE')
+  and not exists(select 1 from public.sellertray_commercial_installment_payment_confirmations p join c1b_checkout_fixture f on f.tenant_id=p.tenant_id),
+  'Verification does not create payment and only trusted command writes evidence');
 
 select * from extensions.finish();
 rollback;
