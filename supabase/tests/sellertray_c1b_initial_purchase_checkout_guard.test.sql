@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(28);
+select extensions.plan(39);
 
 create temp table c1b_checkout_fixture (
   admin_user_id uuid not null,
@@ -261,6 +261,63 @@ select extensions.ok(not has_table_privilege('service_role','public.sellertray_p
   and not has_function_privilege('authenticated','public.record_sellertray_provider_charge_verification_internal(uuid,uuid,text,uuid,jsonb)','EXECUTE')
   and not exists(select 1 from public.sellertray_commercial_installment_payment_confirmations p join c1b_checkout_fixture f on f.tenant_id=p.tenant_id),
   'Verification does not create payment and only trusted command writes evidence');
+
+
+-- A real reserved synthetic installment; no hosted provider requests.
+select public.begin_sellertray_installment_checkout_initialization(checkout_id) from c1b_checkout_fixture;
+select public.record_sellertray_provider_charge_observation_internal(
+  repeat('4',64),s.reference,'4321',56000,'NGN',date_trunc('milliseconds',now()))
+from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
+create temp table qa_allocate as select gen_random_uuid() command_id,null::uuid verification_id,null::jsonb result;
+update qa_allocate a set verification_id=(public.record_sellertray_provider_charge_verification_internal(
+  f.admin_user_id,f.tenant_id,repeat('4',64),gen_random_uuid(),jsonb_build_object('reference',s.reference,
+    'providerStatus','success','transactionId','4321','amountSubunit',56000,'currency','NGN','paidAt',date_trunc('milliseconds',now())))->>'verificationId')::uuid
+from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
+select extensions.throws_ok((select format('select public.allocate_sellertray_verified_provider_charge_internal(%L,%L,%L,%L,%L,%L)',
+  f.owner_user_id,f.tenant_id,repeat('4',64),a.verification_id,a.command_id,'Merchant cannot allocate')
+  from c1b_checkout_fixture f cross join qa_allocate a),'42501','Business payment reconciliation capability required','Merchant cannot allocate provider money');
+select extensions.throws_ok((select format('select public.allocate_sellertray_verified_provider_charge_internal(%L,%L,%L,%L,%L,%L)',
+  f.admin_user_id,f.tenant_id,repeat('2',64),a.verification_id,a.command_id,'Unassigned observation')
+  from c1b_checkout_fixture f cross join qa_allocate a),'23514','Payment must have an exact linked Business installment checkout','Unassigned payment cannot be allocated by selecting a Business');
+select public.record_sellertray_provider_charge_verification_internal(
+  f.admin_user_id,f.tenant_id,repeat('4',64),gen_random_uuid(),jsonb_build_object('reference',s.reference,'providerStatus','reversed'))
+from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
+select extensions.throws_ok((select format('select public.allocate_sellertray_verified_provider_charge_internal(%L,%L,%L,%L,%L,%L)',
+  f.admin_user_id,f.tenant_id,repeat('4',64),a.verification_id,a.command_id,'Previously successful provider result')
+  from c1b_checkout_fixture f cross join qa_allocate a),'23514','Fresh latest exact provider verification required','Later reversal blocks an old success');
+update qa_allocate a set verification_id=(public.record_sellertray_provider_charge_verification_internal(
+  f.admin_user_id,f.tenant_id,repeat('4',64),gen_random_uuid(),jsonb_build_object('reference',s.reference,
+    'providerStatus','success','transactionId','4321','amountSubunit',56000,'currency','NGN','paidAt',date_trunc('milliseconds',now())))->>'verificationId')::uuid
+from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
+update qa_allocate a set result=public.allocate_sellertray_verified_provider_charge_internal(
+  f.admin_user_id,f.tenant_id,repeat('4',64),a.verification_id,a.command_id,'Verified exact original installment')
+from c1b_checkout_fixture f;
+select extensions.ok((select result->>'paymentConfirmed'='true' and result->>'reconciliationRequired'='true'
+  and result->>'providerProcessingCompleted'='false' from qa_allocate),'Allocation confirms through existing authority without completing processing');
+select extensions.ok((select count(*)=1 from public.sellertray_commercial_installment_payment_confirmations p join c1b_checkout_fixture f
+  on p.tenant_id=f.tenant_id and p.billing_checkout_session_id=f.checkout_id where p.amount=560 and p.provider_transaction_ref='4321'
+  and p.provider_event_fingerprint=repeat('4',64)),'Exactly one canonical payment with original callback identity');
+select extensions.ok((select (public.get_sellertray_commercial_settlement_state(f.tenant_id,f.order_id)->>'outstandingAmount')::numeric=240
+  and not exists(select 1 from public.sellertray_commercial_entitlement_events e where e.tenant_id=f.tenant_id)
+  from c1b_checkout_fixture f),'Settlement reflects confirmed money but allocation does not activate entitlement');
+select extensions.ok((select r->>'idempotentReplay'='true' and r->>'allocationId'=a.result->>'allocationId'
+  from c1b_checkout_fixture f cross join qa_allocate a cross join lateral
+  (select public.allocate_sellertray_verified_provider_charge_internal(f.admin_user_id,f.tenant_id,repeat('4',64),a.verification_id,a.command_id,'Verified exact original installment') r) q),
+  'Exact allocation retry is idempotent');
+select extensions.throws_ok((select format('select public.allocate_sellertray_verified_provider_charge_internal(%L,%L,%L,%L,%L,%L)',
+  f.admin_user_id,f.tenant_id,repeat('4',64),a.verification_id,a.command_id,'Changed reason on retry')
+  from c1b_checkout_fixture f cross join qa_allocate a),'23505','Allocation command already belongs to different facts','Altered replay rejected');
+select extensions.throws_ok((select format('select public.allocate_sellertray_verified_provider_charge_internal(%L,%L,%L,%L,%L,%L)',
+  f.admin_user_id,f.tenant_id,repeat('4',64),a.verification_id,gen_random_uuid(),'Duplicate new command')
+  from c1b_checkout_fixture f cross join qa_allocate a),'23505','Existing confirmed payment requires matching, not allocation','New command cannot duplicate confirmed payment');
+select extensions.ok((select count(*)=1 from public.platform_admin_audit a join c1b_checkout_fixture f on a.tenant_id=f.tenant_id
+  where a.action='sellertray_verified_provider_charge_allocated') and not exists(
+  select 1 from public.billing_provider_events where event_fingerprint=repeat('4',64) and processed_at is not null),
+  'Audit recorded once and provider processing not falsely completed');
+select extensions.ok(not has_table_privilege('service_role','public.sellertray_provider_charge_allocations','INSERT')
+  and not has_function_privilege('authenticated','public.allocate_sellertray_verified_provider_charge_internal(uuid,uuid,text,uuid,uuid,text)','EXECUTE')
+  and not has_function_privilege('anon','public.allocate_sellertray_verified_provider_charge_internal(uuid,uuid,text,uuid,uuid,text)','EXECUTE'),
+  'Allocation evidence writes remain behind trusted service command');
 
 select * from extensions.finish();
 rollback;
