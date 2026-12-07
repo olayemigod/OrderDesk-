@@ -1,3 +1,4 @@
+import { verifyObservedPaystackCharge } from './paystack-verification.mjs';
 type JsonRecord = Record<string, unknown>;
 type PortfolioAction = 'installments' | 'agreements';
 
@@ -117,6 +118,42 @@ Deno.serve(async (request) => {
         return json({ error: message }, 409);
       }
       return json({ error: 'Unable to record existing payment match' }, 400);
+    }
+  }
+
+  // On-demand, read-only verification of a stored observation. Never accept
+  // a provider reference from the browser and never create financial facts.
+  if (body.action === 'verify_payment_exception') {
+    const tenantId = body.tenantId === null ? null : cleanUuid(body.tenantId);
+    const fingerprint = body.eventFingerprint;
+    if ((body.tenantId !== null && !tenantId) || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint)) {
+      return json({ error: 'Choose an explicit payment observation scope' }, 400);
+    }
+    const authorize = () => rpc<boolean>('platform_admin_has_capability', {
+      p_actor_user_id: identity.userId, p_capability_code: 'admin.payments.reconcile', p_tenant_id: tenantId,
+    });
+    try {
+      if (await authorize() !== true) return json({ error: 'Payment reconciliation capability required' }, 403);
+      const scope = tenantId === null ? 'is.null' : 'eq.' + tenantId;
+      const response = await fetch(SUPABASE_URL + '/rest/v1/sellertray_provider_charge_observations?select=provider,provider_reference,provider_transaction_reference,amount_subunit,currency,provider_paid_at,tenant_id,event_fingerprint&event_fingerprint=eq.' + fingerprint + '&tenant_id=' + scope + '&limit=1', {
+        headers: { apikey: SERVICE_ROLE_KEY, authorization: 'Bearer ' + SERVICE_ROLE_KEY },
+      });
+      if (!response.ok) return json({ error: 'Unable to read payment observation' }, 502);
+      const rows = await response.json();
+      const observation = Array.isArray(rows) && rows.length === 1 ? rows[0] : null;
+      if (!observation || observation.tenant_id !== tenantId || observation.event_fingerprint !== fingerprint) {
+        return json({ error: 'Payment observation not found in this scope' }, 404);
+      }
+      const verification = await verifyObservedPaystackCharge({
+        observation, supabaseUrl: SUPABASE_URL, secretKey: Deno.env.get('PAYSTACK_SECRET_KEY') ?? '',
+      });
+      if (await authorize() !== true) return json({ error: 'Payment reconciliation capability required' }, 403);
+      return json({ ok: true, eventFingerprint: fingerprint, verification });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const safe = ['Payment verification environment not configured','A valid stored provider reference is required',
+        'Provider verification unavailable','Provider verification identity could not be established','Provider returned incomplete or unsafe payment evidence'];
+      return json({ error: safe.includes(message) ? message : 'Unable to verify payment observation' }, 502);
     }
   }
 

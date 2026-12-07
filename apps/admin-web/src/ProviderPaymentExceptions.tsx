@@ -51,6 +51,20 @@ export default function ProviderPaymentExceptions({ session, tenantId }: { sessi
   const [selected, setSelected] = useState<string | null>(null);
   const [reason, setReason] = useState('');
   const [message, setMessage] = useState('');
+  const [verification, setVerification] = useState<{ fingerprint: string; detail: Record<string, unknown> } | null>(null);
+  async function verifyPayment(fingerprint: string) {
+    if (inFlight.current || pending.current) return;
+    inFlight.current = true; setBusy(true); setError(''); setMessage(''); setVerification(null);
+    try {
+      const response = await invokeJson<{ ok?: boolean; eventFingerprint?: string; verification?: unknown }>('platform-admin-commercial', {
+        action: 'verify_payment_exception', tenantId, eventFingerprint: fingerprint,
+      }, session);
+      if (!response.ok || response.eventFingerprint !== fingerprint || !isRecord(response.verification) ||
+          response.verification.financialMutation !== false) throw new Error('Provider verification response could not be established.');
+      setVerification({ fingerprint, detail: response.verification });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to verify payment observation.'); }
+    finally { inFlight.current = false; setBusy(false); }
+  }
   const pending = useRef<{eventFingerprint: string; commandId: string; reason: string} | null>(null);
   async function recordMatch() {
     if (!selected || reason.trim().length < 6 || inFlight.current) return;
@@ -77,7 +91,7 @@ export default function ProviderPaymentExceptions({ session, tenantId }: { sessi
   }
   async function load(next: Cursor | null, nextHistory: Array<Cursor | null>) {
     if (inFlight.current || pending.current) return;
-    setSelected(null); setReason(''); setMessage('');
+    setSelected(null); setReason(''); setMessage(''); setVerification(null);
     inFlight.current = true; setBusy(true); setError(''); setPage(null);
     try {
       const result = await invokeJson<{ ok?: boolean; exceptions?: unknown }>('platform-admin-commercial', {
@@ -102,9 +116,20 @@ export default function ProviderPaymentExceptions({ session, tenantId }: { sessi
       <div className="workspace-table-wrap"><table className="workspace-table"><thead><tr><th>Provider reference</th><th>Reported amount (minor units)</th><th>Payment time</th><th>Review reason</th><th>Purchase</th><th>Review</th></tr></thead><tbody>
         {page.items.map(row => <tr key={row.eventFingerprint}><td><strong>{row.providerReference ?? 'Not recorded'}</strong><small>{row.providerTransactionReference ?? 'No transaction reference'}</small></td>
           <td>{row.amountSubunit === null || !row.currency ? 'Incomplete amount evidence' : row.currency + ' ' + row.amountSubunit.toLocaleString('en-NG')}</td><td>{date(row.providerPaidAt)}<small>Received {date(row.recordedAt)}</small></td>
-          <td><span className="workspace-status-pill warn">{labels[row.exceptionCode] ?? 'Further review required'}</span></td><td>{row.commercialOrderId ?? 'Not linked'}</td><td>{row.existingPaymentMatched ? <span className="workspace-status-pill good">Existing payment matched</span> : <button className="workspace-button subtle compact" type="button" disabled={busy || pending.current !== null} onClick={() => { setSelected(row.eventFingerprint); setReason(''); setMessage(''); }}>Match existing payment</button>}</td></tr>)}
+          <td><span className="workspace-status-pill warn">{labels[row.exceptionCode] ?? 'Further review required'}</span></td><td>{row.commercialOrderId ?? 'Not linked'}</td><td><button className="workspace-button subtle compact" type="button" disabled={busy || pending.current !== null || !row.providerReference} onClick={() => void verifyPayment(row.eventFingerprint)}>Verify with Paystack</button>{row.existingPaymentMatched ? <span className="workspace-status-pill good">Existing payment matched</span> : <button className="workspace-button subtle compact" type="button" disabled={busy || pending.current !== null} onClick={() => { setSelected(row.eventFingerprint); setReason(''); setMessage(''); }}>Match existing payment</button>}</td></tr>)}
         {!page.items.length ? <tr><td colSpan={6}><div className="workspace-empty"><strong>No matching exceptions</strong><p>No captured exceptions in this scope and page. This is not a provider balance verification.</p></div></td></tr> : null}
       </tbody></table></div>
+      {verification ? <div className="workspace-banner info" role="status">
+        <strong>Independent provider verification</strong>
+        <p>{verification.detail.outcome === 'exact_evidence_match' ? 'Provider reports success and the recorded facts match.' :
+          verification.detail.outcome === 'evidence_differs' ? 'Provider reports success but recorded evidence differs.' :
+          verification.detail.outcome === 'callback_incomplete' ? 'Provider reports success but original callback evidence is incomplete.' :
+          'Provider has not verified a successful payment.'}</p>
+        <small>Reference: {String(verification.detail.reference ?? 'Unavailable')} · Status: {String(verification.detail.providerStatus ?? 'Unknown')}
+          {typeof verification.detail.amountSubunit === 'number' ? ' · Reported amount: ' + String(verification.detail.currency) + ' ' + verification.detail.amountSubunit.toLocaleString('en-NG') + ' minor units' : ''}
+        </small>
+        <p>This is a current provider lookup, not a recorded settlement or allocation. No payment or access was changed.</p>
+      </div> : null}
       {selected ? <div className="workspace-form-stack">
         <p className="workspace-muted">The server will compare this observation against an existing confirmed installment payment. If no exact match exists, it remains unresolved. This does not confirm new money or complete provider processing.</p>
         <label>Review reason<textarea value={reason} maxLength={1000} disabled={busy || pending.current !== null} onChange={event => setReason(event.target.value)} /></label>

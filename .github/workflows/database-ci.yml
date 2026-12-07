@@ -67,6 +67,8 @@ jobs:
 
       - name: Verify platform Paystack provider environment isolation
         run: node --test supabase/functions/paystack-webhook/environment-guard.test.mjs
+      - name: Verify independent Paystack transaction lookup boundary
+        run: node --test supabase/functions/platform-admin-commercial/paystack-verification.test.mjs
 
       - name: Verify WhatsApp retired and disconnected tenant routing isolation
         run: node --test supabase/functions/whatsapp-webhook/routing-boundary.test.mjs
