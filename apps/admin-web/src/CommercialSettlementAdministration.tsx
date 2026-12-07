@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import MerchantSelector from './MerchantSelector';
 import PurchaseRecoveryReview from './PurchaseRecoveryReview';
+import ProviderPaymentExceptions from './ProviderPaymentExceptions';
 import { invokeJson } from './supabase';
 
 type CapabilitySet = { canAdjust: boolean; canConfirmDirectPayment: boolean; canManageInstallments: boolean };
@@ -219,6 +220,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
       <MerchantSelector session={session} selectedIds={tenantId ? new Set([tenantId]) : new Set()} mode="single" showCommercialPortfolio={false} onChange={chooseMerchant} />
     </section>
 
+    <ProviderPaymentExceptions key={tenantId || 'unattributed'} session={session} tenantId={tenantId || null} />
     {loading ? <div className="workspace-banner info">Loading authoritative settlement state…</div> : null}
     {error ? <div className="workspace-banner error">{error}<button className="workspace-button text" type="button" onClick={() => setError(null)}>Dismiss</button></div> : null}
     {message ? <div className="workspace-banner success">{message}<button className="workspace-button text" type="button" onClick={() => setMessage(null)}>Dismiss</button></div> : null}

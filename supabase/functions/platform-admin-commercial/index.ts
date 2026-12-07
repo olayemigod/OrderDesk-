@@ -65,6 +65,34 @@ Deno.serve(async (request) => {
     }
   }
 
+  // Explicit Business scope, or a separate platform-authorized unattributed
+  // queue. The browser never supplies the actor identity.
+  if (body.action === 'payment_exceptions') {
+    const tenantId = body.tenantId === null ? null : cleanUuid(body.tenantId);
+    if (body.tenantId !== null && !tenantId) return json({ error: 'Choose an explicit payment exception scope' }, 400);
+    const limit = body.limit ?? 20;
+    const before = body.beforeRecordedAt ?? null;
+    const fingerprint = body.beforeFingerprint ?? null;
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 50 ||
+        (before === null) !== (fingerprint === null) ||
+        (before !== null && (typeof before !== 'string' || before.length > 48 || !Number.isFinite(Date.parse(before)))) ||
+        (fingerprint !== null && (typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint)))) {
+      return json({ error: 'Invalid payment exception page' }, 400);
+    }
+    try {
+      const exceptions = await rpc<JsonRecord>('list_sellertray_provider_charge_exceptions_internal', {
+        p_actor_user_id: identity.userId, p_tenant_id: tenantId,
+        p_before_recorded_at: before, p_before_fingerprint: fingerprint, p_limit: limit,
+      });
+      return json({ ok: true, exceptions });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Payment reconciliation capability required') {
+        return json({ error: error.message }, 403);
+      }
+      return json({ error: 'Unable to load payment exceptions' }, 400);
+    }
+  }
+
   const action = cleanAction(body.action);
   if (!action) return json({ error: 'Unsupported commercial portfolio action' }, 400);
 

@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(7);
+select extensions.plan(17);
 
 create temp table c1b_checkout_fixture (
   admin_user_id uuid not null,
@@ -162,5 +162,64 @@ select extensions.ok((select r->>'reviewCode'='verify_provider_payment_history'
   from c1b_checkout_fixture f
   cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,f.order_id) r) q),
   'Actual governed checkout reservation blocks unpaid-only recovery classification');
+
+-- Capture a linked pending callback and two unassigned observations.
+select public.record_sellertray_provider_charge_observation_internal(
+  repeat('1',64),s.reference,'qa-linked-charge',56000,'NGN',now())
+from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
+select public.record_sellertray_provider_charge_observation_internal(
+  repeat('2',64),'qa-unassigned-first','qa-orphan-1',10000,'NGN',now());
+select public.record_sellertray_provider_charge_observation_internal(
+  repeat('3',64),'qa-unassigned-second','qa-orphan-2',20000,'NGN',now());
+select extensions.ok((select r->>'readOnly'='true' and jsonb_array_length(r->'items')=1
+  and r#>>'{items,0,eventFingerprint}'=repeat('1',64)
+  and r#>>'{items,0,exceptionCode}'='receipt_missing'
+  from c1b_checkout_fixture f cross join lateral
+  (select public.list_sellertray_provider_charge_exceptions_internal(f.admin_user_id,f.tenant_id,null,null,20) r) q),
+  'Business queue exposes only linked unresolved evidence');
+select extensions.ok((select r#>>'{items,0,exceptionCode}'='unattributed' and r->>'hasMore'='true'
+  and r#>>'{items,0,commercialOrderId}' is null
+  from c1b_checkout_fixture f cross join lateral
+  (select public.list_sellertray_provider_charge_exceptions_internal(f.admin_user_id,null,null,null,1) r) q),
+  'Unattributed queue is separate and bounded');
+select extensions.ok((select r#>>'{items,0,eventFingerprint}'<>p#>>'{items,0,eventFingerprint}'
+  from c1b_checkout_fixture f
+  cross join lateral (select public.list_sellertray_provider_charge_exceptions_internal(f.admin_user_id,null,null,null,1) p) q
+  cross join lateral (select public.list_sellertray_provider_charge_exceptions_internal(f.admin_user_id,null,
+    (p#>>'{nextCursor,beforeRecordedAt}')::timestamptz,p#>>'{nextCursor,beforeFingerprint}',1) r) n),
+  'Cursor advances without duplicating the first exception');
+select extensions.throws_ok(
+  (select format('select public.list_sellertray_provider_charge_exceptions_internal(%L,%L,null,null,20)',owner_user_id,tenant_id) from c1b_checkout_fixture),
+  '42501','Payment reconciliation capability required','Merchant cannot inspect internal payment exception evidence');
+insert into public.billing_provider_events(provider,event_fingerprint,event_type,tenant_id,provider_reference,processed_at)
+select 'paystack',repeat('1',64),'charge.success',f.tenant_id,s.reference,now()
+from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
+select extensions.ok((select jsonb_array_length(public.list_sellertray_provider_charge_exceptions_internal(
+  f.admin_user_id,f.tenant_id,null,null,20)->'items')=0 from c1b_checkout_fixture f),
+  'Normally processed receipt is excluded from exceptions without asserting payment confirmation');
+select extensions.ok(not has_function_privilege('authenticated','public.list_sellertray_provider_charge_exceptions_internal(uuid,uuid,timestamptz,text,integer)','EXECUTE')
+  and not has_function_privilege('anon','public.list_sellertray_provider_charge_exceptions_internal(uuid,uuid,timestamptz,text,integer)','EXECUTE')
+  and has_function_privilege('service_role','public.list_sellertray_provider_charge_exceptions_internal(uuid,uuid,timestamptz,text,integer)','EXECUTE'),
+  'Queue requires trusted server transport');
+create temp table qa_payment_support as select gen_random_uuid() actor_id;
+insert into auth.users(id,email,aud,role,created_at,updated_at)
+select actor_id,'payment-support-'||left(actor_id::text,8)||'@example.com','authenticated','authenticated',now(),now() from qa_payment_support;
+insert into public.platform_admins(user_id,role) select actor_id,'support' from qa_payment_support;
+insert into public.platform_admin_capability_grant_versions(grantee_user_id,capability_code,scope_kind,tenant_id,enabled,created_by_user_id,reason)
+select a.actor_id,'admin.payments.reconcile','tenant',f.tenant_id,true,f.admin_user_id,'Synthetic scoped reconciliation test'
+from qa_payment_support a cross join c1b_checkout_fixture f;
+select extensions.ok((select public.list_sellertray_provider_charge_exceptions_internal(a.actor_id,f.tenant_id,null,null,20)->>'readOnly'='true'
+  from qa_payment_support a cross join c1b_checkout_fixture f),
+  'Tenant-scoped support reconciliation grant can read its own Business queue');
+select extensions.throws_ok(
+  (select format('select public.list_sellertray_provider_charge_exceptions_internal(%L,null,null,null,20)',actor_id) from qa_payment_support),
+  '42501','Payment reconciliation capability required','Tenant-scoped support cannot inspect unattributed queue');
+select extensions.throws_ok(
+  (select format('select public.list_sellertray_provider_charge_exceptions_internal(%L,%L,null,null,20)',actor_id,gen_random_uuid()) from qa_payment_support),
+  '42501','Payment reconciliation capability required','Tenant-scoped support cannot inspect another Business queue');
+select extensions.throws_ok(
+  (select format('select public.list_sellertray_provider_charge_exceptions_internal(%L,null,null,null,51)',admin_user_id) from c1b_checkout_fixture),
+  '22023','Invalid payment exception page','Unbounded reads are denied');
+
 select * from extensions.finish();
 rollback;
