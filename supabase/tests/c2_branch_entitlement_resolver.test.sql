@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(45);
+select extensions.plan(53);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -351,5 +351,43 @@ select extensions.ok((select x->'offlineValidUntil'='null'::jsonb
  from c2_branch_resolver_fixture f cross join lateral
  (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_a_id) x) q),
  'Inactive Branch cannot receive an offline lease');
+
+-- The current commercial gate and target evidence remain distinct. In
+-- particular a legacy-only writable Branch is not a C2-entitled Branch.
+select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok((select public.sellertray_current_branch_operational_access_internal(tenant_id,branch_d_id,actor_user_id)
+  and not public.sellertray_current_branch_operational_access_internal(tenant_id,branch_a_id,actor_user_id)
+  and not public.sellertray_current_branch_operational_access_internal(tenant_id,branch_d_id,gen_random_uuid())
+  from c2_branch_resolver_fixture),'Current operation requires writable Business, active Branch and current assigned actor');
+select extensions.ok((select x->>'currentCanWrite'='true' and x->>'candidateCanWrite'='false'
+  and x->>'runtimeCutoverActive'='false' and x->>'candidateReasonCode'='subscription_missing'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select public.sellertray_branch_runtime_cutover_candidate_internal(f.tenant_id,f.branch_d_id,f.actor_user_id) x) q),
+  'Legacy-only Branch keeps current access but cannot manufacture target entitlement');
+select extensions.throws_ok((select format('select public.sellertray_branch_runtime_cutover_candidate_internal(%L,%L,%L)',
+  tenant_id,branch_b_id,gen_random_uuid()) from c2_branch_resolver_fixture),
+  '42501','SellerTray Branch read access required','Target inspection cannot use an unrelated actor');
+select extensions.ok(not has_function_privilege('authenticated','public.sellertray_current_branch_operational_access_internal(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.sellertray_branch_runtime_cutover_candidate_internal(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.sellertray_branch_runtime_cutover_candidate_internal(uuid,uuid,uuid)','EXECUTE'),
+ 'Internal actor-bearing operational and candidate checks cannot be invoked by merchant clients');
+select extensions.ok((select bool_and(position('sellertray_current_branch_operational_access_internal(' in pg_get_functiondef(signature::regprocedure))>0)
+  from (values ('public.create_sellertray_pos_order_atomic(uuid,uuid,uuid,uuid,text,text,text,jsonb)'),
+    ('public.create_sellertray_pos_order_idempotent(uuid,uuid,uuid,uuid,text,text,text,jsonb,uuid)'),
+    ('public.apply_sellertray_inventory_operation(uuid,uuid,uuid,uuid,text,numeric,text,text,text,text,uuid)'),
+    ('public.checkout_sellertray_pos_sale(uuid,uuid,jsonb,boolean,uuid,uuid)'),
+    ('public.record_sellertray_shift_cash_movement(uuid,uuid,text,numeric,text,text,text,text,uuid)'),
+    ('public.receive_sellertray_purchase_order(uuid,uuid,text,text,jsonb)')) commands(signature)),
+  'All six enumerated command boundaries consume the current shared operational check');
+select extensions.throws_ok((select format('select public.create_sellertray_pos_order_atomic(%L::uuid,%L::uuid,%L::uuid,null::uuid,null::text,null::text,null::text,%L::jsonb)',
+ tenant_id,branch_a_id,actor_user_id,'[]') from c2_branch_resolver_fixture),
+ '42501','You do not have access to sell from this Branch','Actual POS command cannot start a sale in an inactive Branch');
+update public.tenant_subscriptions s set status='suspended' from c2_branch_resolver_fixture f where s.tenant_id=f.tenant_id;
+select extensions.ok((select not public.sellertray_current_branch_operational_access_internal(tenant_id,branch_d_id,actor_user_id)
+  from c2_branch_resolver_fixture),'Current commercial restriction remains enforced on an otherwise permitted Branch');
+select extensions.throws_ok((select format('select public.create_sellertray_pos_order_idempotent(%L::uuid,%L::uuid,%L::uuid,null::uuid,null::text,null::text,null::text,%L::jsonb,%L::uuid)',
+ tenant_id,branch_d_id,actor_user_id,'[]',gen_random_uuid()) from c2_branch_resolver_fixture),
+ '42501','SellerTray subscription is read-only','Actual replay draft command revalidates current commercial access');
+
 select * from extensions.finish();
 rollback;
