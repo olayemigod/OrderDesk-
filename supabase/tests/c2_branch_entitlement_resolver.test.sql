@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(43);
+select extensions.plan(45);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -342,5 +342,14 @@ select extensions.ok(not has_function_privilege('anon','public.get_sellertray_cu
  and not has_function_privilege('service_role','public.get_sellertray_current_branch_access(uuid,uuid)','EXECUTE'),
  'Current merchant projection cannot be called anonymously or by service-role impersonation');
 
+select extensions.ok((select x->>'actorUserId'=f.actor_user_id::text
+ and (x->>'offlineValidUntil')::timestamptz <= (x->>'resolvedAt')::timestamptz+interval '24 hours'
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_b_id) x) q
+ where x->>'accessMode'='full'),'Current writable projection is actor-bound and offline deadline is bounded');
+select extensions.ok((select x->'offlineValidUntil'='null'::jsonb
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_a_id) x) q),
+ 'Inactive Branch cannot receive an offline lease');
 select * from extensions.finish();
 rollback;

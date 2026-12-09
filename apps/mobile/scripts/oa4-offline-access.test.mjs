@@ -17,3 +17,26 @@ test('cached entitlement expires at the authoritative boundary', () => {
 test('legacy active access retains its existing unbounded compatibility semantics', () => {
   assert.equal(allowed({ canWrite: true, validUntil: null }), true);
 });
+
+import { isCachedBranchAccessAllowed as branchAllowed } from '../src/data/offlineAccessPolicy.ts';
+const observed = Date.parse('2026-12-09T09:00:00Z');
+const grant = {version:2,tenantId:'a',branchId:'b',actorUserId:'cashier',canWrite:true,
+ resolvedAt:new Date(observed).toISOString(),offlineValidUntil:new Date(observed+3600000).toISOString(),
+ localRequestStartedAt:observed-1000,localReceivedAt:observed+1000};
+test('branch grant is bounded by server deadline including request latency', () => {
+ assert.equal(branchAllowed(grant,'a','b','cashier',observed+3598999),true);
+ assert.equal(branchAllowed(grant,'a','b','cashier',observed+3599000),false);
+});
+test('other tenant, branch, cashier, legacy grant and rollback fail closed', () => {
+ assert.equal(branchAllowed(grant,'other','b','cashier',observed+2000),false);
+ assert.equal(branchAllowed(grant,'a','other','cashier',observed+2000),false);
+ assert.equal(branchAllowed(grant,'a','b','other',observed+2000),false);
+ assert.equal(branchAllowed({canWrite:true,validUntil:null},'a','b','cashier',observed+2000),false);
+ assert.equal(branchAllowed(grant,'a','b','cashier',observed),false);
+});
+test('denial, malformed or excessive lease cannot enable local sale', () => {
+ for(const value of [{...grant,canWrite:false},{...grant,offlineValidUntil:null},{...grant,offlineValidUntil:'invalid'},
+  {...grant,offlineValidUntil:new Date(observed+86400001).toISOString()},{...grant,version:3}]) {
+   assert.equal(branchAllowed(value,'a','b','cashier',observed+2000),false);
+ }
+});

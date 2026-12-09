@@ -60,7 +60,8 @@ begin
     when v_role in ('owner','manager') then 'review_billing'
     else 'contact_business_owner' end;
   return jsonb_build_object(
-    'version',1,'tenantId',p_tenant_id,'branchId',p_branch_id,
+    'version',1,'tenantId',p_tenant_id,'branchId',p_branch_id,'actorUserId',v_actor,
+    'offlineValidUntil',case when v_allowed then least(v_now+interval '24 hours',coalesce(v_end,'infinity'::timestamptz)) else null end,
     'resolvedAt',v_now,'runtimeAuthority','business_compatibility',
     'runtimeCutoverActive',false,'effectiveStatus',v_status,
     'accessMode',case when v_allowed then 'full' else 'read_only' end,

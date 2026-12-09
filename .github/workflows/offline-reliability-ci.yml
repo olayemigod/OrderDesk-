@@ -110,4 +110,6 @@ jobs:
       - name: Typecheck mobile offline payment parity
         run: npm run typecheck
       - name: Verify SellerTray offline contracts
-        run: node scripts/offline-preflight.mjs
+        run: |
+          node scripts/offline-preflight.mjs
+          node --experimental-strip-types --test scripts/oa4-offline-access.test.mjs

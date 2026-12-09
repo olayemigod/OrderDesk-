@@ -1,14 +1,67 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { isCachedOperationalAccessAllowed, type CachedOperationalAccess } from './offlineAccessPolicy';
+import { supabase } from '../lib/supabase';
+import { parseBranchAccess, type Access } from './branchAccessProjection';
+import { isLikelyConnectivityError } from './connectivityError';
+import { isCachedBranchAccessAllowed, type BranchOperationalAccess, type CachedOperationalAccess } from './offlineAccessPolicy';
 
-const key = (tenantId: string, actorUserId: string) => `sellertray.operational-access.v1:${tenantId}:${actorUserId}`;
-
+// Retain the old writer for legacy subscription consumers, but it can no
+// longer authorize a new local sale. Existing outbox records remain intact.
 export async function cacheOperationalAccess(tenantId: string, actorUserId: string, access: CachedOperationalAccess): Promise<void> {
-  await AsyncStorage.setItem(key(tenantId, actorUserId), JSON.stringify(access));
+  await AsyncStorage.setItem(`sellertray.operational-access.v1:${tenantId}:${actorUserId}`, JSON.stringify(access));
 }
 
-export async function assertCachedOperationalAccess(tenantId: string, actorUserId: string): Promise<void> {
-  let value: CachedOperationalAccess | null = null;
-  try { const raw = await AsyncStorage.getItem(key(tenantId, actorUserId)); value = raw ? JSON.parse(raw) as CachedOperationalAccess : null; } catch { /* Missing or invalid authority fails closed. */ }
-  if (!isCachedOperationalAccessAllowed(value)) throw new Error('Connect to SellerTray to confirm this Business is ready for selling. Setup, payment or plan access may need attention.');
+const key = (tenantId: string, branchId: string, actorUserId: string) => `sellertray.operational-access.v2:${tenantId}:${branchId}:${actorUserId}`;
+const inFlight = new Map<string, Promise<Access>>();
+const invalidated = new Set<string>();
+
+export async function assertOfflineActor(actorUserId: string): Promise<void> {
+  const { data, error } = await supabase.auth.getSession();
+  if (error) throw error;
+  if (!actorUserId || data.session?.user.id !== actorUserId) throw new Error('Sign in as the original cashier to continue this sale.');
+}
+
+export function loadCurrentBranchAccess(tenantId: string, branchId: string, actorUserId: string): Promise<Access> {
+  const scope = key(tenantId, branchId, actorUserId);
+  const existing = inFlight.get(scope);
+  if (existing) return existing;
+  const request = (async () => {
+    try {
+      await assertOfflineActor(actorUserId);
+      const localRequestStartedAt = Date.now();
+      const { data,error } = await supabase.rpc('get_sellertray_current_branch_access',{p_tenant_id:tenantId,p_branch_id:branchId});
+      if (error) throw error;
+      const access = parseBranchAccess(data,tenantId,branchId,actorUserId);
+      await assertOfflineActor(actorUserId);
+      const record: BranchOperationalAccess = {
+        version: 2, tenantId, branchId, actorUserId, canWrite:access.accessMode==='full',
+        resolvedAt:access.resolvedAt, offlineValidUntil:access.offlineValidUntil,
+        localRequestStartedAt,localReceivedAt:Date.now(),
+      };
+      invalidated.add(scope);
+      await AsyncStorage.setItem(scope,JSON.stringify(record));
+      invalidated.delete(scope);
+      return access;
+    } catch (error) {
+      // A transport outage does not erase a valid bounded snapshot. A server
+      // denial, malformed response or identity failure invalidates it.
+      if (!isLikelyConnectivityError(error)) {
+        invalidated.add(scope);
+        await AsyncStorage.removeItem(scope).catch(() => undefined);
+      }
+      throw error;
+    }
+  })();
+  inFlight.set(scope,request);
+  void request.then(()=>inFlight.delete(scope),()=>inFlight.delete(scope));
+  return request;
+}
+
+export async function assertCachedOperationalAccess(tenantId: string, branchId: string, actorUserId: string): Promise<void> {
+  await assertOfflineActor(actorUserId);
+  const scope = key(tenantId,branchId,actorUserId);
+  let value: unknown = null;
+  try { const raw = await AsyncStorage.getItem(scope); value = raw ? JSON.parse(raw) : null; } catch { /* Missing or invalid authority fails closed. */ }
+  if (invalidated.has(scope) || !isCachedBranchAccessAllowed(value,tenantId,branchId,actorUserId)) {
+    throw new Error('Connect to SellerTray to confirm this Branch is ready for offline selling. Access may have expired or require setup or payment.');
+  }
 }
