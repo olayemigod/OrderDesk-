@@ -109,7 +109,7 @@ select extensions.ok(
     where n.nspname='public'
       and p.proname='record_sellertray_shift_cash_movement'
       and pg_get_function_identity_arguments(p.oid) like '%p_command_id text%'
-      and lower(pg_get_functiondef(p.oid)) like '%sellertray_user_can_operate_branch%'
+      and lower(pg_get_functiondef(p.oid)) like '%sellertray_current_branch_operational_access_internal%'
       and lower(pg_get_functiondef(p.oid)) like '%sellertray_user_has_capability%'
       and lower(pg_get_functiondef(p.oid)) like '%staff can record cash activity only in their own open shift%'
   ),

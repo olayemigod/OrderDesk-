@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(53);
+select extensions.plan(58);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -388,6 +388,35 @@ select extensions.ok((select not public.sellertray_current_branch_operational_ac
 select extensions.throws_ok((select format('select public.create_sellertray_pos_order_idempotent(%L::uuid,%L::uuid,%L::uuid,null::uuid,null::text,null::text,null::text,%L::jsonb,%L::uuid)',
  tenant_id,branch_d_id,actor_user_id,'[]',gen_random_uuid()) from c2_branch_resolver_fixture),
  '42501','SellerTray subscription is read-only','Actual replay draft command revalidates current commercial access');
+
+
+select extensions.ok(
+  position('orderdesk_subscription_can_write' in pg_get_functiondef('public.sellertray_current_branch_operational_access_internal(uuid,uuid,uuid)'::regprocedure))>0
+  and position('sellertray_user_can_operate_branch' in pg_get_functiondef('public.sellertray_current_branch_operational_access_internal(uuid,uuid,uuid)'::regprocedure))>0,
+  'Common predicate retains commercial AND operator Branch authority underlying existing source contracts');
+select extensions.ok((select bool_and(position('sellertray_current_branch_operational_access_internal(' in pg_get_functiondef(signature::regprocedure))>0)
+  from (values ('public.create_sellertray_stock_transfer(uuid,uuid,uuid,text,text,jsonb,uuid)'),
+    ('public.dispatch_sellertray_stock_transfer(uuid,uuid,uuid)'),
+    ('public.receive_sellertray_stock_transfer(uuid,uuid,uuid)'),
+    ('public.cancel_sellertray_stock_transfer(uuid,uuid,text,uuid)'),
+    ('public.start_sellertray_stock_count(uuid,uuid,text,text,uuid)'),
+    ('public.capture_sellertray_stock_count_item(uuid,uuid,uuid,uuid,numeric,uuid)'),
+    ('public.submit_sellertray_stock_count(uuid,uuid,uuid)'),
+    ('public.apply_sellertray_stock_count(uuid,uuid,uuid)'),
+    ('public.return_sellertray_pos_sale(uuid,uuid,uuid,text,jsonb,text,text)'),
+    ('public.record_sellertray_business_expense(uuid,uuid,text,uuid,uuid,text,numeric,text,text,text,uuid)'),
+    ('public.collect_sellertray_customer_receivable(uuid,uuid,uuid,numeric,uuid)'),
+    ('public.confirm_sellertray_offline_payment(uuid,uuid,text)')) commands(signature)),
+  'All twelve additional stock, return, expense and human-payment commands consume shared current access');
+select extensions.ok((select bool_and(position('sellertray_user_can_manage_order_payment' in pg_get_functiondef(signature::regprocedure))>0)
+  from (values ('public.collect_sellertray_customer_receivable(uuid,uuid,uuid,numeric,uuid)'),('public.confirm_sellertray_offline_payment(uuid,uuid,text)')) commands(signature)),
+  'Both human-payment commands retain the existing separate order-payment permission');
+select extensions.throws_ok((select format('select public.start_sellertray_stock_count(%L,%L,%L,%L,%L)',
+ tenant_id,branch_d_id,'C2 restricted count','Test current access',actor_user_id) from c2_branch_resolver_fixture),
+ '42501','SellerTray subscription is read-only','Stock-count creation is blocked by current commercial restriction');
+select extensions.throws_ok((select format('select public.create_sellertray_stock_transfer(%L,%L,%L,%L,%L,%L::jsonb,%L)',
+ tenant_id,branch_b_id,branch_d_id,'C2 restricted transfer','Test current access','[{}]',actor_user_id) from c2_branch_resolver_fixture),
+ '42501','SellerTray subscription is read-only','Stock transfer creation is blocked by current commercial restriction');
 
 select * from extensions.finish();
 rollback;
