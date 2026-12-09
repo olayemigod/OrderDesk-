@@ -145,7 +145,7 @@ export default function RedesignWorkspace() {
     () => branches.find((branch) => branch.id === activeBranchId) ?? branches[0] ?? null,
     [activeBranchId, branches],
   );
-  const branchAccess = useCurrentBranchAccess(activeBusiness?.id ?? '',activeBranch?.id ?? '',activeBusiness?.id ?? '');
+  const branchAccess = useCurrentBranchAccess(activeBusiness?.id ?? '',activeBranch?.id ?? '',offline.actorUserId);
   const branchOrders = useMemo(
     () => activeBranch ? orders.filter((order) => order.branchId === activeBranch.id) : orders,
     [activeBranch, orders],

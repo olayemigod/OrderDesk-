@@ -115,7 +115,7 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
   const pendingInvitationId = pendingInvitationIdFromBrowser();
   const business = managementBusinesses.find((row) => row.id === businessId) ?? null;
   const branch = branches.find((row) => row.id === branchId) ?? null;
-  const branchAccess = useCurrentBranchAccess(business?.id ?? '',branch?.id ?? '',session?.access_token ?? '');
+  const branchAccess = useCurrentBranchAccess(business?.id ?? '',branch?.id ?? '',session?.user.id ?? '');
 
   async function loadBusinesses() {
     setLoading(true); setError(null);
@@ -308,4 +308,3 @@ function Status({ title: heading, body, action }: { title: string; body: string;
 function merchantRole(value: unknown): MerchantRole { return value === 'owner' || value === 'manager' || value === 'staff' ? value : 'staff'; }
 function accountInitial(value: string | undefined): string { return value?.trim().charAt(0).toUpperCase() || 'S'; }
 function title(value: string): string { return value ? value[0].toUpperCase() + value.slice(1) : value; }
-function statusText(value: string): string { return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase()); }
