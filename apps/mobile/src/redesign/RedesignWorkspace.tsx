@@ -10,6 +10,7 @@ import { loadOrderById } from '../data/ordersRepository';
 import type { MerchantOrder } from '../domain/order';
 import { orderTotal } from '../domain/order';
 import { useBusinesses } from '../hooks/useBusinesses';
+import { branchAccessLabel, branchRecoveryLabel, useCurrentBranchAccess } from '../hooks/useCurrentBranchAccess';
 import { useMerchantNotifications } from '../hooks/useMerchantNotifications';
 import { useOfflineSalesSync } from '../hooks/useOfflineSalesSync';
 import { useOrders } from '../hooks/useOrders';
@@ -144,6 +145,7 @@ export default function RedesignWorkspace() {
     () => branches.find((branch) => branch.id === activeBranchId) ?? branches[0] ?? null,
     [activeBranchId, branches],
   );
+  const branchAccess = useCurrentBranchAccess(activeBusiness?.id ?? '',activeBranch?.id ?? '',activeBusiness?.id ?? '');
   const branchOrders = useMemo(
     () => activeBranch ? orders.filter((order) => order.branchId === activeBranch.id) : orders,
     [activeBranch, orders],
@@ -315,6 +317,7 @@ export default function RedesignWorkspace() {
   }
 
   async function refreshWorkspace() {
+    branchAccess.refresh();
     const tenantId = activeBusiness?.id ?? '';
     if (!tenantId) return;
     const branchId = activeBranch?.id ?? '';
@@ -490,6 +493,14 @@ export default function RedesignWorkspace() {
         />
       ) : null}
 
+      {activeBranch ? (
+        <View style={[styles.branchSwitcher, appearance.dark && darkStyles.card]}>
+          <Text style={[styles.branchName, appearance.dark && darkStyles.titleText]}>{branchAccess.loading ? 'Checking Branch access…' : branchAccessLabel(branchAccess.access)}</Text>
+          {branchAccess.access?.validUntil ? <Text style={[styles.branchCode, appearance.dark && darkStyles.bodyText]}>Current access boundary: {new Date(branchAccess.access.validUntil).toLocaleString()}</Text> : null}
+          {branchAccess.access?.accessMode === 'read_only' ? <Text style={[styles.branchCode, appearance.dark && darkStyles.bodyText]}>{branchRecoveryLabel(branchAccess.access)}. Existing history remains available.</Text> : null}
+          {!branchAccess.access && !branchAccess.loading ? <Text style={[styles.branchCode, appearance.dark && darkStyles.bodyText]}>Connect and refresh to confirm current access. Offline sales still follow the saved access rules.</Text> : null}
+        </View>
+      ) : null}
       {workspaceError ? (
         <View style={[styles.errorCard, appearance.dark && darkStyles.errorCard]}>
           <Ionicons name="alert-circle-outline" size={22} color={theme.colors.danger} />

@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(39);
+select extensions.plan(43);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -322,5 +322,25 @@ update public.tenant_members m set role='owner' from c2_branch_resolver_fixture 
 select set_config('request.jwt.claim.role','authenticated',true);
 select extensions.ok((select (public.get_sellertray_business_branch_subscription_summary(tenant_id,'2026-10-15T00:00:00Z')->>'branchCount')::integer=3
   from c2_branch_resolver_fixture),'Owner can read the Business aggregate under authenticated authority');
+
+-- Current display projection uses server time and identity, not a
+-- caller-selected C2 time. Legacy compatibility is still the live gate.
+select extensions.ok((select x->>'runtimeAuthority'='business_compatibility' and x->>'runtimeCutoverActive'='false'
+ and x->>'tenantId'=f.tenant_id::text and x->>'branchId'=f.branch_b_id::text
+ and (x->>'resolvedAt')::timestamptz=now()
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_b_id) x) q),
+ 'Current Branch access is server-timed and does not claim runtime cutover');
+select extensions.ok((select x->>'accessMode'='read_only' and x->>'reasonCode'='branch_inactive'
+ and x->>'recoveryAction'='review_branch'
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_a_id) x) q),
+ 'Inactive Branch exposes a distinct current access restriction');
+select extensions.throws_ok((select format('select public.get_sellertray_current_branch_access(%L,%L)',gen_random_uuid(),branch_b_id)
+ from c2_branch_resolver_fixture),'42501','SellerTray Branch read access required','Cross-Business Branch identity is denied');
+select extensions.ok(not has_function_privilege('anon','public.get_sellertray_current_branch_access(uuid,uuid)','EXECUTE')
+ and not has_function_privilege('service_role','public.get_sellertray_current_branch_access(uuid,uuid)','EXECUTE'),
+ 'Current merchant projection cannot be called anonymously or by service-role impersonation');
+
 select * from extensions.finish();
 rollback;
