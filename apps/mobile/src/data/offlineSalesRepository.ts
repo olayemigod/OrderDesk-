@@ -329,7 +329,7 @@ function classifySyncFailure(error: unknown): { status: 'pending' | 'needs_revie
     return { status: 'failed', message: error.message || 'SellerTray could not sync this offline sale.' };
   }
   if (isLikelyConnectivityError(error)) return { status: 'pending', message: 'Waiting for a connection.' };
-  const message = error instanceof Error && error.message ? error.message : 'SellerTray could not sync this offline sale.';
+  const message = error instanceof Error && error.message ? error.message : error && typeof error === 'object' && 'message' in error && typeof error.message === 'string' ? error.message : 'SellerTray could not sync this offline sale.';
   if (/permission|access|stock|price|unit|uom|branch|shift|register|read-only|customer|override|tax|bank|card|terminal|payment|evidence|reference|verification/i.test(message)) return { status: 'needs_review', message };
   return { status: 'failed', message };
 }

@@ -17,7 +17,7 @@ const invalidated = new Set<string>();
 export async function assertOfflineActor(actorUserId: string): Promise<void> {
   const { data, error } = await supabase.auth.getSession();
   if (error) throw error;
-  if (!actorUserId || data.session?.user.id !== actorUserId) throw new Error('Sign in as the original cashier to continue this sale.');
+  if (!actorUserId || data.session?.user.id !== actorUserId) throw new Error('Cashier access changed. Sign in as the original cashier to continue this sale.');
 }
 
 export function loadCurrentBranchAccess(tenantId: string, branchId: string, actorUserId: string): Promise<Access> {
