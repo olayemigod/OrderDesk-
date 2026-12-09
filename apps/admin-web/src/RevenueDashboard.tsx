@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { invokeJson } from './supabase';
 
-type Money = { period: string; currency: string; merchant_gmv: number; merchant_returns: number; installment_collections: number; commercial_order_value: number };
+type Money = { period: string; currency: string; merchant_gmv: number; merchant_returns: number; installment_collections: number; commercial_order_value: number; direct_collections?: number; closed_order_value?: number };
 type RevenueSummary = { generatedAt: string; startAt: string; previousStartAt: string; money: Money[]; outstanding: { currency: string; balance: number }[]; coverage: Record<string, string> };
 type RevenueResponse = { summary: RevenueSummary };
 
@@ -44,17 +44,21 @@ export default function RevenueDashboard({ session, refreshKey }: { session: Ses
         return <section className="workspace-panel admin-currency-report" key={row.currency}>
           <div className="admin-currency-heading"><div><span className="admin-currency-code">{row.currency}</span><div><h2>{currencyName(row.currency)}</h2><p>Current {days}-day commercial position</p></div></div><span className="workspace-status-pill good">Governed facts</span></div>
           <div className="admin-financial-kpis">
-            <FinancialCard label="Confirmed collections" value={money(row.installment_collections,row.currency)} delta={row.installment_collections-previousCollections} previous={previousCollections} currency={row.currency} />
-            <FinancialCard label="Commercial order value" value={money(row.commercial_order_value,row.currency)} delta={row.commercial_order_value-previousOrderValue} previous={previousOrderValue} currency={row.currency} />
-            <article className="admin-financial-card exposure"><span>Outstanding installments</span><strong>{money(outstanding,row.currency)}</strong><small>Current confirmed exposure</small></article>
+            <FinancialCard label="Confirmed gateway collections" value={money(row.installment_collections,row.currency)} delta={row.installment_collections-previousCollections} previous={previousCollections} currency={row.currency} />
+            <FinancialCard label={typeof row.closed_order_value === 'number' ? 'Open purchase value' : 'Commercial order value'} value={money(row.commercial_order_value,row.currency)} delta={row.commercial_order_value-previousOrderValue} previous={previousOrderValue} currency={row.currency} />
+            <article className="admin-financial-card exposure"><span>Outstanding installments</span><strong>{money(outstanding,row.currency)}</strong><small>Current collectible balance</small></article>
           </div>
+          {typeof row.direct_collections === 'number' || typeof row.closed_order_value === 'number' ? <div className="admin-financial-kpis">
+            {typeof row.direct_collections === 'number' ? <FinancialCard label="Confirmed direct collections" value={money(row.direct_collections,row.currency)} delta={row.direct_collections-(previous?.direct_collections ?? 0)} previous={previous?.direct_collections ?? 0} currency={row.currency} /> : null}
+            {typeof row.closed_order_value === 'number' ? <FinancialCard label="Cancelled / replaced purchase value" value={money(row.closed_order_value,row.currency)} delta={row.closed_order_value-(previous?.closed_order_value ?? 0)} previous={previous?.closed_order_value ?? 0} currency={row.currency} /> : null}
+          </div> : null}
           <div className="admin-report-links"><span>Investigate the underlying commercial records</span><div><a href={routeHref('commercial/orders')}>Commercial Orders</a><a href={routeHref('commercial/settlement')}>Payments & Settlement</a><a href={routeHref('commercial/installments')}>Installments</a></div></div>
         </section>;
       })}</div> : <section className="workspace-panel"><div className="workspace-empty"><strong>No commercial activity</strong><p>No governed commercial collections or commercial order value are recorded for this period.</p></div></section>}
 
       {summary.outstanding.some((row) => !current.some((item) => item.currency === row.currency)) ? <section className="workspace-panel"><div className="workspace-panel-heading"><div><p className="workspace-eyebrow">Exposure</p><h2>Other outstanding currencies</h2><p>Balances without current-period collection/order activity.</p></div></div><div className="admin-exposure-grid">{summary.outstanding.filter((row) => !current.some((item) => item.currency === row.currency)).map((row) => <article className="admin-financial-card exposure" key={row.currency}><span>{row.currency}</span><strong>{money(row.balance,row.currency)}</strong><small>Outstanding installment balance</small></article>)}</div></section> : null}
 
-      <section className="workspace-panel admin-report-scope"><div><p className="workspace-eyebrow">Reporting scope</p><h2>What this workspace measures</h2><p>Merchant GMV and returns remain merchant-business performance. They are deliberately excluded from ProcessEdge commercial performance.</p></div><div className="admin-scope-actions"><a href={routeHref('overview/dashboard')}>Open Business Dashboard</a>{Object.entries(summary.coverage).slice(0,3).map(([key,value]) => <small key={key}>{value}</small>)}</div></section>
+      <section className="workspace-panel admin-report-scope"><div><p className="workspace-eyebrow">Reporting scope</p><h2>What this workspace measures</h2><p>Merchant GMV and returns remain merchant-business performance. They are deliberately excluded from ProcessEdge commercial performance.</p></div><div className="admin-scope-actions"><a href={routeHref('overview/dashboard')}>Open Business Dashboard</a>{Object.entries(summary.coverage).map(([key,value]) => <small key={key}>{value}</small>)}</div></section>
     </>}
   </div>;
 }

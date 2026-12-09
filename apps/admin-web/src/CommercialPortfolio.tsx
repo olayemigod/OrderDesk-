@@ -213,7 +213,7 @@ export default function CommercialPortfolio({ session, onOpenMerchant }: Props) 
                 <tr key={row.id}>
                   <td><strong>{row.merchantName}</strong><small>{friendly(row.portfolioState)}</small></td>
                   <td><strong>{row.orderReference}</strong><small>{row.planCode ? `${row.planCode} · ` : ''}{structureLabel(row.structureCode)}</small></td>
-                  <td>{row.paidCount}/{row.installmentCount}<small>{money(row.paidAmount, row.currency)} confirmed</small></td>
+                  <td>{row.paidCount}/{row.installmentCount} settled<small>{money(row.paidAmount, row.currency)} confirmed</small></td>
                   <td><strong>{money(row.outstandingAmount, row.currency)}</strong><small>{row.nextSequenceNo ? `Next installment ${row.nextSequenceNo}: ${money(row.nextAmountDue ?? 0, row.currency)}` : ['cancelled', 'replaced'].includes(row.portfolioState) ? 'Purchase closed — historical records retained' : 'No remaining installment'}</small></td>
                   <td><Status value={row.agreementAccepted ? 'Agreement accepted' : 'Agreement pending'} /><small>{row.setupReadyCount}/{row.setupRequiredCount} Branch setup ready · {friendly(row.entitlementState)}</small></td>
                   <td><button type="button" className="workspace-button subtle compact" disabled={openingTenantId === row.tenantId} onClick={() => void openMerchant(row.tenantId)}>{openingTenantId === row.tenantId ? 'Opening…' : 'Open Business'}</button></td>

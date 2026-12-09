@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(101);
+select extensions.plan(107);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -777,5 +777,49 @@ select extensions.ok((select r->>'idempotentReplay'='true' and r->>'replacementI
 select extensions.ok(not has_function_privilege('authenticated','public.execute_sellertray_admin_purchase_recovery_internal(uuid,uuid,uuid,uuid,text,text,uuid)','EXECUTE')
  and not has_function_privilege('anon','public.get_sellertray_purchase_recovery_execution_internal(uuid,uuid,uuid)','EXECUTE'),
  'Admin execution and candidate query remain service-only');
+
+-- Reporting must use the same payable balance as settlement, including
+-- direct payments, not gateway-only installment arithmetic.
+select extensions.ok((select exists(
+ select 1 from jsonb_array_elements(public.platform_admin_commercial_installment_portfolio(f.admin_user_id,o.order_reference,'settled',null,null,20)->'items') j
+ where j->>'commercialOrderId'=o.id::text and (j->>'outstandingAmount')::numeric=0
+ and (j->>'paidAmount')::numeric=(public.get_sellertray_commercial_settlement_state(f.tenant_id,o.id)->>'totalConfirmedPaymentAmount')::numeric
+ and j->>'nextSequenceNo' is null)
+ from oa5_billing_runtime_fixture f join public.sellertray_commercial_orders o on o.id=(f.purchase->>'commercialOrderId')::uuid),
+ 'Fully direct-settled purchase appears as settled with no collectible installment');
+select extensions.ok((select not exists(
+ select 1 from jsonb_array_elements(public.platform_admin_commercial_installment_portfolio(f.admin_user_id,o.order_reference,'open',null,null,20)->'items') j
+ where j->>'commercialOrderId'=o.id::text)
+ from oa5_billing_runtime_fixture f join public.sellertray_commercial_orders o on o.id=(f.purchase->>'commercialOrderId')::uuid),
+ 'Fully direct-settled purchase cannot appear in open collection queue');
+select extensions.ok((select (j->>'balance')::numeric=(
+ select coalesce(sum((public.get_sellertray_commercial_purchase_disposition_internal(io.tenant_id,io.commercial_order_id)->>'collectibleOutstandingAmount')::numeric),0)
+ from public.sellertray_commercial_installment_obligations io join public.tenants t on t.id=io.tenant_id and t.retired_at is null where io.currency='NGN')
+ from oa5_billing_runtime_fixture f cross join lateral jsonb_array_elements(public.platform_admin_business_summary(f.admin_user_id,30)->'outstanding') j
+ where j->>'currency'='NGN'),'Dashboard collectible total equals canonical disposition across obligations');
+select extensions.ok((select (j->>'closed_order_value')::numeric=(
+ select coalesce(sum(o.total_gross_amount),0) from public.sellertray_commercial_orders o
+ join public.tenants t on t.id=o.tenant_id and t.retired_at is null
+ join public.sellertray_commercial_purchase_cancellations c on c.tenant_id=o.tenant_id and c.commercial_order_id=o.id
+ where o.currency='NGN' and o.ordered_at>=now()-interval '30 days' and o.ordered_at<now())
+ and (j->>'commercial_order_value')::numeric=(
+ select coalesce(sum(o.total_gross_amount),0) from public.sellertray_commercial_orders o
+ join public.tenants t on t.id=o.tenant_id and t.retired_at is null
+ where o.currency='NGN' and o.ordered_at>=now()-interval '30 days' and o.ordered_at<now()
+ and not exists(select 1 from public.sellertray_commercial_purchase_cancellations c where c.tenant_id=o.tenant_id and c.commercial_order_id=o.id))
+ from oa5_billing_runtime_fixture f cross join lateral jsonb_array_elements(public.platform_admin_business_summary(f.admin_user_id,30)->'money') j
+ where j->>'currency'='NGN' and j->>'period'='current'),
+ 'Period gross value splits open and closed purchases without duplicate commitment');
+select extensions.ok((select (j->>'direct_collections')::numeric=(
+ select coalesce(sum(p.amount),0) from public.sellertray_commercial_direct_payment_confirmations p
+ join public.tenants t on t.id=p.tenant_id and t.retired_at is null
+ where p.currency='NGN' and p.paid_at>=now()-interval '30 days' and p.paid_at<now())
+ from oa5_billing_runtime_fixture f cross join lateral jsonb_array_elements(public.platform_admin_business_summary(f.admin_user_id,30)->'money') j
+ where j->>'currency'='NGN' and j->>'period'='current'),
+ 'Direct collections are separately summed by immutable paid date');
+select extensions.ok((select not exists(select 1 from jsonb_array_elements(public.platform_admin_business_attention(f.admin_user_id)->'items') j
+ where j->>'tenant_id'=f.tenant_id::text and j->>'signal'='setup_incomplete') from c2_cancel_fixture f),
+ 'Closed purchase no longer generates incomplete setup attention');
+
 select * from extensions.finish();
 rollback;
