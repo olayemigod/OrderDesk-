@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(58);
+select extensions.plan(64);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -382,7 +382,29 @@ select extensions.ok((select bool_and(position('sellertray_current_branch_operat
 select extensions.throws_ok((select format('select public.create_sellertray_pos_order_atomic(%L::uuid,%L::uuid,%L::uuid,null::uuid,null::text,null::text,null::text,%L::jsonb)',
  tenant_id,branch_a_id,actor_user_id,'[]') from c2_branch_resolver_fixture),
  '42501','You do not have access to sell from this Branch','Actual POS command cannot start a sale in an inactive Branch');
+-- AI uses the selected Branch for service access, without changing legacy
+-- Business-wide management report semantics or inventing a target grant.
+select set_config('request.jwt.claim.sub',(select actor_user_id::text from c2_branch_resolver_fixture),true);
+select set_config('request.jwt.claim.role','authenticated',true);
+select extensions.ok((select a->>'currentAllowed'='true' and a->>'targetEntitlementAllows'='false'
+ and a->>'branchId'=f.branch_d_id::text and a->>'dataScope'='business_management_reports'
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_ai_insight_access(f.tenant_id,f.branch_d_id) a) q),
+ 'Legacy-only active Branch permits current AI but does not manufacture a C2 AI grant');
+select extensions.ok((select not (public.get_sellertray_ai_insight_access(tenant_id,branch_a_id)->>'currentAllowed')::boolean
+ from c2_branch_resolver_fixture),'Inactive Branch cannot use current AI service');
+select extensions.throws_ok((select format('select public.get_sellertray_ai_insight_access(%L,%L)',tenant_id,gen_random_uuid())
+ from c2_branch_resolver_fixture),'42501','SellerTray Branch read access required','Unknown Branch cannot authorize AI');
+select extensions.throws_ok((select format('select public.get_sellertray_ai_insight_access(%L,%L)',gen_random_uuid(),branch_d_id)
+ from c2_branch_resolver_fixture),'42501','Owner or Manager report access is required for SellerTray AI insights','Unrelated Business denied before AI context');
+select extensions.ok(not has_function_privilege('anon','public.get_sellertray_ai_insight_access(uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.sellertray_ai_insight_context_for_branch(uuid,uuid,integer)','EXECUTE'),
+ 'AI access and context require authenticated merchant identity');
 update public.tenant_subscriptions s set status='suspended' from c2_branch_resolver_fixture f where s.tenant_id=f.tenant_id;
+select extensions.throws_ok((select format('select public.sellertray_ai_insight_context_for_branch(%L,%L,30)',tenant_id,branch_d_id)
+ from c2_branch_resolver_fixture),'42501','AI access is restricted for this Branch. Review Billing or select an available Branch.',
+ 'Actual AI context fails closed after current commercial restriction');
+select set_config('request.jwt.claim.role','service_role',true);
 select extensions.ok((select not public.sellertray_current_branch_operational_access_internal(tenant_id,branch_d_id,actor_user_id)
   from c2_branch_resolver_fixture),'Current commercial restriction remains enforced on an otherwise permitted Branch');
 select extensions.throws_ok((select format('select public.create_sellertray_pos_order_idempotent(%L::uuid,%L::uuid,%L::uuid,null::uuid,null::text,null::text,null::text,%L::jsonb,%L::uuid)',

@@ -269,7 +269,7 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
       {page === 'expenses' && <BusinessExpensesManagement tenantId={business.id} currency={business.currency} branches={branches} initialBranchId={branchId} />}
       {page === 'whatsapp' && <WhatsAppManagement tenantId={business.id} role={managementRole} branches={branches} connectionStatusHint={business.whatsappConnectionStatus} />}
       {page === 'reports' && <ReportCenter tenantId={business.id} currency={business.currency} branches={branches} go={navigate} openBranch={openBranchPage} />}
-      {page === 'ai' && <AiInsights tenantId={business.id} />}
+      {page === 'ai' && (branch ? <AiInsights tenantId={business.id} key={JSON.stringify([business.id,branch.id,session?.user.id])} branchId={branch.id} branchName={branch.name} accessRestricted={branchAccess.access?.accessMode === 'read_only'} /> : <p className="muted">Select an available Branch to use Ask SellerTray.</p>)}
       {page === 'purchasing' && <PurchasingManagement tenantId={business.id} currency={business.currency} />}
       {page === 'agreements' && <CommercialAgreementsManagement tenantId={business.id} onContinueToBilling={() => navigate('sellertray_billing')} />}
       {page === 'setup' && <SetupSchedulingManagement key={business.id} tenantId={business.id} />}
