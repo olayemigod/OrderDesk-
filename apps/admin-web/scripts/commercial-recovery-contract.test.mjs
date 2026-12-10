@@ -21,3 +21,19 @@ test('review submits unchanged evidence and execution has separate command ident
   assert.ok(edge.includes("rpc<JsonRecord>('execute_sellertray_admin_purchase_recovery_internal'"));
   assert.ok(edge.indexOf("identity.aal !== 'aal2'") < edge.indexOf("body.action === 'review_recovery'"));
 });
+
+test('Branch access stays in scoped read-only Admin readiness workspace behind AAL2',()=>{
+ const access=read('../src/AdminBranchAccess.tsx');
+ const workspaces=read('../src/CommercialAdminWorkspaces.tsx');
+ assert.ok(workspaces.includes('<AdminBranchAccess'));
+ assert.ok(edge.indexOf("identity.aal !== 'aal2'")<edge.indexOf("body.action === 'branch_access'"));
+ assert.ok(edge.includes("rpc<JsonRecord>('list_sellertray_admin_branch_access_internal'"));
+ assert.ok(access.includes("root.tenantId !== tenantId")&&access.includes("root.runtimeCutoverActive !== false"));
+ assert.ok(access.includes('Staff permissions are checked separately'));
+});
+test('provider verification delegates both preflight and persistence authorization to the governed recorder',()=>{
+ const route=edge.slice(edge.indexOf("body.action === 'verify_payment_exception'"),edge.indexOf("body.action === 'allocate_verified_payment'"));
+ assert.ok(route.indexOf('await record(null)')<route.indexOf('await verifyObservedPaystackCharge'));
+ assert.ok(route.indexOf('await verifyObservedPaystackCharge')<route.indexOf('await record(verification)'));
+ assert.ok(!route.includes("rpc<boolean>('platform_admin_has_capability'"));
+});

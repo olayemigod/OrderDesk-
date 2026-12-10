@@ -32,6 +32,24 @@ Deno.serve(async (request) => {
   catch { return json({ error: 'Invalid JSON' }, 400); }
 
   if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'Invalid request' }, 400);
+  if (body.action === 'branch_access') {
+    const tenantId = cleanUuid(body.tenantId);
+    const after = body.afterBranchId == null ? null : cleanUuid(body.afterBranchId);
+    const limit = body.limit ?? 20;
+    if (!tenantId || (body.afterBranchId != null && !after) || typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 50)
+      return json({ error: 'Choose a Business and a valid Branch access page' }, 400);
+    try {
+      const page = await rpc<JsonRecord>('list_sellertray_admin_branch_access_internal', {
+        p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_after_branch_id: after, p_limit: limit,
+      });
+      return json({ ok: true, page });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Merchant read capability required') return json({ error: message }, 403);
+      if (message === 'Active Business not found') return json({ error: message }, 404);
+      return json({ error: 'Unable to load Branch access' }, 400);
+    }
+  }
   // Existing verified identity and AAL2 gate above applies to both recovery actions.
   if (body.action === 'recovery_status' || body.action === 'review_recovery') {
     const tenantId = cleanUuid(body.tenantId);
@@ -161,15 +179,12 @@ Deno.serve(async (request) => {
     if ((body.tenantId !== null && !tenantId) || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint) || !commandId) {
       return json({ error: 'Choose an explicit payment observation scope' }, 400);
     }
-    const authorize = () => rpc<boolean>('platform_admin_has_capability', {
-      p_actor_user_id: identity.userId, p_capability_code: 'admin.payments.reconcile', p_tenant_id: tenantId,
-    });
+    // The recorder authorizes scope and actor on both lookup and persistence.
     const record = (providerResult: unknown) => rpc<JsonRecord | null>('record_sellertray_provider_charge_verification_internal', {
       p_actor_user_id: identity.userId, p_scope_tenant_id: tenantId, p_event_fingerprint: fingerprint,
       p_command_id: commandId, p_provider_result: providerResult,
     });
     try {
-      if (await authorize() !== true) return json({ error: 'Payment reconciliation capability required' }, 403);
       const replay = await record(null);
       if (replay) return json({ ok: true, eventFingerprint: fingerprint, verification: replay });
       const scope = tenantId === null ? 'is.null' : 'eq.' + tenantId;
@@ -185,7 +200,6 @@ Deno.serve(async (request) => {
       const verification = await verifyObservedPaystackCharge({
         observation, supabaseUrl: SUPABASE_URL, secretKey: Deno.env.get('PAYSTACK_SECRET_KEY') ?? '',
       });
-      if (await authorize() !== true) return json({ error: 'Payment reconciliation capability required' }, 403);
       const saved = await record(verification);
       if (!saved) return json({ error: 'Unable to retain provider verification evidence' }, 502);
       return json({ ok: true, eventFingerprint: fingerprint, verification: saved });
