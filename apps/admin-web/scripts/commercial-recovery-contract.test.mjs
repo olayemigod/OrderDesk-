@@ -33,7 +33,8 @@ test('Branch access stays in scoped read-only Admin readiness workspace behind A
 });
 test('provider verification delegates both preflight and persistence authorization to the governed recorder',()=>{
  const route=edge.slice(edge.indexOf("body.action === 'verify_payment_exception'"),edge.indexOf("body.action === 'allocate_verified_payment'"));
- assert.ok(route.indexOf('await record(null)')<route.indexOf('await verifyObservedPaystackCharge'));
- assert.ok(route.indexOf('await verifyObservedPaystackCharge')<route.indexOf('await record(verification)'));
+ assert.ok(route.indexOf("rpc<JsonRecord>('begin_sellertray_provider_verification_internal'")<route.indexOf('await verifyObservedPaystackCharge'));
+ assert.ok(route.indexOf('await verifyObservedPaystackCharge')<route.indexOf("rpc<JsonRecord>('complete_sellertray_provider_verification_internal'"));
+ assert.ok(route.includes('p_request_id: requestId')&&route.includes("reservation.state === 'completed'"));
  assert.ok(!route.includes("rpc<boolean>('platform_admin_has_capability'"));
 });

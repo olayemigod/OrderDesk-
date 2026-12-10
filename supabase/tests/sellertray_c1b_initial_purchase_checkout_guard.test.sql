@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(50);
+select extensions.plan(56);
 
 create temp table c1b_checkout_fixture (
   admin_user_id uuid not null,
@@ -223,11 +223,26 @@ select extensions.throws_ok(
 
 
 -- Synthetic normalized provider evidence; no gateway requests.
+-- Synthetic test provider response: reserve then complete with exact request.
+create function pg_temp.qa_verify(a uuid,t uuid,f text,c uuid,p jsonb) returns jsonb language plpgsql as $qa$
+declare b jsonb; rid uuid;
+begin
+ if p is not null then
+  select id into rid from public.sellertray_provider_verification_requests where command_id=c;
+  if rid is not null then return public.complete_sellertray_provider_verification_internal(a,t,f,c,rid,p); end if;
+ end if;
+ b:=public.begin_sellertray_provider_verification_internal(a,t,f,c);
+ if b->>'state'='completed' then return b->'verification'; end if;
+ if p is null then return null; end if;
+ return public.complete_sellertray_provider_verification_internal(a,t,f,c,(b->>'requestId')::uuid,p);
+end;
+$qa$;
+
 create temp table qa_verification as select gen_random_uuid() command_id,null::jsonb result;
-select extensions.ok((select public.record_sellertray_provider_charge_verification_internal(
+select extensions.ok((select pg_temp.qa_verify(
   f.admin_user_id,null,repeat('2',64),v.command_id,null) is null from c1b_checkout_fixture f cross join qa_verification v),
   'Replay lookup before provider request does not invent verification');
-update qa_verification v set result=public.record_sellertray_provider_charge_verification_internal(
+update qa_verification v set result=pg_temp.qa_verify(
   f.admin_user_id,null,repeat('2',64),v.command_id,jsonb_build_object('reference','qa-unassigned-first',
   'providerStatus','success','transactionId','123','amountSubunit',10000,'currency','NGN','paidAt',now(),'outcome','exact_evidence_match','secret','discard'))
 from c1b_checkout_fixture f;
@@ -236,17 +251,17 @@ select extensions.ok((select result->>'outcome'='evidence_differs' and result->>
   'Server recomputes discrepancy and drops unapproved provider fields');
 select extensions.ok((select r->>'idempotentReplay'='true' and r->>'verificationId'=v.result->>'verificationId'
   from c1b_checkout_fixture f cross join qa_verification v cross join lateral
-  (select public.record_sellertray_provider_charge_verification_internal(f.admin_user_id,null,repeat('2',64),v.command_id,null) r) q),
+  (select pg_temp.qa_verify(f.admin_user_id,null,repeat('2',64),v.command_id,null) r) q),
   'Retry reads original immutable verification without another provider result');
-select extensions.throws_ok((select format('select public.record_sellertray_provider_charge_verification_internal(%L,null,%L,%L,null)',f.admin_user_id,repeat('3',64),v.command_id)
+select extensions.throws_ok((select format('select pg_temp.qa_verify(%L,null,%L,%L,null)',f.admin_user_id,repeat('3',64),v.command_id)
   from c1b_checkout_fixture f cross join qa_verification v),'23505','Verification command already belongs to different facts','Command cannot be reassigned');
-select extensions.throws_ok((select format('select public.record_sellertray_provider_charge_verification_internal(%L,null,%L,%L,null)',actor_id,repeat('2',64),gen_random_uuid())
+select extensions.throws_ok((select format('select pg_temp.qa_verify(%L,null,%L,%L,null)',actor_id,repeat('2',64),gen_random_uuid())
   from qa_payment_support),'42501','Payment reconciliation capability required','Scoped support cannot verify unattributed payment');
-select extensions.throws_ok((select format('select public.record_sellertray_provider_charge_verification_internal(%L,%L,%L,%L,null)',admin_user_id,tenant_id,repeat('2',64),gen_random_uuid())
+select extensions.throws_ok((select format('select pg_temp.qa_verify(%L,%L,%L,%L,null)',admin_user_id,tenant_id,repeat('2',64),gen_random_uuid())
   from c1b_checkout_fixture),'22023','Payment observation not found in this scope','Unattributed evidence cannot be retrieved under a Business');
-select extensions.throws_ok((select format('select public.record_sellertray_provider_charge_verification_internal(%L,null,%L,%L,%L)',admin_user_id,repeat('2',64),gen_random_uuid(),
+select extensions.throws_ok((select format('select pg_temp.qa_verify(%L,null,%L,%L,%L)',admin_user_id,repeat('2',64),gen_random_uuid(),
   '{"reference":"wrong","providerStatus":"success"}') from c1b_checkout_fixture),'22023','Invalid provider verification evidence','Wrong provider reference is rejected');
-select public.record_sellertray_provider_charge_verification_internal(admin_user_id,null,repeat('2',64),gen_random_uuid(),
+select pg_temp.qa_verify(admin_user_id,null,repeat('2',64),gen_random_uuid(),
   '{"reference":"qa-unassigned-first","providerStatus":"reversed"}'::jsonb) from c1b_checkout_fixture;
 select extensions.ok((select exists(select 1 from jsonb_array_elements(public.list_sellertray_provider_charge_exceptions_internal(
   f.admin_user_id,null,null,null,20)->'items') j where j->>'eventFingerprint'=repeat('2',64)
@@ -269,7 +284,7 @@ select public.record_sellertray_provider_charge_observation_internal(
   repeat('4',64),s.reference,'4321',56000,'NGN',date_trunc('milliseconds',now()))
 from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
 create temp table qa_allocate as select gen_random_uuid() command_id,null::uuid verification_id,null::jsonb result;
-update qa_allocate a set verification_id=(public.record_sellertray_provider_charge_verification_internal(
+update qa_allocate a set verification_id=(pg_temp.qa_verify(
   f.admin_user_id,f.tenant_id,repeat('4',64),gen_random_uuid(),jsonb_build_object('reference',s.reference,
     'providerStatus','success','transactionId','4321','amountSubunit',56000,'currency','NGN','paidAt',date_trunc('milliseconds',now())))->>'verificationId')::uuid
 from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
@@ -279,13 +294,13 @@ select extensions.throws_ok((select format('select public.allocate_sellertray_ve
 select extensions.throws_ok((select format('select public.allocate_sellertray_verified_provider_charge_internal(%L,%L,%L,%L,%L,%L)',
   f.admin_user_id,f.tenant_id,repeat('2',64),a.verification_id,a.command_id,'Unassigned observation')
   from c1b_checkout_fixture f cross join qa_allocate a),'23514','Payment must have an exact linked Business installment checkout','Unassigned payment cannot be allocated by selecting a Business');
-select public.record_sellertray_provider_charge_verification_internal(
+select pg_temp.qa_verify(
   f.admin_user_id,f.tenant_id,repeat('4',64),gen_random_uuid(),jsonb_build_object('reference',s.reference,'providerStatus','reversed'))
 from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
 select extensions.throws_ok((select format('select public.allocate_sellertray_verified_provider_charge_internal(%L,%L,%L,%L,%L,%L)',
   f.admin_user_id,f.tenant_id,repeat('4',64),a.verification_id,a.command_id,'Previously successful provider result')
   from c1b_checkout_fixture f cross join qa_allocate a),'23514','Fresh latest exact provider verification required','Later reversal blocks an old success');
-update qa_allocate a set verification_id=(public.record_sellertray_provider_charge_verification_internal(
+update qa_allocate a set verification_id=(pg_temp.qa_verify(
   f.admin_user_id,f.tenant_id,repeat('4',64),gen_random_uuid(),jsonb_build_object('reference',s.reference,
     'providerStatus','success','transactionId','4321','amountSubunit',56000,'currency','NGN','paidAt',date_trunc('milliseconds',now())))->>'verificationId')::uuid
 from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
@@ -340,7 +355,7 @@ select extensions.ok((select exists(select 1 from jsonb_array_elements(public.li
  and j->>'allocationId'=a.result->>'allocationId' and j->>'reconciliationOutcome'='evaluated' and j->>'entitlementState'='pending_agreement'
  and j->>'checkoutPaymentConfirmed'='true') from c1b_checkout_fixture f cross join qa_allocate a),
  'Exception queue shows allocation and reconciliation separately');
-select public.record_sellertray_provider_charge_verification_internal(f.admin_user_id,f.tenant_id,repeat('4',64),gen_random_uuid(),
+select pg_temp.qa_verify(f.admin_user_id,f.tenant_id,repeat('4',64),gen_random_uuid(),
  jsonb_build_object('reference',s.reference,'providerStatus','reversed')) from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id;
 select extensions.ok((select x->>'outcome'='retry_required' and x->>'failureCode'='provider_evidence_requires_review'
  from c1b_checkout_fixture f cross join qa_allocate a cross join lateral
@@ -375,6 +390,40 @@ select extensions.ok((select exists(select 1 from jsonb_array_elements(public.li
   f.admin_user_id,f.tenant_id,null,null,20)->'items') j where j->>'eventFingerprint'=repeat('4',64)
   and j->>'exceptionCode'='provider_evidence_conflict' and j->>'callbackProcessedAt' is not null)
   from c1b_checkout_fixture f),'Known reversal remains visible even after original callback acknowledgement');
+
+
+-- Reserve two requests on the same provider reference before either result.
+-- Newer request invalidates earlier evidence immediately, not on completion.
+create temp table qa_overlap as select gen_random_uuid() old_command,gen_random_uuid() new_command,null::jsonb old_request,null::jsonb new_request;
+update qa_overlap q set old_request=public.begin_sellertray_provider_verification_internal(
+ f.admin_user_id,f.tenant_id,repeat('4',64),q.old_command) from c1b_checkout_fixture f;
+select extensions.throws_ok((select format('select public.begin_sellertray_provider_verification_internal(%L,%L,%L,%L)',
+ f.admin_user_id,f.tenant_id,repeat('4',64),q.old_command) from c1b_checkout_fixture f cross join qa_overlap q),
+ '23514','Verification already in progress; retry the same command','Same in-flight command cannot issue a second provider request');
+select extensions.ok((select not public.is_sellertray_provider_verification_current_internal('paystack',s.reference,a.verification_id,true)
+ from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id cross join qa_allocate a),
+ 'Pending request immediately invalidates older allocation evidence');
+update qa_overlap q set new_request=public.begin_sellertray_provider_verification_internal(
+ f.admin_user_id,f.tenant_id,repeat('4',64),q.new_command) from c1b_checkout_fixture f;
+select public.complete_sellertray_provider_verification_internal(f.admin_user_id,f.tenant_id,repeat('4',64),q.new_command,
+ (q.new_request->>'requestId')::uuid,jsonb_build_object('reference',s.reference,'providerStatus','reversed'))
+ from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id cross join qa_overlap q;
+select extensions.throws_ok((select format('select public.complete_sellertray_provider_verification_internal(%L,%L,%L,%L,%L,%L::jsonb)',
+ f.admin_user_id,f.tenant_id,repeat('4',64),q.old_command,q.old_request->>'requestId',
+ jsonb_build_object('reference',s.reference,'providerStatus','success','transactionId','4321','amountSubunit',56000,'currency','NGN','paidAt',date_trunc('milliseconds',now())))
+ from c1b_checkout_fixture f join public.billing_checkout_sessions s on s.id=f.checkout_id cross join qa_overlap q),
+ '23514','Verification request expired or superseded; start a new check','Slow older success cannot replace newer reversal');
+select extensions.ok((select not exists(select 1 from public.sellertray_provider_charge_verifications v where v.command_id=q.old_command)
+ and exists(select 1 from public.sellertray_provider_charge_verifications v where v.command_id=q.new_command and v.evidence->>'providerStatus'='reversed')
+ from qa_overlap q),'Only the newer completed response is persisted');
+select extensions.ok(not has_function_privilege('service_role','public.record_sellertray_provider_charge_verification_internal(uuid,uuid,text,uuid,jsonb)','EXECUTE')
+ and not has_function_privilege('authenticated','public.begin_sellertray_provider_verification_internal(uuid,uuid,text,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.complete_sellertray_provider_verification_internal(uuid,uuid,text,uuid,uuid,jsonb)','EXECUTE'),
+ 'No standalone service write or browser request reservation bypass');
+select extensions.ok((select x->>'state'='completed' and x#>>'{verification,providerStatus}'='reversed'
+ from c1b_checkout_fixture f cross join qa_overlap q cross join lateral
+ (select public.begin_sellertray_provider_verification_internal(f.admin_user_id,f.tenant_id,repeat('4',64),q.new_command) x) z),
+ 'Completed command replays without another request');
 
 select * from extensions.finish();
 rollback;

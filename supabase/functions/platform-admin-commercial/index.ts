@@ -179,35 +179,34 @@ Deno.serve(async (request) => {
     if ((body.tenantId !== null && !tenantId) || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint) || !commandId) {
       return json({ error: 'Choose an explicit payment observation scope' }, 400);
     }
-    // The recorder authorizes scope and actor on both lookup and persistence.
-    const record = (providerResult: unknown) => rpc<JsonRecord | null>('record_sellertray_provider_charge_verification_internal', {
-      p_actor_user_id: identity.userId, p_scope_tenant_id: tenantId, p_event_fingerprint: fingerprint,
-      p_command_id: commandId, p_provider_result: providerResult,
-    });
+    const subject = { p_actor_user_id: identity.userId, p_scope_tenant_id: tenantId,
+      p_event_fingerprint: fingerprint, p_command_id: commandId };
     try {
-      const replay = await record(null);
-      if (replay) return json({ ok: true, eventFingerprint: fingerprint, verification: replay });
-      const scope = tenantId === null ? 'is.null' : 'eq.' + tenantId;
-      const response = await fetch(SUPABASE_URL + '/rest/v1/sellertray_provider_charge_observations?select=provider,provider_reference,provider_transaction_reference,amount_subunit,currency,provider_paid_at,tenant_id,event_fingerprint&event_fingerprint=eq.' + fingerprint + '&tenant_id=' + scope + '&limit=1', {
-        headers: { apikey: SERVICE_ROLE_KEY, authorization: 'Bearer ' + SERVICE_ROLE_KEY },
-      });
-      if (!response.ok) return json({ error: 'Unable to read payment observation' }, 502);
-      const rows = await response.json();
-      const observation = Array.isArray(rows) && rows.length === 1 ? rows[0] : null;
-      if (!observation || observation.tenant_id !== tenantId || observation.event_fingerprint !== fingerprint) {
-        return json({ error: 'Payment observation not found in this scope' }, 404);
+      const reservation = await rpc<JsonRecord>('begin_sellertray_provider_verification_internal', subject);
+      if (reservation.state === 'completed' && reservation.verification) {
+        return json({ ok: true, eventFingerprint: fingerprint, verification: reservation.verification });
+      }
+      const requestId = cleanUuid(reservation.requestId);
+      const observation = reservation.observation as Parameters<typeof verifyObservedPaystackCharge>[0]['observation'];
+      if (reservation.state !== 'reserved' || !requestId || !observation ||
+          observation.tenant_id !== tenantId || observation.event_fingerprint !== fingerprint) {
+        return json({ error: 'Unable to establish provider verification request' }, 502);
       }
       const verification = await verifyObservedPaystackCharge({
         observation, supabaseUrl: SUPABASE_URL, secretKey: Deno.env.get('PAYSTACK_SECRET_KEY') ?? '',
       });
-      const saved = await record(verification);
+      const saved = await rpc<JsonRecord>('complete_sellertray_provider_verification_internal', {
+        ...subject, p_request_id: requestId, p_provider_result: verification,
+      });
       if (!saved) return json({ error: 'Unable to retain provider verification evidence' }, 502);
       return json({ ok: true, eventFingerprint: fingerprint, verification: saved });
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
       if (message === 'Payment reconciliation capability required') return json({ error: message }, 403);
       if (message === 'Payment observation not found in this scope') return json({ error: message }, 404);
-      if (message === 'Verification command already belongs to different facts') return json({ error: message }, 409);
+      if (['Verification command already belongs to different facts','Verification request expired or superseded; start a new check',
+        'Verification already in progress; retry the same command'].includes(message)) return json({ error: message }, 409);
+      if (message === 'Verification request identity mismatch') return json({ error: message }, 403);
       const safe = ['Payment verification environment not configured','A valid stored provider reference is required',
         'Provider verification unavailable','Provider verification identity could not be established','Provider returned incomplete or unsafe payment evidence'];
       return json({ error: safe.includes(message) ? message : 'Unable to verify payment observation' }, 502);
