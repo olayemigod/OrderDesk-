@@ -93,3 +93,14 @@ test('new remote payment paths use original order access and leave existing evid
  assert.ok(runtime.indexOf('sellertray_remote_checkout_initialization_allowed_internal')<runtime.indexOf('https://api.paystack.co/transaction/initialize'));
  assert.ok(runtime.includes('duplicateInitializationPrevented: true'));
 });
+
+test('delivery intent and receipt fallback share canonical message-bound confirmation',()=>{
+ const src=readFileSync(new URL('./index.ts',import.meta.url),'utf8');
+ const unified=src.slice(src.indexOf("if (decision.intent === 'delivery_confirm')"),src.indexOf("decision.intent === 'payment_claim'",src.indexOf("if (decision.intent === 'delivery_confirm')")));
+ const confirmation=src.slice(src.indexOf('async function confirmCustomerDelivery('),src.indexOf('async function kickNotificationWorker('));
+ assert.ok(unified.includes('extractPublicOrderId(text)') && unified.includes('await confirmCustomerDelivery'));
+ assert.ok(confirmation.includes('/rest/v1/rpc/confirm_sellertray_whatsapp_delivery_internal'));
+ assert.ok(confirmation.includes('p_source_message_id: sourceMessageId'));
+ assert.ok(!confirmation.includes("method: 'PATCH'") && !unified.includes('recordCommercialAction'));
+ assert.ok(confirmation.includes('payment_required') && confirmation.includes('access_restricted'));
+});

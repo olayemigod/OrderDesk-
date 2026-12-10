@@ -79,11 +79,7 @@ type WhatsAppOrderAccess = {
   runtimeCutoverActive: false;
 };
 
-type ReceiptCandidateOrder = {
-  id: string;
-  fulfillment_method: 'merchant_delivery' | 'third_party_delivery' | null;
-  fulfillment_status: 'out_for_delivery' | string;
-};
+type DeliveryConfirmation = { outcome: 'applied' | 'ambiguous' | 'not_found' | 'access_restricted' | 'payment_required' | 'not_eligible'; orderId: string | null; replayed: boolean };
 
 type CustomerSupportOrder = {
   id: string;
@@ -657,6 +653,8 @@ async function processClaimedInboundMessage({
     customerWaId: event.waId,
     sourceMessageId,
     text: event.text,
+    businessName: tenant.name,
+    fromPhoneNumberId: event.phoneNumberId,
   })) {
     return;
   }
@@ -1055,42 +1053,19 @@ async function maybeHandleUnifiedConversationIntent({
   }
 
   if (decision.intent === 'delivery_confirm') {
-    target = target ?? chooseSingleOrder(
-      orders.filter((order) =>
-        order.status === 'ready' && order.fulfillment_status === 'out_for_delivery'
-      ),
-    );
-    const beforeState = conversationOrderState(target);
-    await maybeConfirmCustomerReceipt({
-      tenantId,
-      customerId,
-      customerWaId,
-      sourceMessageId,
-      text: 'received',
-    });
-    const afterTarget = target ? await reloadConversationOrder(tenantId, target.id) : null;
-    const applied = Boolean(
-      afterTarget &&
-      afterTarget.status === 'completed' &&
-      afterTarget.fulfillment_status === 'delivered',
-    );
-    await recordCommercialAction({
-      tenantId,
-      customerId,
-      sourceMessageId,
-      decision,
-      targetOrderId: target?.id ?? null,
-      actionType: 'delivery_confirmation',
-      riskClass: 'medium',
-      policyResult: applied ? 'allowed' : 'clarification_required',
-      actionStatus: applied ? 'applied' : 'clarification_required',
-      beforeState,
-      afterState: conversationOrderState(afterTarget),
-      currency: afterTarget?.currency ?? target?.currency ?? null,
-      metadata: {
-        confirmation_channel: 'whatsapp',
-      },
-    });
+    // An explicit customer reference must never fall back to another order.
+    // Only an existing contextual clarification can supply a nonliteral ref.
+    const reference = extractPublicOrderId(text) ??
+      (decision.source === 'context' ? target?.public_order_id ?? null : null);
+    const confirmation = await confirmCustomerDelivery(tenantId, customerId, sourceMessageId, reference);
+    if (confirmation.outcome !== 'applied') {
+      const candidates = orders.filter(order => order.status === 'ready' && order.fulfillment_status === 'out_for_delivery');
+      await queueWorkflowClarification({
+        tenantId, customerId, customerWaId, sourceMessageId, fromPhoneNumberId, businessName,
+        intent: decision.intent, orders: confirmation.outcome === 'ambiguous' ? candidates : [],
+        messageOverride: deliveryConfirmationGuidance(confirmation.outcome),
+      });
+    }
     return { handled: true, orderTextOverride: null, enquiryId: null, decision };
   }
 
@@ -1910,11 +1885,14 @@ async function queueWorkflowClarification(input: {
   businessName: string;
   intent: IntentDecision['intent'];
   orders: ConversationOrderRow[];
+  messageOverride?: string;
 }): Promise<void> {
   const options = input.orders.slice(0, 4);
   let message: string;
 
-  if (options.length === 0) {
+  if (input.messageOverride) {
+    message = input.messageOverride;
+  } else if (options.length === 0) {
     message = 'I understood your request, but I could not find an order it can safely be applied to. Please tell us which order you mean.';
   } else {
     message =
@@ -3821,97 +3799,42 @@ function isReceiptConfirmationText(value: string): boolean {
   ]).has(normalized);
 }
 
+async function confirmCustomerDelivery(tenantId: string, customerId: string, sourceMessageId: string, orderReference: string | null): Promise<DeliveryConfirmation> {
+  const result = await rest<DeliveryConfirmation>('/rest/v1/rpc/confirm_sellertray_whatsapp_delivery_internal', {
+    method: 'POST',
+    body: JSON.stringify({ p_tenant_id: tenantId, p_customer_id: customerId,
+      p_source_message_id: sourceMessageId, p_order_reference: orderReference }),
+  });
+  if (!result || !['applied','ambiguous','not_found','access_restricted','payment_required','not_eligible'].includes(result.outcome) ||
+      (result.outcome === 'applied' && !result.orderId)) throw new Error('Invalid delivery confirmation result');
+  return result;
+}
+
+function deliveryConfirmationGuidance(outcome: DeliveryConfirmation['outcome']): string | undefined {
+  if (outcome === 'payment_required') return 'Thank you for reporting receipt of your order. Payment confirmation is still required before the order can be completed. Please contact the merchant.';
+  if (outcome === 'access_restricted') return 'Your delivery confirmation has been recorded for review. The merchant needs to resolve its current Branch access before completing the order.';
+  if (outcome === 'not_found' || outcome === 'not_eligible') return 'We could not safely match your delivery confirmation to an active delivery. Please contact the merchant with the order reference.';
+  return undefined;
+}
+
 async function maybeConfirmCustomerReceipt({
-  tenantId,
-  customerId,
-  customerWaId,
-  sourceMessageId,
-  text,
+  tenantId, customerId, customerWaId, sourceMessageId, text, businessName, fromPhoneNumberId,
 }: {
-  tenantId: string;
-  customerId: string;
-  customerWaId: string;
-  sourceMessageId: string;
-  text: string;
+  tenantId: string; customerId: string; customerWaId: string; sourceMessageId: string;
+  text: string; businessName: string; fromPhoneNumberId: string;
 }): Promise<boolean> {
   if (!isReceiptConfirmationText(text)) return false;
-
-  const possibleCustomers = await rest<Array<{ id: string }>>(
-    '/rest/v1/customers?select=id' +
-      '&tenant_id=eq.' + encodeURIComponent(tenantId) +
-      '&or=(wa_id.eq.' + encodeURIComponent(customerWaId) +
-      ',phone.eq.' + encodeURIComponent(customerWaId) +
-      ',phone.eq.' + encodeURIComponent('+' + customerWaId) +
-      ',wa_id.eq.' + encodeURIComponent('manual:' + customerWaId) + ')' +
-      '&limit=10',
-  );
-
-  const customerIds = [...new Set([customerId, ...possibleCustomers.map((row) => row.id)])];
-  const candidateFilter = customerIds.join(',');
-
-  const candidates = await rest<ReceiptCandidateOrder[]>(
-    '/rest/v1/orders?select=id,fulfillment_method,fulfillment_status' +
-      '&tenant_id=eq.' + encodeURIComponent(tenantId) +
-      '&customer_id=in.(' + candidateFilter + ')' +
-      '&status=eq.ready' +
-      '&fulfillment_status=eq.out_for_delivery' +
-      '&order=updated_at.desc' +
-      '&limit=2',
-  );
-
-  if (candidates.length !== 1) {
-    console.info(JSON.stringify({
-      event: 'customer_receipt_confirmation_ignored',
-      tenantId,
-      reason: candidates.length === 0 ? 'no_out_for_delivery_order' : 'ambiguous_out_for_delivery_orders',
-      candidateCount: candidates.length,
-    }));
-    return true;
+  const confirmation = await confirmCustomerDelivery(tenantId, customerId, sourceMessageId, null);
+  if (confirmation.outcome !== 'applied') {
+    const customers = await resolveCustomerIdsForWhatsApp(tenantId, customerId, customerWaId);
+    const orders = await loadRecentConversationOrders(tenantId, customers);
+    await queueWorkflowClarification({
+      tenantId, customerId, customerWaId, sourceMessageId, fromPhoneNumberId, businessName,
+      intent: 'delivery_confirm', orders: confirmation.outcome === 'ambiguous' ?
+        orders.filter(order => order.status === 'ready' && order.fulfillment_status === 'out_for_delivery') : [],
+      messageOverride: deliveryConfirmationGuidance(confirmation.outcome),
+    });
   }
-
-  const order = candidates[0];
-  if (!order.fulfillment_method) {
-    console.info(JSON.stringify({
-      event: 'customer_receipt_confirmation_ignored',
-      tenantId,
-      orderId: order.id,
-      reason: 'missing_fulfillment_method',
-    }));
-    return true;
-  }
-
-  const confirmedAt = new Date().toISOString();
-  const updated = await rest<Array<{ id: string }>>(
-    '/rest/v1/orders?id=eq.' + encodeURIComponent(order.id) +
-      '&tenant_id=eq.' + encodeURIComponent(tenantId) +
-      '&status=eq.ready' +
-      '&fulfillment_status=eq.out_for_delivery' +
-      '&select=id',
-    {
-      method: 'PATCH',
-      headers: { Prefer: 'return=representation' },
-      body: JSON.stringify({
-        status: 'completed',
-        status_reason: null,
-        fulfillment_status: 'delivered',
-        fulfilled_at: confirmedAt,
-        fulfillment_confirmed_by: 'customer_whatsapp',
-        customer_confirmed_at: confirmedAt,
-        customer_confirmation_message_id: sourceMessageId,
-        updated_at: confirmedAt,
-      }),
-    },
-  );
-
-  if (updated.length === 1) {
-    console.info(JSON.stringify({
-      event: 'customer_receipt_confirmed',
-      tenantId,
-      orderId: order.id,
-      channel: 'whatsapp',
-    }));
-  }
-
   return true;
 }
 
