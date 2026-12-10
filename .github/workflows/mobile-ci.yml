@@ -86,9 +86,57 @@ jobs:
         run: npm run typecheck
 
       - name: Expo SDK Doctor with fail-closed workspace lockfile check
+        id: expo-doctor
         run: |
           node --test scripts/expo-doctor-workspace-gate.test.mjs
           node scripts/expo-doctor-workspace-gate.mjs
+
+      # Temporary, read-only lock proposal for the exact C2 remediation PR.
+      # The failing Doctor step remains a failure; no deploy, native build,
+      # push, provider call, or registry credential is used.
+      - name: Generate registry-resolved SDK 58 lock proposal
+        if: ${{ failure() && steps.expo-doctor.conclusion == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.number == 256 && github.head_ref == 'fix/c2-effective-access-recovery-20261129' }}
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp package.json package-lock.json "$work/"
+          cd "$work"
+          cp package-lock.json original-lock.json
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const p=JSON.parse(fs.readFileSync('package.json','utf8'));
+          const expected={'@expo/metro-runtime':'~58.0.18','expo':'~58.1.1','expo-secure-store':'~58.0.3','react-native':'0.88.1'};
+          const updates={'@expo/metro-runtime':'~58.0.19','expo':'~58.1.2','expo-secure-store':'~58.0.4','react-native':'0.88.2'};
+          for(const [name,version] of Object.entries(expected)) if(p.dependencies[name]!==version) throw Error('Dependency baseline changed: '+name);
+          Object.assign(p.dependencies,updates);
+          fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');
+          NODE
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --workspaces=false
+          npm ci --ignore-scripts --no-audit --no-fund --workspaces=false
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          const raw=fs.readFileSync('package-lock.json','utf8');
+          const next=JSON.parse(raw);
+          const prev=JSON.parse(fs.readFileSync('original-lock.json','utf8'));
+          const required={'@expo/metro-runtime':'58.0.19',expo:'58.1.2','expo-secure-store':'58.0.4','react-native':'0.88.2'};
+          for(const [name,v] of Object.entries(required)){
+            const actual=next.packages['node_modules/'+name];
+            if(actual?.version!==v||!actual.integrity||!actual.resolved?.startsWith('https://registry.npmjs.org/')) throw Error('Unexpected lock entry: '+name);
+          }
+          if(!Object.values(next.packages).every(p=>!p.resolved||p.resolved.startsWith('https://registry.npmjs.org/'))) throw Error('Unexpected registry origin');
+          const hash=s=>crypto.createHash('sha256').update(s).digest('hex');
+          const changed=Object.entries(next.packages).filter(([k,v])=>JSON.stringify(v)!==JSON.stringify(prev.packages[k]));
+          const deleted=Object.keys(prev.packages).filter(k=>!(k in next.packages));
+          const {packages,...header}=next;
+          console.log('SELLERTRAY_LOCK_BEGIN '+JSON.stringify({header,baseSha256:hash(fs.readFileSync('original-lock.json')),sha256:hash(raw),manifestSha256:hash(fs.readFileSync('package.json')),changed:changed.length,deleted:deleted.length}));
+          for(const k of deleted) console.log('SELLERTRAY_LOCK_DELETE '+JSON.stringify(k));
+          for(const [k,v] of changed) console.log('SELLERTRAY_LOCK_ENTRY '+JSON.stringify([k,v]));
+          for(const k of Object.keys(packages)) console.log('SELLERTRAY_LOCK_KEY '+JSON.stringify(k));
+          console.log('SELLERTRAY_LOCK_END');
+          NODE
 
       - name: Production Android bundle smoke
         env:
