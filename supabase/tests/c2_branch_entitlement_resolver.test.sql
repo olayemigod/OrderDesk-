@@ -391,7 +391,8 @@ select extensions.throws_ok((select format('select public.create_sellertray_pos_
 
 
 select extensions.ok(
-  position('orderdesk_subscription_can_write' in pg_get_functiondef('public.sellertray_current_branch_operational_access_internal(uuid,uuid,uuid)'::regprocedure))>0
+  position('sellertray_current_branch_commercial_access_internal' in pg_get_functiondef('public.sellertray_current_branch_operational_access_internal(uuid,uuid,uuid)'::regprocedure))>0
+  and position('orderdesk_subscription_can_write' in pg_get_functiondef('public.sellertray_current_branch_commercial_access_internal(uuid,uuid)'::regprocedure))>0
   and position('sellertray_user_can_operate_branch' in pg_get_functiondef('public.sellertray_current_branch_operational_access_internal(uuid,uuid,uuid)'::regprocedure))>0,
   'Common predicate retains commercial AND operator Branch authority underlying existing source contracts');
 select extensions.ok((select bool_and(position('sellertray_current_branch_operational_access_internal(' in pg_get_functiondef(signature::regprocedure))>0)

@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(19);
+select extensions.plan(26);
 
 create temp table sellertray_whatsapp_branch_fixture (
   tenant_id uuid not null,
@@ -358,6 +358,31 @@ select extensions.ok(
   ),
   'explicit Staff assignment removes implicit default-Branch fallback'
 );
+
+-- Route has moved to Main; the first message must still resolve its original Branch.
+select extensions.ok((select x->>'branchId'=f.second_branch_id::text and x->>'accessMode'='full'
+  and x->>'runtimeCutoverActive'='false' from sellertray_whatsapp_branch_fixture f cross join lateral
+  (select public.get_sellertray_whatsapp_order_access_internal(f.tenant_id,f.customer_id,f.first_message_id) x) q),
+  'Preflight uses stored receiving Branch, not the current connection route');
+select extensions.throws_ok((select format('select public.get_sellertray_whatsapp_order_access_internal(%L,%L,%L)',tenant_id,gen_random_uuid(),first_message_id)
+ from sellertray_whatsapp_branch_fixture),'23503','Source message does not belong to this customer/business','Wrong customer cannot inspect message access');
+select extensions.ok(not has_function_privilege('authenticated','public.get_sellertray_whatsapp_order_access_internal(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.get_sellertray_whatsapp_order_access_internal(uuid,uuid,uuid)','EXECUTE')
+ and has_function_privilege('service_role','public.get_sellertray_whatsapp_order_access_internal(uuid,uuid,uuid)','EXECUTE'),
+ 'Message access lookup is service only');
+select extensions.ok((select public.sellertray_current_branch_commercial_access_internal(tenant_id,second_branch_id)
+ and not public.sellertray_current_branch_commercial_access_internal(tenant_id,gen_random_uuid())
+ from sellertray_whatsapp_branch_fixture),'Commercial Branch access cannot manufacture an unavailable Branch');
+update public.tenant_subscriptions s set status='suspended' from sellertray_whatsapp_branch_fixture f where s.tenant_id=f.tenant_id;
+select extensions.ok((select x->>'accessMode'='read_only' and x->>'reasonCode'='business_access_restricted'
+ from sellertray_whatsapp_branch_fixture f cross join lateral
+ (select public.get_sellertray_whatsapp_order_access_internal(f.tenant_id,f.customer_id,f.second_message_id) x) q),
+ 'Restricted Business cannot create new WhatsApp orders');
+select extensions.throws_ok((select format('select public.create_sellertray_whatsapp_order_atomic(%L,%L,%L,null,1,%L,%L,%L::text[],%L,%L::jsonb)',
+ tenant_id,customer_id,second_message_id,'native_catalog','branch-routing-test','{}','NGN','[]') from sellertray_whatsapp_branch_fixture),
+ '42501','WhatsApp receiving Branch is restricted','Atomic native order independently rejects new order after subscription restriction');
+select extensions.is((select public.create_sellertray_whatsapp_order_atomic(tenant_id,customer_id,first_message_id,null,1,'fallback','branch-routing-test','{}','NGN','[]')
+ from sellertray_whatsapp_branch_fixture),(select whatsapp_order_id from sellertray_whatsapp_branch_fixture),'Existing exact message replay preserves original order after restriction');
 
 select * from extensions.finish();
 rollback;

@@ -1,6 +1,6 @@
 import { PDFDocument, StandardFonts, rgb } from 'npm:pdf-lib@1.17.1';
 import { handleCustomerPaymentSelfService } from './payment.ts';
-import { activeWhatsAppTenantLookupQuery } from './routing-boundary.mjs';
+import { activeWhatsAppTenantLookupQuery, validateWhatsAppOrderAccess } from './routing-boundary.mjs';
 import { metaTestWebhookConfiguration, metaTestWebhookPayloadAllowed } from './test-environment-guard.mjs';
 import {
   normalizeIntentText,
@@ -69,9 +69,14 @@ type EnrichedItem = ParsedItem & {
   matchConfidence: number;
 };
 
-type SubscriptionAccess = {
-  accessMode?: string;
-  effectiveStatus?: string;
+type WhatsAppOrderAccess = {
+  tenantId: string;
+  customerId: string;
+  sourceMessageId: string;
+  branchId: string;
+  accessMode: 'full' | 'read_only';
+  reasonCode: string | null;
+  runtimeCutoverActive: false;
 };
 
 type ReceiptCandidateOrder = {
@@ -691,13 +696,10 @@ async function processClaimedInboundMessage({
     return;
   }
 
-  const subscription = await getSubscriptionAccess(tenantId);
-  if (subscription.accessMode !== 'full') {
-    console.warn(
-      'WhatsApp order creation skipped because tenant subscription is read-only',
-      tenantId,
-      subscription.effectiveStatus ?? 'unknown',
-    );
+  const access = await getWhatsAppOrderAccess(tenantId, customerId, sourceMessageId);
+  if (access.accessMode !== 'full') {
+    console.warn('WhatsApp order creation skipped because receiving Branch is restricted',
+      tenantId, access.branchId, access.reasonCode);
     return;
   }
 
@@ -2129,13 +2131,10 @@ async function createNativeWhatsAppCatalogueOrder({
     }>;
   };
 }): Promise<void> {
-  const subscription = await getSubscriptionAccess(tenantId);
-  if (subscription.accessMode !== 'full') {
-    console.warn(
-      'Native WhatsApp catalogue order skipped because tenant subscription is read-only',
-      tenantId,
-      subscription.effectiveStatus ?? 'unknown',
-    );
+  const access = await getWhatsAppOrderAccess(tenantId, customerId, sourceMessageId);
+  if (access.accessMode !== 'full') {
+    console.warn('WhatsApp order creation skipped because receiving Branch is restricted',
+      tenantId, access.branchId, access.reasonCode);
     return;
   }
 
@@ -2293,12 +2292,13 @@ async function finishInboundProcessing(
   );
 }
 
-async function getSubscriptionAccess(tenantId: string): Promise<SubscriptionAccess> {
-  const access = await rest<SubscriptionAccess>('/rest/v1/rpc/get_orderdesk_subscription_access', {
+async function getWhatsAppOrderAccess(tenantId: string, customerId: string, sourceMessageId: string): Promise<WhatsAppOrderAccess> {
+  const access = await rest<WhatsAppOrderAccess>('/rest/v1/rpc/get_sellertray_whatsapp_order_access_internal', {
     method: 'POST',
-    body: JSON.stringify({ p_tenant_id: tenantId }),
+    body: JSON.stringify({ p_tenant_id: tenantId, p_customer_id: customerId, p_source_message_id: sourceMessageId }),
   });
-  return access ?? {};
+  validateWhatsAppOrderAccess(access, tenantId, customerId, sourceMessageId);
+  return access;
 }
 
 async function loadCatalogue(tenantId: string): Promise<CatalogueRow[]> {
