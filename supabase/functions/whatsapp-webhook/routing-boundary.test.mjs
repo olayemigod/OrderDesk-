@@ -80,3 +80,16 @@ test('text and native order routes share immutable-message preflight before atom
   assert.ok(text.indexOf('await handleCustomerPaymentSelfService')<text.indexOf('await getWhatsAppOrderAccess'));
   assert.ok(text.indexOf('await maybeHandleCustomerSelfService')<text.indexOf('await getWhatsAppOrderAccess'));
 });
+
+test('new remote payment paths use original order access and leave existing evidence paths available', () => {
+ const payment=readFileSync(new URL('./payment.ts',import.meta.url),'utf8');
+ const runtime=readFileSync(new URL('../payment-runtime/index.ts',import.meta.url),'utf8');
+ const options=payment.slice(payment.indexOf('async function sendOptions'),payment.indexOf('async function selectMethod'));
+ const selection=payment.slice(payment.indexOf('async function selectMethod'),payment.indexOf('async function recordPaidClaim'));
+ assert.ok(options.indexOf('await paymentAvailable')>=0 && options.indexOf('await paymentAvailable')<options.indexOf('await loadMethods'));
+ assert.ok(selection.indexOf('await paymentAvailable')>=0 && selection.indexOf('await paymentAvailable')<selection.indexOf('create_sellertray_order_payment_for_method'));
+ const evidence=payment.slice(payment.indexOf('async function recordPaidClaim'),payment.indexOf('async function loadMethods'));
+ assert.ok(!evidence.includes('await paymentAvailable'));
+ assert.ok(runtime.indexOf('sellertray_remote_checkout_initialization_allowed_internal')<runtime.indexOf('https://api.paystack.co/transaction/initialize'));
+ assert.ok(runtime.includes('duplicateInitializationPrevented: true'));
+});

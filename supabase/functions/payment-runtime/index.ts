@@ -28,6 +28,15 @@ Deno.serve(async (req: Request) => {
     if (!payment) return json({ error: 'Payment not found' }, 404);
 
     if (action === 'initialize') {
+      // A retry of an already issued checkout does not start another gateway call.
+      if (typeof payment.idempotency_key === 'string' && payment.idempotency_key.startsWith('wa:') &&
+          typeof payment.checkout_url === 'string' && payment.checkout_url && payment.status === 'initiated') {
+        return json({ paymentId, checkoutUrl: payment.checkout_url, provider: payment.provider,
+          providerReference: payment.provider_reference, duplicateInitializationPrevented: true });
+      }
+      if (await rpc<boolean>('sellertray_remote_checkout_initialization_allowed_internal', { p_payment_id: paymentId }) !== true) {
+        return json({ error: 'WhatsApp order Branch payment access is restricted' }, 403);
+      }
       if (payment.status !== 'initiated') {
         if (typeof payment.checkout_url === 'string' && payment.checkout_url) {
           return json({
@@ -418,7 +427,7 @@ Deno.serve(async (req: Request) => {
 
 async function loadPayment(id: string): Promise<J | null> {
   const rows = await rest<J[]>(
-    '/rest/v1/order_payments?select=id,tenant_id,order_id,payment_method_id,method_type,provider,provider_mode,status,exception_state,amount,currency,provider_reference,provider_transaction_id,provider_secondary_reference,checkout_url,' +
+    '/rest/v1/order_payments?select=id,tenant_id,order_id,payment_method_id,method_type,provider,provider_mode,status,exception_state,amount,currency,provider_reference,provider_transaction_id,provider_secondary_reference,checkout_url,idempotency_key,' +
     'orders(public_order_id,customer_id,payment_status,customers(display_name,phone,wa_id,email))' +
     '&id=eq.' + encodeURIComponent(id) + '&limit=1',
   );
