@@ -4,9 +4,19 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const roots = ['apps/mobile/src', 'apps/merchant-web/src'];
+const roots = ['apps/mobile/src', 'apps/merchant-web/src', 'apps/admin-web/src'];
 const sourceExtensions = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx']);
 const internalAuthorityHelpers = [
+  // C2 server-only entry points, verified against the replayed catalog.
+  'confirm_sellertray_whatsapp_delivery_internal',
+  'get_sellertray_whatsapp_order_access_internal',
+  'list_sellertray_admin_branch_access_internal',
+  'sellertray_branch_runtime_cutover_candidate_internal',
+  'sellertray_current_branch_commercial_access_internal',
+  'sellertray_current_branch_operational_access_internal',
+  'sellertray_remote_checkout_initialization_allowed_internal',
+  'sellertray_whatsapp_order_payment_available_internal',
+  'apply_sellertray_pos_cash_return_internal',
   'sellertray_user_can_access_branch',
   'sellertray_current_user_can_access_branch',
   'sellertray_user_can_read_branch',
