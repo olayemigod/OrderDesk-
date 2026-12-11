@@ -91,7 +91,7 @@ set local role authenticated;
 select set_config('request.jwt.claim.sub',(select owner_id::text from c2_notify_fixture),true);
 select extensions.throws_ok(
   'update public.tenant_notification_settings set notify_received=true where tenant_id=(select tenant_id from c2_notify_fixture)',
-  '42501','OrderDesk subscription is read-only. Renew or reactivate the business to make changes.',
+  '42501','SellerTray subscription is read-only. Renew or reactivate the business to make changes.',
   'Suspended Owner cannot bypass Business subscription notification guard'
 );
 reset role;

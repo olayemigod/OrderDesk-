@@ -47,3 +47,7 @@ The existing 180-object routine/trigger inventory remains provisional for exact 
 5. Post-activation Batch 7 lifecycle regression, release evidence and explicit Production approval.
 
 No hosted changes, APK publication, complimentary access or runtime activation in this checkpoint.
+
+## Acceptance checkpoint
+
+Database CI 48807681945 at `28d970a77d11c27dd90ae3e246a70a1b5a35af88` rejected the suspended notification update with the correct 42501, but the test expected obsolete OrderDesk branding. Seven other focused assertions passed. Corrected test expectation only; fresh CI required. D2 catalogue/order operations retain persisted-order identity and management capability in the inspected source; split any eventual read vs mutation entitlement changes at the approved cutover. Build49 compatibility, Method B hosted rollback acceptance and remaining exact-path dispositions remain release blockers. Do not expand this gate into unrelated feature work.
