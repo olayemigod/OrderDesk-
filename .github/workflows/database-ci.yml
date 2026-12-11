@@ -12,6 +12,7 @@ on:
     paths:
       - 'supabase/migrations/**'
       - 'supabase/tests/**'
+      - 'supabase/audits/**'
       - 'supabase/functions/**'
       - 'supabase/config.toml'
       - 'apps/mobile/src/data/**'
@@ -26,6 +27,7 @@ on:
     paths:
       - 'supabase/migrations/**'
       - 'supabase/tests/**'
+      - 'supabase/audits/**'
       - 'supabase/functions/**'
       - 'supabase/config.toml'
       - 'apps/mobile/src/data/**'
@@ -118,6 +120,10 @@ jobs:
 
       - name: Run SellerTray database tests
         run: supabase test db
+
+      - name: Inventory C2 nested authority dependencies (local catalog only)
+        run: |
+          psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -v ON_ERROR_STOP=1 -f supabase/audits/c2-nested-authority-census.sql
 
       - name: Stop local Supabase
         if: always()
