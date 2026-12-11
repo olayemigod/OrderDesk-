@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(9);
+select extensions.plan(13);
 
 create temp table sellertray_cash_lifecycle_fixture (
   tenant_id uuid not null,
@@ -81,6 +81,20 @@ select public.correct_sellertray_shift_cash_movement(
 )
 from sellertray_cash_lifecycle_fixture;
 
+-- Pin current policy; this does not authorize future wind-down access.
+update public.tenant_subscriptions set status='suspended'
+where tenant_id=(select tenant_id from sellertray_cash_lifecycle_fixture);
+select extensions.throws_ok(
+  (select format('select public.close_sellertray_cash_shift(%L,%L,115,null,%L)',tenant_id,shift_id,owner_user_id) from sellertray_cash_lifecycle_fixture),
+  '42501','SellerTray subscription is read-only','Current compatibility gate denies shift closure while suspended'
+);
+select extensions.is(
+  (select s.status from public.sellertray_cash_shifts s join sellertray_cash_lifecycle_fixture f on f.tenant_id=s.tenant_id and f.shift_id=s.id),
+  'open','Denied closure preserves open shift'
+);
+update public.tenant_subscriptions set status='active',trial_ends_at=null,grace_ends_at=null
+where tenant_id=(select tenant_id from sellertray_cash_lifecycle_fixture);
+
 select extensions.is(
   (
     select public.close_sellertray_cash_shift(
@@ -91,6 +105,9 @@ select extensions.is(
   'closed','cashier shift closes before lifecycle cleanup'
 );
 
+update public.tenant_subscriptions set status='suspended'
+where tenant_id=(select tenant_id from sellertray_cash_lifecycle_fixture);
+
 select extensions.is(
   (
     select public.review_sellertray_cash_shift(
@@ -98,10 +115,22 @@ select extensions.is(
     )->>'status'
     from sellertray_cash_lifecycle_fixture
   ),
-  'reviewed','cashier shift review is historical evidence before deletion'
+  'reviewed','Current policy permits authorised review of closed shift while suspended'
 );
 
-do $$
+select extensions.is(
+  (select public.review_sellertray_cash_shift(tenant_id,shift_id,'accepted','Lifecycle review',owner_user_id)->>'idempotentReplay' from sellertray_cash_lifecycle_fixture),
+  'true','Matching closed-shift review replay remains acknowledgement-only during suspension'
+);
+select extensions.ok(
+  exists(select 1 from public.sellertray_cash_shifts s join sellertray_cash_lifecycle_fixture f on f.tenant_id=s.tenant_id and f.shift_id=s.id
+    where s.status='reviewed' and s.expected_cash=115 and s.declared_cash=115 and s.variance=0),
+  'Review and retry preserve closed drawer totals'
+);
+update public.tenant_subscriptions set status='active',trial_ends_at=null,grace_ends_at=null
+where tenant_id=(select tenant_id from sellertray_cash_lifecycle_fixture);
+
+do $
 begin
   begin
     delete from public.sellertray_cash_shifts
