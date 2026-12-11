@@ -125,6 +125,10 @@ jobs:
         run: |
           psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -v ON_ERROR_STOP=1 -f supabase/audits/c2-nested-authority-census.sql
 
+      - name: Inventory C2 direct grants and table-mediated authority (local catalog only)
+        run: |
+          psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -v ON_ERROR_STOP=1 -f supabase/audits/c2-direct-write-surface-census.sql
+
       - name: Stop local Supabase
         if: always()
         run: supabase stop --no-backup
