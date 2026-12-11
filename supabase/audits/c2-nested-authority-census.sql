@@ -17,7 +17,7 @@ routines as materialized (
   where n.nspname in ('public','sellertray_private') and p.prokind in ('f','p')
 ),
 seeds as (
-  select oid, proname as seed from routines where proname in (
+  select oid, proname::text as seed from routines where proname in (
     'orderdesk_subscription_can_write',
     'sellertray_user_can_operate_branch',
     'sellertray_current_branch_operational_access_internal',
@@ -29,8 +29,8 @@ seeds as (
 edges as materialized (
   select distinct caller.oid as caller, callee.oid as callee
   from routines caller
-  cross join lateral regexp_matches(lower(caller.prosrc),'([a-z_][a-z_0-9]*)[[:space:]]*[(]','g') as m(match)
-  join routines callee on callee.proname=(m.match)[1]
+  cross join lateral regexp_matches(lower(caller.prosrc),'([a-z_][a-z_0-9]*)[[:space:]]*[(]','g') as m(parts)
+  join routines callee on callee.proname=(m.parts)[1]
   where caller.oid<>callee.oid
 ),
 reachable(oid,seed) as (
@@ -58,8 +58,8 @@ expression_objects as (
 expression_summary as (
   select x.kind,x.identity,x.flags,string_agg(distinct a.seed,', ' order by a.seed) as authorities
   from expression_objects x
-  cross join lateral regexp_matches(lower(x.definition),'([a-z_][a-z_0-9]*)[[:space:]]*[(]','g') as m(match)
-  join routines r on r.proname=(m.match)[1]
+  cross join lateral regexp_matches(lower(x.definition),'([a-z_][a-z_0-9]*)[[:space:]]*[(]','g') as m(parts)
+  join routines r on r.proname=(m.parts)[1]
   join reachable a on a.oid=r.oid
   group by x.kind,x.identity,x.flags
 ),
