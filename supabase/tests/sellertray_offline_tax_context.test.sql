@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(9);
+select extensions.plan(15);
 
 create temp table sellertray_offline_tax_fixture (
   tenant_id uuid not null,
@@ -197,6 +197,38 @@ set stale_order_id=public.create_sellertray_pos_order_idempotent(
   )),
   gen_random_uuid()
 );
+
+-- Preserve acknowledgement-only replay after commercial expiry, while new
+-- tax and cashier snapshots must not mutate an unpaid draft.
+select extensions.is(
+  (select public.set_sellertray_pos_operator_snapshot(tenant_id,queued_order_id,owner_user_id)->>'idempotentReplay' from sellertray_offline_tax_fixture),
+  'false','Active Business can bind a cashier snapshot'
+);
+update public.tenant_subscriptions set status='suspended'
+where tenant_id=(select tenant_id from sellertray_offline_tax_fixture);
+select extensions.is(
+  (select public.bind_sellertray_offline_tax_context(tenant_id,replay_order_id,owner_user_id,tax_configuration_id,tax_revision)->>'replayed' from sellertray_offline_tax_fixture),
+  'true','Existing immutable tax acknowledgement survives suspension'
+);
+select extensions.is(
+  (select public.set_sellertray_pos_operator_snapshot(tenant_id,queued_order_id,owner_user_id)->>'idempotentReplay' from sellertray_offline_tax_fixture),
+  'true','Existing same-cashier acknowledgement survives suspension'
+);
+select extensions.throws_ok(
+  (select format('select public.bind_sellertray_offline_tax_context(%L,%L,%L,%L,%L)',tenant_id,stale_order_id,owner_user_id,tax_configuration_id,tax_revision) from sellertray_offline_tax_fixture),
+  '42501','SellerTray subscription is read-only','Suspension denies new offline tax binding'
+);
+select extensions.throws_ok(
+  (select format('select public.set_sellertray_pos_operator_snapshot(%L,%L,%L)',tenant_id,stale_order_id,owner_user_id) from sellertray_offline_tax_fixture),
+  '42501','SellerTray subscription is read-only','Suspension denies new cashier snapshot'
+);
+select extensions.ok(
+  exists(select 1 from public.orders o join sellertray_offline_tax_fixture f on o.id=f.stale_order_id and o.tenant_id=f.tenant_id
+    where not o.offline_tax_context_locked and o.pos_operator_user_id is null),
+  'Denied snapshot operations leave the draft unmodified'
+);
+update public.tenant_subscriptions set status='active',trial_ends_at=null,grace_ends_at=null
+where tenant_id=(select tenant_id from sellertray_offline_tax_fixture);
 
 select public.save_sellertray_tax_settings(
   (select tenant_id from sellertray_offline_tax_fixture),true,10,true
