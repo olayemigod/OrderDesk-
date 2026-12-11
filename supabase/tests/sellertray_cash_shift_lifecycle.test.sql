@@ -130,7 +130,7 @@ select extensions.ok(
 update public.tenant_subscriptions set status='active',trial_ends_at=null,grace_ends_at=null
 where tenant_id=(select tenant_id from sellertray_cash_lifecycle_fixture);
 
-do $
+do $$
 begin
   begin
     delete from public.sellertray_cash_shifts

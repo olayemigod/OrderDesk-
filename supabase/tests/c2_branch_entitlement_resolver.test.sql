@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(64);
+select extensions.plan(67);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -322,6 +322,22 @@ update public.tenant_members m set role='owner' from c2_branch_resolver_fixture 
 select set_config('request.jwt.claim.role','authenticated',true);
 select extensions.ok((select (public.get_sellertray_business_branch_subscription_summary(tenant_id,'2026-10-15T00:00:00Z')->>'branchCount')::integer=3
   from c2_branch_resolver_fixture),'Owner can read the Business aggregate under authenticated authority');
+
+-- Approved Policy B remains a target commercial prerequisite, not a live grant.
+select extensions.ok((select summary_oct15->>'candidateManagementCommercialEligible'='true'
+  and summary_oct15->>'candidateManagementAuthority'='commercial_prerequisite_only'
+  and summary_oct15->>'runtimeCutoverActive'='false' from c2_branch_resolver_fixture),
+  'Business management commercial candidate uses entitled Branches without granting runtime authority');
+select extensions.ok((select x->>'candidateManagementCommercialEligible'='true'
+  and x->>'entitledBranchCount'='1'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,'2026-10-17T00:00:00Z') x) q),
+  'One eligible Branch preserves Business management commercial prerequisite');
+select extensions.ok((select x->>'candidateManagementCommercialEligible'='false'
+  and x->>'entitledBranchCount'='0'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,'2027-03-16T00:00:00Z') x) q),
+  'All expired or restricted Branches deny Business management commercial prerequisite');
 
 -- Current display projection uses server time and identity, not a
 -- caller-selected C2 time. Legacy compatibility is still the live gate.
