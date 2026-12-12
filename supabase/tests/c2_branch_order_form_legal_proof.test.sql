@@ -867,6 +867,59 @@ select extensions.ok(not has_function_privilege('service_role','sellertray_priva
  and not has_table_privilege('authenticated','sellertray_private.branch_settlement_receipts','SELECT'),
  'Clients cannot call the trigger or read private processing receipts');
 set constraints public.c2_after_direct_confirmation deferred;
+-- Rollback-only fault injection at the final entitlement write. Payment and
+-- the processing receipt survive, then the existing scoped command repairs it.
+create function pg_temp.c2_block_activation() returns trigger language plpgsql as $
+begin
+ if new.lifecycle_status='active' and current_setting('test.c2_block',true)=new.id::text then
+   raise exception 'Synthetic unavailable activation writer' using errcode='ZX902';
+ end if;
+ return new;
+end;
+$;
+create trigger c2_test_writer before update on public.sellertray_branch_subscriptions
+ for each row execute function pg_temp.c2_block_activation();
+create function pg_temp.c2_retry_proof() returns boolean language plpgsql as $
+declare
+ f earned%rowtype;
+ term uuid;
+ seen boolean;
+ result jsonb;
+begin
+ select * into strict f from earned;
+ select id into strict term from public.sellertray_branch_subscriptions where installment_obligation_id=f.obligation;
+ begin
+   perform set_config('test.c2_block',term::text,true);
+   perform public.record_sellertray_c2_direct_payment_confirmation(f.tenant_id,f.obligation,f.method,
+     'retry-'||left(f.tenant_id::text,8),10000,now(),'Synthetic retry settlement','{}',gen_random_uuid(),f.admin_id);
+   set constraints public.c2_after_direct_confirmation immediate;
+   select s.lifecycle_status='pending' and s.settlement_qualified_at is null and exists(
+     select from sellertray_private.branch_settlement_receipts r where r.obligation_id=f.obligation
+       and r.outcome='review_required' and r.failure_code='ZX902')
+   into strict seen from public.sellertray_branch_subscriptions s where s.id=term;
+   result:=public.platform_admin_retry_setup_activation(f.admin_id,f.tenant_id,f.obligation,'Writer remains unavailable');
+   seen:=seen and result @> '{"retryRequired":true,"outcome":"review_required","failureCode":"ZX902"}';
+   perform set_config('test.c2_block','',true);
+   result:=public.platform_admin_retry_setup_activation(f.admin_id,f.tenant_id,f.obligation,'Retry repaired activation');
+   seen:=seen and result @> '{"retryRequired":false,"outcome":"transitioned","subscriptionStatus":"active"}';
+   result:=public.platform_admin_retry_setup_activation(f.admin_id,f.tenant_id,f.obligation,'Repeat repaired activation');
+   seen:=seen and result @> '{"retryRequired":false,"outcome":"unchanged"}'
+     and (select count(*)=1 from public.sellertray_commercial_direct_payment_confirmations where installment_obligation_id=f.obligation)
+     and (select count(*)=1 from public.sellertray_branch_subscription_events where branch_subscription_id=term and event_type='activated')
+     and (select count(*)=3 from public.platform_admin_audit where tenant_id=f.tenant_id
+       and actor_user_id=f.admin_id and action='setup_activation_reconciliation_retry' and detail->>'obligationId'=f.obligation::text);
+   raise exception 'Rollback synthetic recovery' using errcode='ZX903';
+ exception when sqlstate 'ZX903' then return seen;
+ end;
+end;
+$;
+select extensions.ok(pg_temp.c2_retry_proof(),'Failed activation preserves payment and retries audit three attempts with exactly one activation');
+select extensions.is((select public.platform_admin_retry_setup_activation(admin_id,tenant_id,original,'Check incomplete setup')->>'outcome' from earned),
+ 'setup_required','Recovery cannot substitute for completed appointment evidence');
+select extensions.throws_ok($q$select public.platform_admin_retry_setup_activation(f.owner_id,e.tenant_id,e.obligation,'Merchant recovery attempt')
+ from earned e cross join c2_legal_proof_fixture f$q$,'42501',null,'Merchant cannot retry native activation');
+select extensions.throws_ok($q$select public.platform_admin_retry_setup_activation(admin_id,other_tenant_id,obligation,'Wrong Business retry') from earned$q$,
+ '42501',null,'Recovery rejects an obligation belonging to another Business');
 create function pg_temp.upfront_branch_proof() returns boolean language plpgsql as $test$
 declare f earned%rowtype; seen boolean:=false;
 begin
