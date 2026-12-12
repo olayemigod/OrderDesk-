@@ -841,6 +841,14 @@ select extensions.is((select sellertray_private.reconcile_paid_branch_internal(t
 select public.select_sellertray_commercial_payment_method(tenant_id,obligation,method,gen_random_uuid(),admin_id) from earned;
 -- Use a nested rollback to exercise the alternative pay-in-full path with
 -- exactly the same signed commitment, without changing its installment test.
+set constraints public.c2_after_branch_readiness, public.c2_after_direct_confirmation, public.c2_after_gateway_confirmation immediate;
+select extensions.ok((select count(distinct source_kind)=3 and bool_and(outcome='setup_required' and failure_code is null)
+ from sellertray_private.branch_settlement_receipts r join earned e on e.original=r.obligation_id),
+ 'Gateway, direct and readiness events all recheck completed setup on the original Branch');
+select extensions.ok(not has_function_privilege('service_role','sellertray_private.on_branch_settlement_fact()','EXECUTE')
+ and not has_table_privilege('authenticated','sellertray_private.branch_settlement_receipts','SELECT'),
+ 'Clients cannot call the trigger or read private processing receipts');
+set constraints public.c2_after_direct_confirmation deferred;
 create function pg_temp.upfront_branch_proof() returns boolean language plpgsql as $test$
 declare f earned%rowtype; seen boolean:=false;
 begin
@@ -849,7 +857,7 @@ begin
    perform public.record_sellertray_c2_direct_payment_confirmation(
      f.tenant_id,f.obligation,f.method,'upfront-'||left(f.tenant_id::text,8),10000,now(),
      'Synthetic upfront settlement','{}',gen_random_uuid(),f.admin_id);
-   perform sellertray_private.reconcile_paid_branch_internal(f.tenant_id,f.obligation);
+   set constraints public.c2_after_direct_confirmation immediate;
    select s.lifecycle_status='active' and s.settlement_qualified_at=s.fully_settled_at
      and s.activated_at=s.fully_settled_at and s.entitlement_period_end=s.activated_at+interval '1 year'
      and not exists(select 1 from public.sellertray_branch_subscription_events ev
@@ -865,12 +873,18 @@ select extensions.ok(pg_temp.upfront_branch_proof(),
 select public.record_sellertray_c2_direct_payment_confirmation(tenant_id,obligation,method,
  'earned-1-'||left(tenant_id::text,8),6999,now(),'Synthetic governed installment payment',
  '{"fixture":"branch-reconciliation"}'::jsonb,gen_random_uuid(),admin_id) from earned;
-select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'subscriptionStatus' from earned),
+set constraints public.c2_after_direct_confirmation immediate;
+set constraints public.c2_after_direct_confirmation deferred;
+select extensions.is((select s.lifecycle_status from public.sellertray_branch_subscriptions s join earned e
+ on s.tenant_id=e.tenant_id and s.installment_obligation_id=e.obligation),
  'pending','Confirmed total 6999 yields pending under signed 70/30 terms');
 select public.record_sellertray_c2_direct_payment_confirmation(tenant_id,obligation,method,
  'earned-2-'||left(tenant_id::text,8),1,now(),'Synthetic governed installment payment',
  '{"fixture":"branch-reconciliation"}'::jsonb,gen_random_uuid(),admin_id) from earned;
-select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'subscriptionStatus' from earned),
+set constraints public.c2_after_direct_confirmation immediate;
+set constraints public.c2_after_direct_confirmation deferred;
+select extensions.is((select s.lifecycle_status from public.sellertray_branch_subscriptions s join earned e
+ on s.tenant_id=e.tenant_id and s.installment_obligation_id=e.obligation),
  'provisional','Confirmed total 7000 yields provisional under signed 70/30 terms');
 select extensions.ok((select s.entitlement_period_end=s.activated_at+interval '2 months'
  and s.expected_full_term_end=s.activated_at+interval '1 year' and s.fully_settled_at is null
@@ -892,7 +906,10 @@ select extensions.ok((select s.lifecycle_status='provisional' and s.fully_settle
 select public.record_sellertray_c2_direct_payment_confirmation(tenant_id,obligation,method,
  'earned-3-'||left(tenant_id::text,8),3000,now(),'Synthetic governed installment payment',
  '{"fixture":"branch-reconciliation"}'::jsonb,gen_random_uuid(),admin_id) from earned;
-select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'subscriptionStatus' from earned),
+set constraints public.c2_after_direct_confirmation immediate;
+set constraints public.c2_after_direct_confirmation deferred;
+select extensions.is((select s.lifecycle_status from public.sellertray_branch_subscriptions s join earned e
+ on s.tenant_id=e.tenant_id and s.installment_obligation_id=e.obligation),
  'active','Confirmed total 10000 yields active under signed 70/30 terms');
 select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'outcome' from earned),
  'unchanged','Full payment replay is a no-op');
@@ -913,5 +930,9 @@ select extensions.ok((select f.legacy_before is not distinct from
  (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id)
  from c2_legal_proof_fixture f),'Candidate reconciliation preserves compatibility access');
 
+select extensions.ok((select count(*)=3 and count(*) filter(where outcome='transitioned')=2
+ and count(*) filter(where outcome='payment_required')=1 and bool_and(failure_code is null)
+ from sellertray_private.branch_settlement_receipts r join earned e on e.obligation=r.obligation_id),
+ 'Each direct payment produces one receipt and only two transitions');
 select * from extensions.finish();
 rollback;
