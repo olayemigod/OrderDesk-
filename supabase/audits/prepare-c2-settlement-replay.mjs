@@ -71,3 +71,18 @@ const mergedCheckout=replaceOnce(checkout,lock,lock+`
 writeFileSync(join(dir,'20991231000000_rehearsal_only.sql'),
   ['begin;',mergedSigner,mergedCheckout,'commit;',''].join('\n'),{flag:'wx'});
 console.log('Prepared isolated C2 replay with',versions.length,'pinned migrations');
+
+// Exercise the actual native obligation inside the pinned rollback fixture.
+const proof=join(dest,'tests','c2_branch_order_form_legal_proof.test.sql');
+const finish='select * from extensions.finish();';
+const suite=replaceOnce(readFileSync(proof,'utf8'),'extensions.plan(46)','extensions.plan(48)');
+writeFileSync(proof,replaceOnce(suite,finish,`select extensions.throws_ok($sql$
+  select public.reconcile_sellertray_installment_entitlement(
+    tenant_id,(order_result->'subjects'->0->>'installmentObligationId')::uuid)
+  from c2_legal_proof_fixture
+$sql$,'23514','Branch settlement requires independent Branch entitlement reconciliation',
+ 'A native Branch obligation cannot reach legacy Business entitlement reconciliation');
+select extensions.ok((select f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t
+  where t.tenant_id=f.tenant_id) from c2_legal_proof_fixture f),
+ 'Denied Branch reconciliation preserves the Business subscription');
+`+finish));
