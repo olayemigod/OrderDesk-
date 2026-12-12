@@ -1,3 +1,4 @@
+import PlatformSchedules from './PlatformSchedules';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import MerchantSelector from './MerchantSelector';
@@ -217,6 +218,7 @@ export default function CommercialSettlementAdministration({ session, initialTen
   }
 
   return <div className="workspace-stack">
+    <PlatformSchedules key={session.user.id} session={session} />
     <section className="workspace-card">
       <div className="workspace-card-heading"><div><p className="workspace-eyebrow">Business scope</p><h2>Select a SellerTray business</h2></div></div>
       <MerchantSelector session={session} selectedIds={tenantId ? new Set([tenantId]) : new Set()} mode="single" showCommercialPortfolio={false} onChange={chooseMerchant} />
