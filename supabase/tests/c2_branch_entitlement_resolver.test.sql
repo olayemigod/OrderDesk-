@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(79);
+select extensions.plan(85);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -188,6 +188,15 @@ set subscription_a_id=public.register_sellertray_branch_subscription_term(
       gen_random_uuid(),'system',f.actor_user_id
     );
 
+select extensions.ok(not has_function_privilege('authenticated','sellertray_private.assert_sellertray_complimentary_term_available_internal(uuid,uuid,timestamptz,timestamptz)','EXECUTE')
+  and not has_function_privilege('service_role','sellertray_private.assert_sellertray_complimentary_term_available_internal(uuid,uuid,timestamptz,timestamptz)','EXECUTE'),
+  'Complimentary commitment check remains private and owner-only');
+select extensions.throws_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_b_id,'2026-10-15T00:00:00Z','2026-11-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '23514','Resolve the existing pending Branch subscription before requesting complimentary access',
+  'Complimentary request cannot supersede a pending Branch commitment');
+select extensions.lives_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_d_id,'2026-10-15T00:00:00Z','2026-11-15T00:00:00Z') from c2_branch_resolver_fixture),
+  'Another Branch pending commitment does not restrict an uncommitted Branch');
+
 do $$
 begin
   perform public.transition_sellertray_branch_subscription(
@@ -204,6 +213,13 @@ $$;
 
 select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_a_id,'2026-09-15T00:00:00Z')->>'accessMode'='full' from c2_branch_resolver_fixture),'Branch A remains fully entitled while the later Branch B commitment is still pending');
 select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_b_id,'2026-09-15T00:00:00Z')->>'accessMode'='preparation' from c2_branch_resolver_fixture),'Branch B preparation does not inherit Branch A entitlement');
+
+select extensions.throws_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_a_id,'2026-10-15T00:00:00Z','2026-11-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '23P01','Complimentary access cannot overlap an existing Branch subscription commitment','Existing active Branch term is protected');
+select extensions.throws_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_b_id,'2026-10-01T00:00:00Z','2026-10-10T00:00:00Z') from c2_branch_resolver_fixture),
+  '23P01','Complimentary access cannot overlap an existing Branch subscription commitment','Provisional expected full term remains protected after provisional window');
+select extensions.lives_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_b_id,'2026-10-20T00:00:00Z','2026-11-20T00:00:00Z') from c2_branch_resolver_fixture),
+  'Exact non-overlapping term-end boundary is available for review');
 
 update c2_branch_resolver_fixture f
 set b_sep25=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_b_id,'2026-09-25T00:00:00Z');
