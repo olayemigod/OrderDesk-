@@ -454,6 +454,13 @@ begin
      and (select count(*)=2 and count(*) filter(where outcome='transitioned')=1
           from sellertray_private.branch_settlement_receipts where obligation_id=obligation)
      and f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id);
+   if seen is not true then
+     raise warning 'Setup proof pay_first=%, completion=%, status=%, receipts=%, legacy_same=%',
+       pay_first,completion,(select lifecycle_status from public.sellertray_branch_subscriptions where installment_obligation_id=obligation),
+       (select jsonb_agg(jsonb_build_array(outcome,failure_code)) from sellertray_private.branch_settlement_receipts where obligation_id=obligation),
+       f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id);
+     perform sellertray_private.reconcile_paid_branch_internal(f.tenant_id,obligation);
+   end if;
    raise exception 'Rollback setup alternative' using errcode='ZX904';
  exception when sqlstate 'ZX904' then return seen;
  end;
