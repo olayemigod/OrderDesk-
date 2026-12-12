@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(109);
+select extensions.plan(110);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -620,6 +620,10 @@ select extensions.ok((select x->>'prerequisitesSatisfied'='false' and x->>'settl
  'A Branch without legal or setup evidence cannot receive complimentary activation');
 select extensions.throws_ok((select format('select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(%L,%L)',gen_random_uuid(),branch_d_id) from c2_branch_resolver_fixture),
  '42501','Active SellerTray Business and Branch are required','Cross-Business assessment is denied');
+
+select extensions.ok((select summary_oct15->>'complimentaryEntitledBranchCount'='0'
+ and summary_oct15->>'nonComplimentaryEntitledBranchCount'='2' from c2_branch_resolver_fixture),
+ 'Existing legacy/provisional coverage remains separately counted without claiming paid revenue');
 
 select * from extensions.finish();
 rollback;

@@ -480,6 +480,21 @@ select extensions.ok((select x->>'accessMode'='full' and x->>'complimentary'='tr
  and x->'nextRenewalAt'='null'::jsonb and not public.orderdesk_subscription_can_write(f.tenant_id)
  from sellertray_c1b_fixture f cross join lateral (select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,now()) x) q),
  'Canonical target resolves complimentary entitlement without changing current Business access');
+
+select extensions.ok((select x->>'complimentaryEntitledBranchCount'='1'
+ and x->>'nonComplimentaryEntitledBranchCount'='0' and x->>'entitledBranchCount'='1'
+ and x->'nearestRenewalAt'='null'::jsonb
+ from sellertray_c1b_fixture f cross join lateral
+ (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,now()) x) q),
+ 'Business summary counts complimentary coverage separately without inventing a paid renewal');
+select extensions.ok((select exists(select 1 from jsonb_array_elements(x->'items') b
+ where b->>'branchId'=f.branch_id::text and b->>'complimentary'='true'
+ and b->>'provenanceKind'='complimentary' and b->>'settlementQualified'='false'
+ and b->>'currentAvailable'='false' and b->>'accessMode'='full')
+ from sellertray_c1b_fixture f cross join lateral
+ (select public.list_sellertray_admin_branch_access_internal(f.admin_user_id,f.tenant_id,null,50) x) q),
+ 'Scoped Admin inspection distinguishes complimentary target from paid settlement and current availability');
+
 select extensions.ok((select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,s.entitlement_period_end)->>'effectiveStatus'='expired'
  and public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,s.entitlement_period_end)->>'accessMode'='read_only'
  from sellertray_c1b_fixture f join public.sellertray_branch_subscriptions s on s.id=f.comp_id),
@@ -490,8 +505,18 @@ select set_config('request.jwt.claim.role','authenticated',true);
 select extensions.ok((select sellertray_private.cancel_sellertray_pending_complimentary_internal(tenant_id,comp_id,comp_revoke,'Synthetic active revocation')->>'status'='cancelled' from sellertray_c1b_fixture),
  'Scoped MFA revocation uses the canonical cancellation transition for active terms');
 select set_config('request.jwt.claim.role','service_role',true);
-select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_id,now())->>'accessMode'='read_only' from sellertray_c1b_fixture),
+select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_id,statement_timestamp())->>'accessMode'='read_only' from sellertray_c1b_fixture),
  'Revoked complimentary access immediately resolves read-only');
+
+select extensions.ok((select x->>'complimentaryEntitledBranchCount'='0' and x->>'entitledBranchCount'='0'
+ from sellertray_c1b_fixture f cross join lateral
+ (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,statement_timestamp()) x) q),
+ 'Revoked complimentary term no longer counts as entitled');
+select extensions.ok((select count(*)=1 from public.sellertray_branch_subscription_events e
+ join sellertray_c1b_fixture f on e.branch_subscription_id=f.comp_id
+ where e.event_type='cancelled' and e.effective_at>(select s.activated_at from public.sellertray_branch_subscriptions s where s.id=f.comp_id)),
+ 'Revocation is strictly later than activation without weakening chronological guard');
+
 select extensions.ok((select count(*)=3 from public.sellertray_branch_subscription_events e join sellertray_c1b_fixture f on e.branch_subscription_id=f.comp_id),
  'Grant and revoke preserve exact created activated and cancelled history');
 -- Restore only the disposable fixture's legacy state for prior OA4 support tests.
