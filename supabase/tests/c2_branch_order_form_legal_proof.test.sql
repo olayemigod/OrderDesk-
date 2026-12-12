@@ -391,21 +391,49 @@ from public.sellertray_commercial_payment_methods m
 cross join c2_legal_proof_fixture f
 where m.code='bank_transfer';
 
--- Exercise the actual appointment writer in a nested rollback so both
--- event orders can reuse the same signed setup-bearing purchase.
-create function pg_temp.c2_setup_proof(pay_first boolean, late_acceptance boolean default false) returns boolean language plpgsql as $proof$
+create function pg_temp.complete_c2_setup(f c2_legal_proof_fixture,purchase uuid,cmd uuid,tag text)
+returns jsonb language plpgsql as $handover$
 declare
- f c2_legal_proof_fixture%rowtype;
  area uuid;
  worker uuid;
  appt uuid;
  reg uuid;
  printer uuid;
+ evidence jsonb:='{"schemaVersion":1,"checklist":{"branchConfigured":true,"merchantWalkthrough":true},"equipment":[{"kind":"bluetooth_printer","provisioning":"supplied","identifier":"BT-123456","pairingTestResult":"passed","testReceiptPrinted":true,"handoverCondition":"New and undamaged"}],"receivedBy":"Merchant Owner","acknowledgement":"Signed handover receipt H123"}';
+ completion jsonb;
+begin
+   evidence:=jsonb_set(evidence,'{equipment,0,identifier}',to_jsonb('BT-123456-'||tag));
+   area:=public.platform_admin_upsert_setup_service_area(f.admin_id,f.tenant_id,null,'C2TEST'||tag,'Lagos',true,'Test coverage');
+   worker:=public.platform_admin_upsert_setup_worker(f.admin_id,f.tenant_id,null,'C2-W'||tag,'Installer One',true,1,0,array[area],'Test installer');
+   perform public.platform_admin_assign_branch_setup_service_area(f.admin_id,f.tenant_id,f.branch_id,area,'Assign coverage');
+   appt:=public.platform_admin_schedule_branch_setup(f.admin_id,f.tenant_id,purchase,f.branch_id,worker,area,
+      now()+interval '1 day',now()+interval '1 day 1 hour',null,null,gen_random_uuid(),'Schedule Branch setup');
+   insert into public.sellertray_registers(tenant_id,branch_id,code,name,is_default,is_active)
+   values(f.tenant_id,f.branch_id,'C2MAIN'||tag,'C2 main register',false,true) returning id into reg;
+   insert into public.sellertray_printers(tenant_id,branch_id,register_id,display_name,transport,hardware_identifier,
+     paper_width_mm,is_default,is_active,created_by_user_id)
+   values(f.tenant_id,f.branch_id,reg,'C2 printer','bluetooth','BT-123456-'||tag,58,true,true,f.owner_id) returning id into printer;
+   insert into public.sellertray_print_jobs(tenant_id,branch_id,register_id,printer_id,job_type,
+     request_key,status,transport,printer_name,hardware_identifier,paper_width_mm,
+     content_snapshot,requested_by_user_id,requested_at,started_at,completed_at)
+   values(f.tenant_id,f.branch_id,reg,printer,'test','c2-proof-'||printer,'printed','bluetooth','C2 printer','BT-123456-'||tag,
+     58,'{"formatVersion":1,"documentType":"test","title":"C2 receipt test"}',f.owner_id,now(),now(),now());
+   evidence:=evidence||'{"earlyCompletionApproval":{"reason":"Merchant requested and approved early handover"}}'::jsonb;
+       completion:=public.platform_admin_transition_branch_setup(f.admin_id,f.tenant_id,appt,'completed',cmd,'Setup complete',evidence);
+       perform public.platform_admin_transition_branch_setup(f.admin_id,f.tenant_id,appt,'completed',cmd,'Setup complete',evidence);
+   return completion;
+end;
+$handover$;
+
+-- Exercise the actual appointment writer in a nested rollback so both
+-- event orders can reuse the same signed setup-bearing purchase.
+create function pg_temp.c2_setup_proof(pay_first boolean, late_acceptance boolean default false) returns boolean language plpgsql as $proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
  method uuid;
  obligation uuid;
  purchase uuid;
  cmd uuid:=gen_random_uuid();
- evidence jsonb:='{"schemaVersion":1,"checklist":{"branchConfigured":true,"merchantWalkthrough":true},"equipment":[{"kind":"bluetooth_printer","provisioning":"supplied","identifier":"BT-123456","pairingTestResult":"passed","testReceiptPrinted":true,"handoverCondition":"New and undamaged"}],"receivedBy":"Merchant Owner","acknowledgement":"Signed handover receipt H123"}';
  completion jsonb;
  seen boolean;
 begin
@@ -421,29 +449,12 @@ begin
    join public.sellertray_commercial_payment_methods m on m.id=v.payment_method_id
    where m.code='bank_transfer' and v.created_by_user_id=f.admin_id order by v.created_at desc,v.id desc limit 1;
    perform public.select_sellertray_commercial_payment_method(f.tenant_id,obligation,method,gen_random_uuid(),f.admin_id);
-   area:=public.platform_admin_upsert_setup_service_area(f.admin_id,f.tenant_id,null,'C2TEST','Lagos',true,'Test coverage');
-   worker:=public.platform_admin_upsert_setup_worker(f.admin_id,f.tenant_id,null,'C2-W','Installer One',true,1,0,array[area],'Test installer');
-   perform public.platform_admin_assign_branch_setup_service_area(f.admin_id,f.tenant_id,f.branch_id,area,'Assign coverage');
-   appt:=public.platform_admin_schedule_branch_setup(f.admin_id,f.tenant_id,purchase,f.branch_id,worker,area,
-      now()+interval '1 day',now()+interval '1 day 1 hour',null,null,gen_random_uuid(),'Schedule Branch setup');
-   insert into public.sellertray_registers(tenant_id,branch_id,code,name,is_default,is_active)
-   values(f.tenant_id,f.branch_id,'C2MAIN','C2 main register',false,true) returning id into reg;
-   insert into public.sellertray_printers(tenant_id,branch_id,register_id,display_name,transport,hardware_identifier,
-     paper_width_mm,is_default,is_active,created_by_user_id)
-   values(f.tenant_id,f.branch_id,reg,'C2 printer','bluetooth','BT-123456',58,true,true,f.owner_id) returning id into printer;
-   insert into public.sellertray_print_jobs(tenant_id,branch_id,register_id,printer_id,job_type,
-     request_key,status,transport,printer_name,hardware_identifier,paper_width_mm,
-     content_snapshot,requested_by_user_id,requested_at,started_at,completed_at)
-   values(f.tenant_id,f.branch_id,reg,printer,'test','c2-proof-'||printer,'printed','bluetooth','C2 printer','BT-123456',
-     58,'{"formatVersion":1,"documentType":"test","title":"C2 receipt test"}',f.owner_id,now(),now(),now());
-   evidence:=evidence||'{"earlyCompletionApproval":{"reason":"Merchant requested and approved early handover"}}'::jsonb;
    for step in 1..2 loop
      if (step=1)=pay_first then
        perform public.record_sellertray_c2_direct_payment_confirmation(f.tenant_id,obligation,method,
          'full-'||cmd,15000,now(),'Synthetic full purchase settlement','{}',gen_random_uuid(),f.admin_id);
      else
-       completion:=public.platform_admin_transition_branch_setup(f.admin_id,f.tenant_id,appt,'completed',cmd,'Setup complete',evidence);
-       perform public.platform_admin_transition_branch_setup(f.admin_id,f.tenant_id,appt,'completed',cmd,'Setup complete',evidence);
+       completion:=pg_temp.complete_c2_setup(f,purchase,cmd,'S');
      end if;
      set constraints public.c2_after_direct_confirmation,public.c2_after_branch_readiness immediate;
      set constraints public.c2_after_direct_confirmation,public.c2_after_branch_readiness deferred;
@@ -1091,5 +1102,100 @@ select extensions.ok((select count(*)=3 and count(*) filter(where outcome='trans
  and count(*) filter(where outcome='payment_required')=1 and bool_and(failure_code is null)
  from sellertray_private.branch_settlement_receipts r join earned e on e.obligation=r.obligation_id),
  'Each direct payment produces one receipt and only two transitions');
+-- One signed order, two independent setup and payment histories.
+create temp table expansion as
+ select f.tenant_id,gen_random_uuid() a,gen_random_uuid() b,
+ null::uuid purchase,null::uuid form_id,null::uuid package_id,
+ null::jsonb a_before,null::jsonb b_before,
+ (select count(*) from public.sellertray_master_agreement_acceptances where tenant_id=f.tenant_id) accepted
+ from c2_legal_proof_fixture f;
+insert into public.branches(id,tenant_id,code,name,is_default,is_active)
+ select a,tenant_id,'EXP1','Expansion One',false,true from expansion union all
+ select b,tenant_id,'EXP2','Expansion Two',false,true from expansion;
+
+update expansion x set purchase=(public.create_sellertray_c2_branch_commercial_order(
+ f.tenant_id,'NGN',jsonb_build_array(
+ jsonb_build_object('branchId',x.a,'planProfileVersionId',f.plan_version_id,'billingCycle','yearly','setupRequired',true),
+ jsonb_build_object('branchId',x.b,'planProfileVersionId',f.plan_version_id,'billingCycle','yearly','setupRequired',true,
+ 'installmentTemplateId',(select id from public.sellertray_installment_schedule_templates where template_code='custom_c2_payment_proof'))),
+ 'expansion-'||left(x.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)->>'commercialOrderId')::uuid
+ from c2_legal_proof_fixture f;
+update expansion x set form_id=public.issue_sellertray_commercial_order_form_admin(
+ x.tenant_id,x.purchase,null,f.template_id,'expansion-form-'||left(x.tenant_id::text,8),null,
+ 'Expansion Branch purchase',f.admin_id) from c2_legal_proof_fixture f;
+update expansion x set package_id=public.create_sellertray_agreement_package(x.tenant_id,x.form_id,f.later_master_id)
+ from c2_legal_proof_fixture f;
+select set_config('request.jwt.claim.role','authenticated',true);
+select set_config('request.jwt.claim.sub',owner_id::text,true) from c2_legal_proof_fixture;
+select public.confirm_sellertray_agreement_package_reviewed(x.tenant_id,x.form_id,x.package_id,
+ (select package_fingerprint from public.sellertray_agreement_packages where id=x.package_id),
+ 'Business Owner','{"authority_confirmed":true}',gen_random_uuid(),f.owner_id)
+ from expansion x cross join c2_legal_proof_fixture f;
+select set_config('request.jwt.claim.role','service_role',true);
+select set_config('request.jwt.claim.sub','',true);
+create temp view expansion_terms as
+ select s.* from public.sellertray_branch_subscriptions s join expansion x
+ on x.purchase=s.commercial_order_id and s.tenant_id=x.tenant_id;
+select extensions.ok((select count(*)=2 and count(distinct installment_obligation_id)=2
+ and bool_and(lifecycle_status='pending') from expansion_terms),
+ 'One confirmation creates two pending terms with separate obligations');
+select extensions.ok((select accepted=(select count(*) from public.sellertray_master_agreement_acceptances where tenant_id=x.tenant_id)
+ from expansion x),'Expansion reuses the unchanged Master Agreement');
+select public.select_sellertray_commercial_payment_method(s.tenant_id,s.installment_obligation_id,e.method,gen_random_uuid(),e.admin_id)
+ from expansion_terms s cross join earned e;
+
+create function pg_temp.expansion_setup(which_branch uuid,tag text) returns jsonb language plpgsql as $setup$
+declare f c2_legal_proof_fixture%rowtype;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ f.branch_id:=which_branch;
+ return pg_temp.complete_c2_setup(f,(select purchase from expansion),gen_random_uuid(),tag);
+end;
+$setup$;
+create function pg_temp.expansion_pay(which_branch uuid,amount_paid numeric,ref text) returns void language sql as $pay$
+ select public.record_sellertray_c2_direct_payment_confirmation(s.tenant_id,s.installment_obligation_id,e.method,
+ 'exp-'||ref||'-'||left(s.tenant_id::text,8),amount_paid,now(),'Expansion payment proof','{}',gen_random_uuid(),e.admin_id)
+ from expansion_terms s cross join earned e where s.branch_id=which_branch;
+$pay$;
+
+select pg_temp.expansion_setup(a,'A') from expansion;
+select pg_temp.expansion_pay(a,15000,'A') from expansion;
+set constraints public.c2_after_branch_readiness,public.c2_after_direct_confirmation immediate;
+set constraints public.c2_after_branch_readiness,public.c2_after_direct_confirmation deferred;
+update expansion x set a_before=to_jsonb(s) from expansion_terms s where s.branch_id=x.a;
+select extensions.ok((select a_before->>'lifecycle_status'='active' and s.lifecycle_status='pending'
+ and s.setup_readiness_id is null and s.activated_at is null from expansion x join expansion_terms s on s.branch_id=x.b),
+ 'Full payment and setup for A leave B pending');
+
+select pg_temp.expansion_pay(b,6000,'B1') from expansion;
+select pg_temp.expansion_setup(b,'B') from expansion;
+set constraints public.c2_after_branch_readiness,public.c2_after_direct_confirmation immediate;
+set constraints public.c2_after_branch_readiness,public.c2_after_direct_confirmation deferred;
+select extensions.ok((select lifecycle_status='pending' and activated_at is null from expansion_terms where branch_id=(select b from expansion)),
+ 'B setup and first 40 percent do not qualify under its own signed schedule');
+select pg_temp.expansion_pay(b,4500,'B2') from expansion;
+set constraints public.c2_after_direct_confirmation immediate;
+set constraints public.c2_after_direct_confirmation deferred;
+update expansion x set b_before=to_jsonb(s) from expansion_terms s where s.branch_id=x.b;
+select extensions.ok((select b_before->>'lifecycle_status'='provisional'
+ and (b_before->>'activated_at')::timestamptz>(a_before->>'activated_at')::timestamptz
+ and (b_before->>'entitlement_period_end')::timestamptz=(b_before->>'activated_at')::timestamptz+interval '4 months'
+ and a_before=to_jsonb(s) from expansion x join expansion_terms s on s.branch_id=x.a),
+ 'B starts its own provisional window without changing A');
+select pg_temp.expansion_pay(b,4500,'B3') from expansion;
+set constraints public.c2_after_direct_confirmation immediate;
+set constraints public.c2_after_direct_confirmation deferred;
+select extensions.ok((select s.lifecycle_status='active' and s.activated_at=(x.b_before->>'activated_at')::timestamptz
+ and s.entitlement_period_end=s.activated_at+interval '1 year' and x.a_before=to_jsonb(sa)
+ and s.setup_readiness_id<>sa.setup_readiness_id from expansion x join expansion_terms s on s.branch_id=x.b
+ join expansion_terms sa on sa.branch_id=x.a),'Final payment preserves B anniversary and A history');
+select extensions.ok((select public.sellertray_branch_subscription_effective_status(sa.id,sa.entitlement_period_end)='expired'
+ and public.sellertray_branch_subscription_effective_status(sb.id,sa.entitlement_period_end)='active'
+ and public.sellertray_branch_subscription_effective_status(sb.id,sb.entitlement_period_end)='expired'
+ from expansion x join expansion_terms sa on sa.branch_id=x.a join expansion_terms sb on sb.branch_id=x.b),
+ 'At the exact A expiry boundary B remains independently active until its own end');
+select extensions.ok((select f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t
+ where t.tenant_id=f.tenant_id) from c2_legal_proof_fixture f),'Expansion does not rewrite legacy Business access');
+
 select * from extensions.finish();
 rollback;
