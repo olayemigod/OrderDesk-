@@ -377,6 +377,14 @@ async function applyInstallmentPaymentSuccess(
     throw new Error('Verified provider payment time is required for installment confirmation');
   }
 
+  const obligations = await rest<Array<{ obligation_scope: string }>>(
+    `/rest/v1/sellertray_commercial_installment_obligations?select=obligation_scope&tenant_id=eq.${encodeURIComponent(tenantId)}&id=eq.${encodeURIComponent(resolution.installmentObligationId)}&limit=1`,
+  );
+  const obligationScope = obligations[0]?.obligation_scope;
+  if (obligationScope !== 'commercial_order' && obligationScope !== 'branch_subscription') {
+    throw new Error('Installment checkout is not bound to a recognised commercial obligation');
+  }
+
   await rpc<string>('confirm_sellertray_installment_payment_from_checkout', {
     p_checkout_session_id: resolution.checkoutSessionId,
     p_provider_reference: reference,
@@ -387,14 +395,20 @@ async function applyInstallmentPaymentSuccess(
     p_provider_event_fingerprint: fingerprint,
   });
 
-  // Payment confirmation is already committed in its own database transaction.
-  // Do not mark the provider event processed until reconciliation succeeds. If
-  // reconciliation fails, the webhook returns 500 so Paystack can retry the
-  // same immutable payment confirmation and reconciliation idempotently.
-  await rpc<JsonRecord>('reconcile_sellertray_installment_entitlement', {
-    p_tenant_id: tenantId,
-    p_installment_obligation_id: resolution.installmentObligationId,
-  });
+  // Retrying reconciliation reuses the immutable payment confirmation.
+  if (obligationScope === 'commercial_order') {
+    await rpc<JsonRecord>('reconcile_sellertray_installment_entitlement', {
+      p_tenant_id: tenantId,
+      p_installment_obligation_id: resolution.installmentObligationId,
+    });
+  } else {
+    await rpc<JsonRecord>('inspect_sellertray_branch_settlement_internal', {
+      p_tenant_id: tenantId,
+      p_obligation_id: resolution.installmentObligationId,
+    });
+    // Branch settlement cannot enroll the entire Business in automatic renewal.
+    return;
+  }
 
   await captureReusableAuthorization(tenantId, data, resolution.billingEmail ?? null);
 }

@@ -1,18 +1,9 @@
-# Branch settlement reconciliation rehearsal
+# C2 Branch settlement integration
 
-PR #256 first replays and tests its own candidate. Only then does Database CI use the same disposable local stack for an independent clean reset. The second pass stages the 21 SQL migrations and seven scoped tests from PR #195 at 7f53df91e2419460d090faef84123372b0041b28. No checkout code, deployment workflow or historical entitlement data is imported. The checked-in migration ledger remains unchanged.
+Candidate only. The disposable rehearsal at 5bcd22c0c0f62061efdd6dba99f747f1240d7683 is superseded by the checked-in forward sequence 20261212210000 through 20261212212000. These correspond in order to the 21 SQL migrations on PR #195 at 7f53df91e2419460d090faef84123372b0041b28. Existing versions are unchanged. Do not apply the original PR #195 sequence on top. No hosted ledger or release is authorised.
 
-| Collision | Resolution for disposable replay |
-| --- | --- |
-| Installer invitation and signer binding at 20261104053000 | Stage signer binding one second later |
-| Installer device authority and agreement center at 20261104063000 | Stage agreement center one second later |
-| Agreement confirmation replaced by November recovery | Preserve authenticated signer, pinned Master and native commitment registration with the parent order lock before command and form locks |
-| Checkout reservation replaced by December recovery | Preserve scoped obligations, payment method and Order Form checks with cancellation rejection under the parent order lock |
+The forward definitions retain signer binding, parent-order locking, cancelled checkout rejection and null-safe legacy order handling. The scoped tests replace the temporary second checkout. Database CI rebuilds the committed ledger directly.
 
-The two aliases and final generated SQL are only for this CI rehearsal. Never push the temporary ledger to a hosted project. Four tests have separate legacy and scoped variants. The base run exercises the original versions. The combined run exercises the updated variants plus three native suites.
+20261212212100 joins the exact Branch obligation, subject, order line, plan and pending subscription to the canonical direct and gateway settlement state. Paystack callbacks check scope before confirming. Branch callbacks skip legacy reconciliation and Business reusable authorisation capture. Reconciliation failure leaves the immutable payment available for retry. Deploying this webhook requires the new schema. Never deploy it independently to the current legacy database.
 
-Remaining gates include payment-to-entitlement reconciliation, provider and Edge transport convergence, real linked complimentary replacement evidence in rollback tests, verification of role and surface behaviour, and the OA5 and supported-client release gates. No grant, migration to a hosted database, runtime activation or release is implied by a passing rehearsal.
-
-The forward compatibility guard rejects non-Business obligations before the legacy reconciliation chain. When an obligation has no scope column the original C1 path remains available. Once scope exists, only commercial_order is accepted. The base confirmation path also verifies the authenticated signer using the same identity rule as the pinned candidate. Both suites test signer mismatch. The combined suite additionally uses the native legal proof fixture to verify rejection and unchanged Business subscription state. This guard grants no Branch entitlement.
-
-Combined replay exposed SQL three-valued logic in the pinned order-kind checks. A legacy order has NULL order_kind. Use a null-safe comparison for Branch-only confirmation, supersession, registration and checkout validation. For setup, legacy order-level attribution requires explicit NULL and still requires confirmed payments and readiness. An approved discount alone does not count as a paid setup. These changes are scoped to the temporary combined replay until migration ordering is reconciled.
+This is evidence reconciliation only. No automatic activation or conversion is enabled. The next gate is to validate legal, setup, installment, provider and term prerequisites before recording earned Branch access. Admin recovery of allocated charges, direct payment orchestration, mixed-Branch reporting, agreement surfaces, OA5 acceptance and the supported Mobile transition remain separate gates.

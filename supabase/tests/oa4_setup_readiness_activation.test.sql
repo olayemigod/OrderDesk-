@@ -670,4 +670,8 @@ insert into public.platform_admin_capability_grant_versions(grantee_user_id,capa
 select s.id,'admin.branch_setup.manage','tenant',f.tenant_id,true,f.admin_user_id,'Scoped setup recovery delegation' from sellertray_c1b_fixture f,oa4_support s;
 select extensions.lives_ok($test$select public.platform_admin_retry_setup_activation(s.id,f.tenant_id,f.installment_obligation_id,'Scoped support recovery') from sellertray_c1b_fixture f,oa4_support s$test$,'Support with explicit scoped setup capability can recover');
 select extensions.throws_ok($test$select public.platform_admin_retry_setup_activation(s.id,gen_random_uuid(),f.installment_obligation_id,'Wrong Business recovery') from sellertray_c1b_fixture f,oa4_support s$test$,'42501',null,'scoped setup capability cannot recover a different Business');
+
+select extensions.ok((select public.sellertray_branch_requires_commercial_setup(
+ tenant_id,branch_id,null) from sellertray_c1b_fixture),
+ 'A full discount without a confirmed payment does not establish paid setup history');
 select * from extensions.finish(); rollback;
