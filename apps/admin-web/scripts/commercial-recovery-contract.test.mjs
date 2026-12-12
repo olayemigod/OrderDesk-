@@ -26,9 +26,11 @@ test('Branch access stays in scoped read-only Admin readiness workspace behind A
  const access=read('../src/AdminBranchAccess.tsx');
  const workspaces=read('../src/CommercialAdminWorkspaces.tsx');
  assert.ok(workspaces.includes('<AdminBranchAccess'));
- assert.ok(edge.indexOf("identity.aal !== 'aal2'")<edge.indexOf("body.action === 'branch_access'"));
+ const gate=edge.indexOf("identity.aal !== 'aal2'");
+ assert.ok(gate>=0 && gate<edge.indexOf("body.action === 'branch_access'"));
  assert.ok(edge.includes("rpc<JsonRecord>('list_sellertray_admin_branch_access_internal'"));
- assert.ok(access.includes("root.tenantId !== tenantId")&&access.includes("root.runtimeCutoverActive !== false"));
+ const parser=read('../src/branchAccessResponse.ts');
+ assert.ok(parser.includes("root.tenantId !== tenantId")&&parser.includes("root.runtimeCutoverActive !== false"));
  assert.ok(access.includes('Staff permissions are checked separately'));
 });
 test('provider verification delegates both preflight and persistence authorization to the governed recorder',()=>{
@@ -41,10 +43,21 @@ test('provider verification delegates both preflight and persistence authorizati
 
 test('Complimentary readiness is read-only, scoped and explicitly distinguished from grant authorization',()=>{
  const access=read('../src/AdminBranchAccess.tsx');
- assert.ok(edge.indexOf("identity.aal !== 'aal2'")<edge.indexOf("body.action === 'complimentary_readiness'"));
+ const gate=edge.indexOf("identity.aal !== 'aal2'");
+ assert.ok(gate>=0 && gate<edge.indexOf("body.action === 'complimentary_readiness'"));
  assert.ok(edge.includes("rpc<JsonRecord>('assess_sellertray_admin_complimentary_readiness_internal'"));
- assert.ok(access.includes("x.tenantId!==tenantId||x.branchId!==branchId||x.grantAuthorized!==false"));
+ assert.ok(access.includes("parseReadiness(response.assessment,tenantId,branchId)"));
  assert.ok(access.includes("row.complimentaryAssessmentAvailable?<ComplimentaryReadiness"));
  assert.ok(access.includes('Plan, duration and overlapping terms still require validation. No access granted.'));
  assert.ok(!edge.includes("rpc<JsonRecord>('grant_sellertray_complimentary_internal'"));
+});
+
+test('Branch access retries the requested page and resets on identity changes', () => {
+  const access = read('../src/AdminBranchAccess.tsx');
+  const start = access.indexOf('async function load(after:string|null)');
+  const cursor = access.indexOf('setCursor(after)', start);
+  const request = access.indexOf('await invokeJson', start);
+  assert.ok(start >= 0 && cursor > start && cursor < request);
+  assert.ok(access.includes('onClick={()=>void load(cursor)}>Retry'));
+  assert.ok(access.includes('useLayoutEffect(()=>{void load(null);return()=>{++sequence.current;};},[tenantId,session.user.id,session.access_token])'));
 });
