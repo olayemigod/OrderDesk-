@@ -129,6 +129,25 @@ jobs:
         run: |
           psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -v ON_ERROR_STOP=1 -f supabase/audits/c2-direct-write-surface-census.sql
 
+      - name: Checkout pinned Branch settlement SQL for isolated C2 rehearsal
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 256
+        uses: actions/checkout@v7
+        with:
+          ref: 7f53df91e2419460d090faef84123372b0041b28
+          path: .c2-settlement
+          persist-credentials: false
+          sparse-checkout: |
+            supabase/migrations
+            supabase/tests
+
+      - name: Rehearse combined Branch settlement and recovery in disposable database
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 256
+        run: |
+          node supabase/audits/prepare-c2-settlement-replay.mjs
+          cd "$RUNNER_TEMP/c2-settlement-replay"
+          supabase db reset --local
+          supabase test db --local
+
       - name: Stop local Supabase
         if: always()
         run: supabase stop --no-backup

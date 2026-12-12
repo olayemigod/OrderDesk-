@@ -1,0 +1,14 @@
+# Branch settlement reconciliation rehearsal
+
+PR #256 first replays and tests its own candidate. Only then does Database CI use the same disposable local stack for an independent clean reset. The second pass stages the 21 SQL migrations and seven scoped tests from PR #195 at 7f53df91e2419460d090faef84123372b0041b28. No checkout code, deployment workflow or historical entitlement data is imported. The checked-in migration ledger remains unchanged.
+
+| Collision | Resolution for disposable replay |
+| --- | --- |
+| Installer invitation and signer binding at 20261104053000 | Stage signer binding one second later |
+| Installer device authority and agreement center at 20261104063000 | Stage agreement center one second later |
+| Agreement confirmation replaced by November recovery | Preserve authenticated signer, pinned Master and native commitment registration with the parent order lock before command and form locks |
+| Checkout reservation replaced by December recovery | Preserve scoped obligations, payment method and Order Form checks with cancellation rejection under the parent order lock |
+
+The two aliases and final generated SQL are only for this CI rehearsal. Never push the temporary ledger to a hosted project. Four tests have separate legacy and scoped variants. The base run exercises the original versions. The combined run exercises the updated variants plus three native suites.
+
+Remaining gates include payment-to-entitlement reconciliation, provider and Edge transport convergence, real linked complimentary replacement evidence in rollback tests, verification of role and surface behaviour, and the OA5 and supported-client release gates. No grant, migration to a hosted database, runtime activation or release is implied by a passing rehearsal.
