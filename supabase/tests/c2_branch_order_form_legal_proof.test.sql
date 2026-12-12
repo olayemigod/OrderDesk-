@@ -1248,5 +1248,61 @@ select extensions.ok(not has_function_privilege('service_role','sellertray_priva
  and not has_table_privilege('authenticated','sellertray_private.prepaid_branch_renewals','SELECT'),
  'Renewal worker and payment timing are private');
 
+-- Advance the test clock only inside a rolled-back subtransaction. Keep
+-- event chronology checks enabled and give the event writer the same clock.
+-- No clock override, client timestamp or accelerated term ships in the worker.
+create function pg_temp.c2_renewal_event_time() returns trigger language plpgsql as $event$
+begin
+ new.recorded_at:=(select deadline from renewal);
+ return new;
+end;
+$event$;
+create function pg_temp.c2_due_proof() returns jsonb language plpgsql as $due$
+declare
+ r renewal%rowtype;
+ fn regprocedure;
+ body text;
+ run_result jsonb;
+ proof jsonb;
+begin
+ select * into strict r from renewal;
+ begin
+   foreach fn in array array[
+     'sellertray_private.process_due_branch_renewals_internal(uuid,integer)'::regprocedure,
+     'sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure
+   ] loop
+     body:=pg_get_functiondef(fn);
+     if strpos(body,'statement_timestamp()')=0 then raise exception 'Missing candidate clock'; end if;
+     execute replace(body,'statement_timestamp()',format('%L::timestamptz',r.deadline));
+   end loop;
+   create trigger c2_test_event_clock before insert on public.sellertray_branch_subscription_events
+     for each row execute function pg_temp.c2_renewal_event_time();
+   run_result:=sellertray_private.process_due_branch_renewals_internal(r.tenant_id,10);
+   if run_result->>'activated'<>'1' then
+     perform sellertray_private.reconcile_paid_branch_internal(r.tenant_id,s.installment_obligation_id)
+       from renewal_term s;
+   end if;
+   select jsonb_build_object('run',run_result,
+     'continuous',s.lifecycle_status='active' and s.entitlement_period_start=r.deadline
+       and s.entitlement_period_end=r.deadline+interval '1 year'
+       and public.sellertray_branch_subscription_effective_status(r.prior_id,r.deadline)='expired'
+       and public.sellertray_branch_subscription_effective_status(s.id,r.deadline)='active',
+     'isolated',r.old_a=to_jsonb(sa) and r.old_b=to_jsonb(sb),
+     'receipt',(select count(*)=1 from sellertray_private.branch_settlement_receipts
+       where source_kind='renewal_due' and source_id=s.id and outcome='transitioned'))
+    into strict proof from renewal_term s join expansion_terms sa on sa.id=r.prior_id
+    join expansion_terms sb on sb.branch_id<>r.branch_id;
+   proof:=proof||jsonb_build_object('replay',sellertray_private.process_due_branch_renewals_internal(r.tenant_id,10));
+   raise exception 'Restore candidate clock' using errcode='ZX905';
+ exception when sqlstate 'ZX905' then return proof;
+ end;
+end;
+$due$;
+create temp table c2_due_result as select pg_temp.c2_due_proof() proof;
+select extensions.ok(proof @> '{"run":{"activated":1,"processed":1},"continuous":true}',
+ 'Simulated anniversary starts exactly one new annual term when the original expires') from c2_due_result;
+select extensions.ok(proof @> '{"isolated":true,"receipt":true,"replay":{"activated":0,"processed":0}}',
+ 'Due processing records one receipt, preserves both prior terms and cannot replay') from c2_due_result;
+
 select * from extensions.finish();
 rollback;
