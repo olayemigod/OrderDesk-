@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(67);
+select extensions.plan(79);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -144,6 +144,38 @@ from c2_branch_resolver_fixture;
 
 select set_config('request.jwt.claim.role','service_role',true);
 
+-- Policy C input validation is owner-only and creates no subscription.
+select extensions.ok(not has_function_privilege('anon','sellertray_private.validate_sellertray_complimentary_request_internal(uuid,uuid,uuid,text,text,text,timestamptz,integer)','EXECUTE')
+  and not has_function_privilege('authenticated','sellertray_private.validate_sellertray_complimentary_request_internal(uuid,uuid,uuid,text,text,text,timestamptz,integer)','EXECUTE')
+  and not has_function_privilege('service_role','sellertray_private.validate_sellertray_complimentary_request_internal(uuid,uuid,uuid,text,text,text,timestamptz,integer)','EXECUTE'),
+  'Complimentary validation is not an exposed merchant or service API');
+select extensions.ok((select x->>'durationDays'='30'
+  and (x->>'endsAt')::timestamptz-(x->>'startsAt')::timestamptz=interval '720 hours'
+  and x->>'purpose'='testing' and x->>'grantAuthorized'='false'
+  and x->>'runtimeCutoverActive'='false' and x->>'automaticRenewal'='false'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select sellertray_private.validate_sellertray_complimentary_request_internal(f.tenant_id,f.branch_a_id,f.plan_a_version_id,'monthly','testing','Synthetic test purpose') x) q),
+  'Default complimentary request is bounded to thirty days and grants no access');
+select extensions.ok((select x->>'durationDays'='90' and x->>'provenanceKind'='complimentary'
+  and (x->>'endsAt')::timestamptz-(x->>'startsAt')::timestamptz=interval '2160 hours'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select sellertray_private.validate_sellertray_complimentary_request_internal(f.tenant_id,f.branch_a_id,f.plan_a_version_id,'yearly','commercial_concession','Synthetic concession',now(),90) x) q),
+  'Ninety day request is accepted independently of the selected Plan billing cycle');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L,null,91)',tenant_id,branch_a_id,plan_a_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '22023','Complimentary access duration must be between 1 and 90 days','Reject over-ceiling duration');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L,null,0)',tenant_id,branch_a_id,plan_a_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '22023','Complimentary access duration must be between 1 and 90 days','Reject zero duration');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',tenant_id,branch_a_id,plan_a_version_id,'monthly','unspecified','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '22023','A valid complimentary purpose and reason are required','Reject unapproved purpose');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',tenant_id,branch_a_id,plan_a_version_id,'monthly','promotion',' ') from c2_branch_resolver_fixture),
+ '22023','A valid complimentary purpose and reason are required','Require an auditable reason');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L,%L::timestamptz)',tenant_id,branch_a_id,plan_a_version_id,'monthly','demonstration','Synthetic demonstration','infinity') from c2_branch_resolver_fixture),
+ '22023','Complimentary access must have a finite, non-retroactive start','Reject open-ended start');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',gen_random_uuid(),branch_a_id,plan_a_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '42501','Active SellerTray Business and Branch are required','Reject cross-Business Branch subject');
+select extensions.ok(not exists(select 1 from public.sellertray_branch_subscriptions s join c2_branch_resolver_fixture f on s.tenant_id=f.tenant_id),
+  'Complimentary request validation creates no Branch subscription');
+
 update c2_branch_resolver_fixture f
 set subscription_a_id=public.register_sellertray_branch_subscription_term(
       f.tenant_id,f.branch_a_id,f.plan_a_version_id,'yearly','2026-03-15T00:00:00Z',
@@ -213,6 +245,9 @@ set status='retired',effective_until='2026-10-10T00:00:00Z',retired_by_user_id=f
 from c2_branch_resolver_fixture f
 where v.id=f.plan_a_version_id;
 
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',tenant_id,branch_a_id,plan_a_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '23514','A currently published Plan Profile Version is required','New complimentary request cannot use a retired Plan version');
+
 update c2_branch_resolver_fixture f
 set a_oct15=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_a_id,'2026-10-15T00:00:00Z'),
     d_oct15=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_d_id,'2026-10-15T00:00:00Z'),
@@ -234,6 +269,8 @@ select extensions.ok((select summary_oct15->>'nearestRenewalAt'='2026-10-20T00:0
 -- Branch activity and lifecycle gates suppress effective entitlement without
 -- deleting configured Plan/Add-on truth.
 update public.branches b set is_active=false from c2_branch_resolver_fixture f where b.id=f.branch_a_id;
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',tenant_id,branch_a_id,plan_b_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '42501','Active SellerTray Business and Branch are required','Inactive Branch is not a new complimentary request subject');
 update c2_branch_resolver_fixture f set a_inactive=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_a_id,'2026-10-15T00:00:00Z');
 select extensions.ok((select a_inactive->>'accessMode'='read_only' and (select (x->>'configuredEnabled')::boolean and not (x->>'effectiveEnabled')::boolean from jsonb_array_elements(a_inactive->'features') x where x->>'code'='catalogue') from c2_branch_resolver_fixture),'Inactive Branch becomes read-only while preserving configured entitlement history');
 update public.branches b set is_active=true from c2_branch_resolver_fixture f where b.id=f.branch_a_id;
