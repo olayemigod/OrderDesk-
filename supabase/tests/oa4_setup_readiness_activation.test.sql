@@ -606,6 +606,57 @@ select extensions.ok((select count(*)=3 from public.sellertray_branch_subscripti
  'Grant and revoke preserve exact created activated and cancelled history');
 select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id)->>'expiredCount'='0'
  from sellertray_c1b_fixture),'Revoked term is not processed by expiry');
+-- Test classifier inputs in memory only. Never insert a paid subscription,
+-- payment, order or settlement to simulate the separately staged authority.
+create temp table conversion_cases as
+with inputs as (
+ select c as old_term, jsonb_populate_record(null::public.sellertray_branch_subscriptions,
+   jsonb_build_object('tenant_id',c.tenant_id,'branch_id',c.branch_id,'supersedes_branch_subscription_id',c.id,
+     'provenance_kind','commercial_order','committed_at',h.ends_at,'activated_at',h.ends_at,
+     'settlement_qualified_at',h.ends_at,'fully_settled_at',now(),
+     'commercial_order_id',gen_random_uuid(),'commercial_order_line_id',gen_random_uuid(),
+     'installment_obligation_id',gen_random_uuid(),'billing_cycle',c.billing_cycle,
+     'plan_profile_version_id',c.plan_profile_version_id)) as paid
+ from comp_history h join public.sellertray_branch_subscriptions c on c.id=h.id where h.ends_at<now()
+)
+select old_term,paid,jsonb_build_object('tenantId',(paid).tenant_id,'branchId',(paid).branch_id,
+ 'commercialOrderId',(paid).commercial_order_id,'commercialOrderLineId',(paid).commercial_order_line_id,
+ 'installmentObligationId',(paid).installment_obligation_id,'planProfileVersionId',(paid).plan_profile_version_id,
+ 'billingCycle',(paid).billing_cycle,'obligationScope','branch_subscription','currency','NGN',
+ 'grossAmount',1200,'netAmountDue',1200,'totalConfirmedPaymentAmount',1200,
+ 'settlementStatus','settled','outstandingAmount',0) as evidence from inputs;
+
+select extensions.ok((select sellertray_private.complimentary_conversion_at(old_term,paid,1000,'NGN',evidence,now())=now()
+ from conversion_cases),'Conversion dates from the later of full settlement and activation');
+select extensions.ok((select bool_and(sellertray_private.complimentary_conversion_at(
+ old_term,paid,1000,'NGN',evidence||patch,now()) is null)
+ from conversion_cases cross join (values
+ ('{"totalConfirmedPaymentAmount":0,"netAmountDue":0}'::jsonb),
+ ('{"totalConfirmedPaymentAmount":200,"netAmountDue":200}'::jsonb),
+ ('{"outstandingAmount":1}'::jsonb),('{"settlementStatus":"partially_settled"}'::jsonb),
+ ('{"currency":"USD"}'::jsonb),('{"obligationScope":"business"}'::jsonb),
+ (jsonb_build_object('branchId',gen_random_uuid())),(jsonb_build_object('tenantId',gen_random_uuid())),
+ (jsonb_build_object('installmentObligationId',gen_random_uuid())),
+ (jsonb_build_object('commercialOrderLineId',gen_random_uuid()))) changes(patch)),
+ 'Setup-only, discounted-to-zero, partial and unrelated payments cannot establish conversion');
+select extensions.ok((select bool_and(sellertray_private.complimentary_conversion_at(
+ old_term,jsonb_populate_record(paid,patch),1000,'NGN',evidence,now()) is null)
+ from conversion_cases cross join (values
+ ('{"provenance_kind":"legacy_compatibility"}'::jsonb),
+ ('{"supersedes_branch_subscription_id":null}'::jsonb),
+ ('{"activated_at":null}'::jsonb),('{"fully_settled_at":null}'::jsonb),
+ (jsonb_build_object('fully_settled_at',now()+interval '1 day'))) changes(patch)),
+ 'Legacy coverage, unlinked terms, pending activation and future settlement are excluded');
+select extensions.ok((select exists(select 1 from jsonb_array_elements(
+ public.list_sellertray_admin_branch_access_internal(f.admin_user_id,f.tenant_id,null,50)->'items') b
+ where b->>'branchId'=f.branch_id::text and b#>>'{firstPaidConversion,status}'=
+ case when to_regprocedure('public.get_sellertray_commercial_obligation_settlement_state(uuid,uuid)') is null
+ then 'unavailable' else 'unverified' end and b#>'{firstPaidConversion,convertedAt}'='null'::jsonb)
+ from sellertray_c1b_fixture f),'Admin never sees the existing Business setup payment as a paid Branch conversion');
+select extensions.ok(not exists(select 1 from (values ('authenticated'),('anon'),('service_role')) roles(name)
+ where has_function_privilege(name,'sellertray_private.first_complimentary_conversion(uuid,uuid)','execute')),
+ 'Direct conversion inspection is unavailable outside the governed Admin projection');
+
 -- Restore only the disposable fixture's legacy state for prior OA4 support tests.
 update public.tenant_subscriptions s set status='active' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
 select set_config('request.jwt.claim.sub',owner_user_id::text,true) from sellertray_c1b_fixture;

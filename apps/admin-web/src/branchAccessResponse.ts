@@ -1,4 +1,19 @@
+type Conversion =
+  | { status: 'verified'; convertedAt: string }
+  | { status: 'unavailable' | 'unverified'; convertedAt: null };
+
+function parseConversion(value: unknown): Conversion | null {
+  if (value == null) return null;
+  const { status, convertedAt } = record(value);
+  if (status === 'verified' && typeof convertedAt === 'string' && Number.isFinite(Date.parse(convertedAt)))
+    return { status, convertedAt };
+  if ((status === 'unavailable' || status === 'unverified') && convertedAt === null)
+    return { status, convertedAt };
+  throw new Error('Invalid paid conversion history.');
+}
+
 type Row = {
+  firstPaidConversion: Conversion | null;
   branchId: string; branchName: string; branchCode: string; branchActive: boolean;
   currentAvailable: boolean; currentReasonCode: string | null;
   subscriptionFound: boolean; effectiveStatus: string; accessMode: string; reasonCode: string | null;
@@ -38,7 +53,7 @@ export function parsePage(value: unknown, tenantId: string): Page {
       throw new Error('Invalid subscription classification.');
     if (row.complimentaryAssessmentAvailable !== undefined && typeof row.complimentaryAssessmentAvailable !== 'boolean')
       throw new Error('Invalid complimentary assessment capability.');
-    return { provenanceKind,complimentary,complimentaryAssessmentAvailable:row.complimentaryAssessmentAvailable===true,branchId:row.branchId,branchName:row.branchName,branchCode:row.branchCode,branchActive:row.branchActive,
+    return { firstPaidConversion: parseConversion(row.firstPaidConversion), provenanceKind,complimentary,complimentaryAssessmentAvailable:row.complimentaryAssessmentAvailable===true,branchId:row.branchId,branchName:row.branchName,branchCode:row.branchCode,branchActive:row.branchActive,
       currentAvailable:row.currentAvailable,currentReasonCode:optionalText(row.currentReasonCode),
       subscriptionFound:row.subscriptionFound,effectiveStatus:row.effectiveStatus,accessMode:row.accessMode,
       reasonCode:optionalText(row.reasonCode),planName:optionalText(row.planName),billingCycle:optionalText(row.billingCycle),periodEnd };

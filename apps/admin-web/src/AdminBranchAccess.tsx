@@ -82,6 +82,13 @@ export default function AdminBranchAccess({session,tenantId}:{session:Session;te
           <td><span className={`workspace-status ${row.currentAvailable?'success':'attention'}`}>{row.currentAvailable?'Available':'Restricted'}</span><small>{label(row.currentReasonCode)}</small></td>
           <td>{row.subscriptionFound?label(row.effectiveStatus):'Not purchased'}
             {row.complimentary===true?<small>Complimentary access · no automatic renewal</small>:row.provenanceKind==='legacy_compatibility'?<small>Legacy subscription</small>:row.provenanceKind==='commercial_order'?<small>Commercial subscription</small>:null}
+            {row.firstPaidConversion ? <small>
+              {row.firstPaidConversion.status === 'verified'
+                ? `First fully paid subscription after complimentary access · ${date(row.firstPaidConversion.convertedAt)}`
+                : row.firstPaidConversion.status === 'unavailable'
+                  ? 'Paid conversion history unavailable'
+                  : 'No fully paid conversion verified'}
+            </small> : null}
             {row.complimentaryAssessmentAvailable?<ComplimentaryReadiness session={session} tenantId={tenantId} branchId={row.branchId}/>:null}
           </td>
           <td>{row.planName??'—'}<small>{row.billingCycle==='yearly'?'Annual':row.billingCycle==='monthly'?'Monthly':'—'}</small></td>

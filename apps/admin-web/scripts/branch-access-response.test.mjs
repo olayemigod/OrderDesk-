@@ -56,3 +56,16 @@ test('reject mismatched tenant, runtime, page boundary and oversized response', 
     { items: Array.from({ length: 21 }, (_, i) => ({ ...row, branchId: String(i) })) }])
     assert.throws(() => parsePage({ ...page, ...patch }, tenantId));
 });
+
+test('historical conversion is independent of current coverage and requires dated proof', () => {
+  const read = firstPaidConversion => parsePage({ ...page, items: [{ ...row, firstPaidConversion }] }, tenantId)
+    .items[0].firstPaidConversion;
+  assert.equal(read(undefined), null);
+  assert.equal(read(null), null);
+  for (const status of ['unavailable', 'unverified'])
+    assert.equal(read({ status, convertedAt: null }).status, status);
+  assert.equal(read({ status: 'verified', convertedAt: resolvedAt }).convertedAt, resolvedAt);
+  for (const invalid of [{ status: 'verified', convertedAt: null }, { status: 'verified', convertedAt: 'bad' },
+    { status: 'unavailable', convertedAt: resolvedAt }, { status: 'paid', convertedAt: null }])
+    assert.throws(() => read(invalid), /Invalid paid conversion/);
+});
