@@ -437,6 +437,68 @@ select extensions.ok((select x->>'prerequisitesSatisfied'='true'
  from sellertray_c1b_fixture f cross join lateral (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(f.tenant_id,f.branch_id) x) q),
  'Previously prepared Branch keeps exact readiness identity and no grant authorization');
 
+-- Synthetic complimentary lifecycle uses the real OA4 evidence above, not
+-- fabricated subscription payment or readiness. No runtime cutover.
+alter table sellertray_c1b_fixture add column comp_plan_id uuid default gen_random_uuid(), add column comp_version_id uuid default gen_random_uuid(),
+ add column comp_command uuid default gen_random_uuid(), add column comp_id uuid, add column comp_revoke uuid default gen_random_uuid();
+insert into public.sellertray_plan_profiles(id,code,default_display_name,status,sort_order,created_by_user_id)
+select comp_plan_id,'oa4_complimentary_fixture','OA4 Complimentary Fixture','active',918,admin_user_id from sellertray_c1b_fixture;
+insert into public.sellertray_plan_profile_versions(id,plan_profile_id,version,status,display_name,description,merchant_summary,allowed_billing_cycles,change_reason,created_by_user_id)
+select comp_version_id,comp_plan_id,1,'draft','OA4 Complimentary','Synthetic lifecycle plan','Synthetic lifecycle plan',array['monthly','yearly']::text[],'Prepare synthetic plan',admin_user_id from sellertray_c1b_fixture;
+update public.sellertray_plan_profile_versions v set status='published',effective_from=now(),published_at=now(),
+ published_by_user_id=f.admin_user_id,change_reason='Publish synthetic lifecycle plan'
+ from sellertray_c1b_fixture f where v.id=f.comp_version_id;
+insert into public.platform_admin_capability_grant_versions(grantee_user_id,capability_code,scope_kind,tenant_id,enabled,created_by_user_id,reason)
+select admin_user_id,c,'tenant',tenant_id,true,admin_user_id,'Synthetic complimentary lifecycle capability'
+from sellertray_c1b_fixture cross join (values ('admin.complimentary.grant'),('admin.complimentary.revoke')) a(c);
+select set_config('request.jwt.claim.role','authenticated',true);
+select set_config('request.jwt.claim.sub',admin_user_id::text,true),set_config('request.jwt.claims',jsonb_build_object('sub',admin_user_id,'role','authenticated','aal','aal2')::text,true) from sellertray_c1b_fixture;
+select extensions.ok(not has_function_privilege('authenticated','sellertray_private.grant_sellertray_complimentary_internal(uuid,uuid,uuid,text,text,text,uuid,integer)','EXECUTE')
+ and not has_function_privilege('service_role','sellertray_private.grant_sellertray_complimentary_internal(uuid,uuid,uuid,text,text,text,uuid,integer)','EXECUTE'),
+ 'Immediate complimentary grant remains owner-only pending transport and cutover acceptance');
+select extensions.throws_ok($test$select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30) from sellertray_c1b_fixture$test$,
+ '23514','Existing or suspended legacy Business access requires resolution','Existing legacy paid access cannot be superseded');
+update public.tenant_subscriptions s set status='suspended' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
+select extensions.throws_ok($test$select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30) from sellertray_c1b_fixture$test$,
+ '23514','Existing or suspended legacy Business access requires resolution','Ambiguous suspended legacy access cannot be bypassed');
+update public.tenant_subscriptions s set status='past_due' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
+update sellertray_c1b_fixture f set comp_id=(sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30)->>'branchSubscriptionId')::uuid;
+select extensions.ok((select s.lifecycle_status='active' and s.entitlement_period_end-s.entitlement_period_start=interval '720 hours'
+ and s.settlement_qualified_at is null and s.fully_settled_at is null and s.commercial_order_id is null
+ and s.master_agreement_acceptance_id is not null and s.setup_readiness_id is not null
+ from public.sellertray_branch_subscriptions s join sellertray_c1b_fixture f on s.id=f.comp_id),
+ 'Atomic complimentary grant activates exact bounded term with genuine legal and setup evidence and no payment');
+select extensions.ok((select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30)->>'alreadyApplied'='true' from sellertray_c1b_fixture),
+ 'Exact grant replay creates no second term');
+select extensions.throws_ok($test$select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,31) from sellertray_c1b_fixture$test$,
+ '23505','Complimentary grant command is already used for different facts','Changed duration cannot reuse grant command');
+select extensions.ok((select count(*)=1 from public.platform_admin_audit a join sellertray_c1b_fixture f on a.tenant_id=f.tenant_id
+ where a.action='complimentary_access_activated' and a.detail->>'branchSubscriptionId'=f.comp_id::text),
+ 'Grant replay preserves single immutable activation audit');
+select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok((select x->>'accessMode'='full' and x->>'complimentary'='true' and x->>'runtimeCutoverActive'='false'
+ and x->'nextRenewalAt'='null'::jsonb and not public.orderdesk_subscription_can_write(f.tenant_id)
+ from sellertray_c1b_fixture f cross join lateral (select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,now()) x) q),
+ 'Canonical target resolves complimentary entitlement without changing current Business access');
+select extensions.ok((select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,s.entitlement_period_end)->>'effectiveStatus'='expired'
+ and public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,s.entitlement_period_end)->>'accessMode'='read_only'
+ from sellertray_c1b_fixture f join public.sellertray_branch_subscriptions s on s.id=f.comp_id),
+ 'Access expires automatically at exact term end without scheduler reliance');
+select extensions.throws_ok($test$select public.transition_sellertray_branch_subscription(tenant_id,comp_id,'expired',now(),null,null,gen_random_uuid(),'Synthetic premature expiry','system',null) from sellertray_c1b_fixture$test$,
+ '23514','Complimentary expiry must occur at its governed boundary','System cannot expire complimentary term early');
+select set_config('request.jwt.claim.role','authenticated',true);
+select extensions.ok((select sellertray_private.cancel_sellertray_pending_complimentary_internal(tenant_id,comp_id,comp_revoke,'Synthetic active revocation')->>'status'='cancelled' from sellertray_c1b_fixture),
+ 'Scoped MFA revocation uses the canonical cancellation transition for active terms');
+select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_id,now())->>'accessMode'='read_only' from sellertray_c1b_fixture),
+ 'Revoked complimentary access immediately resolves read-only');
+select extensions.ok((select count(*)=3 from public.sellertray_branch_subscription_events e join sellertray_c1b_fixture f on e.branch_subscription_id=f.comp_id),
+ 'Grant and revoke preserve exact created activated and cancelled history');
+-- Restore only the disposable fixture's legacy state for prior OA4 support tests.
+update public.tenant_subscriptions s set status='active' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
+select set_config('request.jwt.claim.sub',owner_user_id::text,true) from sellertray_c1b_fixture;
+select set_config('request.jwt.claims','{}',true);
+
 create temp table oa4_support(id uuid default gen_random_uuid()); insert into oa4_support default values;
 insert into auth.users(id,email) select id,'oa4-support@example.com' from oa4_support;
 insert into public.platform_admins(user_id,role) select id,'support' from oa4_support;
