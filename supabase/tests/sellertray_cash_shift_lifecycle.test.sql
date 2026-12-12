@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(19);
+select extensions.plan(24);
 
 create temp table sellertray_cash_lifecycle_fixture (
   tenant_id uuid not null,
@@ -94,7 +94,53 @@ select public.correct_sellertray_shift_cash_movement(
 )
 from sellertray_cash_lifecycle_fixture;
 
--- Pin current policy; this does not authorize future wind-down access.
+-- Exercise the exact grace boundary in a nested rollback, preserving the
+-- original open shift for the separate suspension and retirement regressions.
+create function pg_temp.expired_close_proof() returns jsonb language plpgsql as $proof$
+declare
+ f sellertray_cash_lifecycle_fixture%rowtype;
+ first_close jsonb;
+ replay jsonb;
+ proof jsonb;
+ denied boolean:=false;
+ movement_denied boolean:=false;
+ opening_denied boolean:=false;
+begin
+ select * into strict f from sellertray_cash_lifecycle_fixture;
+ begin
+   update public.tenant_subscriptions set status='grace',grace_ends_at=now() where tenant_id=f.tenant_id;
+   begin
+     perform public.close_sellertray_cash_shift(f.tenant_id,f.shift_id,115,null,f.correction_user_id);
+   exception when insufficient_privilege then denied:=true;
+   end;
+   begin
+     perform public.record_sellertray_shift_cash_movement(f.tenant_id,f.shift_id,'cash_in',20,
+        'EXPIRY-DENIED','New drawer mutation',null,f.owner_user_id);
+   exception when insufficient_privilege then movement_denied:=true;
+   end;
+   first_close:=public.close_sellertray_cash_shift(f.tenant_id,f.shift_id,115,null,f.owner_user_id);
+   replay:=public.close_sellertray_cash_shift(f.tenant_id,f.shift_id,115,null,f.owner_user_id);
+   begin
+     perform public.open_sellertray_cash_shift(f.tenant_id,f.branch_id,f.register_id,0,f.owner_user_id);
+   exception when insufficient_privilege then opening_denied:=true;
+   end;
+   proof:=jsonb_build_object('first',first_close,'retry',replay,'staffDenied',denied,
+     'drawerDenied',movement_denied,'openDenied',opening_denied);
+   raise exception 'Restore open shift' using errcode='ZX906';
+ exception when sqlstate 'ZX906' then return proof;
+ end;
+end;
+$proof$;
+create temp table expiry_result as select pg_temp.expired_close_proof() proof;
+select extensions.ok(proof @> '{"first":{"status":"closed","expectedCash":115,"variance":0,"idempotentReplay":false}}',
+ 'Expiry permits authorised closure at the corrected ledger balance') from expiry_result;
+select extensions.ok(proof @> '{"retry":{"status":"closed","idempotentReplay":true}}',
+ 'Closure replay returns the existing result') from expiry_result;
+select extensions.ok(proof @> '{"staffDenied":true}','Expiry cannot grant another operator closure rights') from expiry_result;
+select extensions.ok(proof @> '{"drawerDenied":true}','New drawer activity remains blocked') from expiry_result;
+select extensions.ok(proof @> '{"openDenied":true}','Opening a new shift remains blocked') from expiry_result;
+
+-- Suspension is distinct from verified commercial expiry.
 update public.tenant_subscriptions set status='suspended'
 where tenant_id=(select tenant_id from sellertray_cash_lifecycle_fixture);
 select extensions.is(

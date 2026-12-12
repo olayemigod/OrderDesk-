@@ -1304,5 +1304,111 @@ select extensions.ok(proof @> '{"run":{"activated":1,"processed":1},"continuous"
 select extensions.ok(proof @> '{"isolated":true,"receipt":true,"replay":{"activated":0,"processed":0}}',
  'Due processing records one receipt, preserves both prior terms and cannot replay') from c2_due_result;
 
+-- A separately purchased monthly Branch added after both annual terms
+-- have activated. Use different pricing and an independent Order Form.
+create temp table later as select x.tenant_id,gen_random_uuid() branch_id,gen_random_uuid() profile,
+ gen_random_uuid() version_id,null::uuid purchase,null::uuid form_id,null::uuid package_id,
+ a.activated_at+interval '6 months' launch,to_jsonb(a) first_term,
+ (select count(*) from public.sellertray_master_agreement_acceptances where tenant_id=x.tenant_id) acceptances
+ from expansion x join expansion_terms a on a.branch_id=x.a;
+insert into public.branches(id,tenant_id,code,name,is_default,is_active)
+ select branch_id,tenant_id,'LATE','Later outlet',false,true from later;
+insert into public.sellertray_plan_profiles(id,code,default_display_name,status,created_by_user_id)
+ select profile,'c2_later_monthly','Monthly outlet','active',admin_id from later cross join c2_legal_proof_fixture;
+insert into public.sellertray_plan_profile_versions(id,plan_profile_id,version,status,display_name,description,
+ merchant_summary,allowed_billing_cycles,effective_from,change_reason,created_by_user_id,published_by_user_id,published_at)
+ select version_id,profile,1,'published','Monthly outlet','Independent outlet plan','Monthly billing',
+ array['monthly']::text[],now()-interval '1 day','Later outlet plan',admin_id,admin_id,now()
+ from later cross join c2_legal_proof_fixture;
+insert into public.sellertray_commercial_price_versions(price_kind,charge_type_code,plan_code,plan_profile_version_id,
+ addon_version_id,billing_cycle,currency,gross_amount,effective_from,status,change_reason,
+ created_by_user_id,approved_by_user_id,approved_at,price_scope)
+ select 'subscription','branch_subscription',null,version_id,null,'monthly','NGN',1700,now()-interval '1 day',
+ 'published','Independent monthly outlet price',admin_id,admin_id,now(),'standard'
+ from later cross join c2_legal_proof_fixture;
+update later x set purchase=(public.create_sellertray_c2_branch_commercial_order(
+ x.tenant_id,'NGN',jsonb_build_array(jsonb_build_object('branchId',x.branch_id,'planProfileVersionId',x.version_id,
+ 'billingCycle','monthly','setupRequired',true)),'later-'||left(x.tenant_id::text,8),
+ gen_random_uuid(),'system',f.admin_id)->>'commercialOrderId')::uuid from c2_legal_proof_fixture f;
+update later x set form_id=public.issue_sellertray_commercial_order_form_admin(
+ x.tenant_id,x.purchase,null,f.template_id,'later-form-'||left(x.tenant_id::text,8),null,
+ 'Expansion Branch purchase',f.admin_id) from c2_legal_proof_fixture f;
+update later x set package_id=public.create_sellertray_agreement_package(x.tenant_id,x.form_id,f.later_master_id)
+ from c2_legal_proof_fixture f;
+select set_config('request.jwt.claim.role','authenticated',true);
+select set_config('request.jwt.claim.sub',owner_id::text,true) from c2_legal_proof_fixture;
+select public.confirm_sellertray_agreement_package_reviewed(x.tenant_id,x.form_id,x.package_id,
+ (select package_fingerprint from public.sellertray_agreement_packages where id=x.package_id),
+ 'Business Owner','{"authority_confirmed":true}',gen_random_uuid(),f.owner_id)
+ from later x cross join c2_legal_proof_fixture f;
+select set_config('request.jwt.claim.role','service_role',true);
+select set_config('request.jwt.claim.sub','',true);
+
+
+create temp view later_term as select s.* from public.sellertray_branch_subscriptions s join later x
+ on s.tenant_id=x.tenant_id and s.branch_id=x.branch_id and s.commercial_order_id=x.purchase;
+select extensions.ok((select s.lifecycle_status='pending' and s.setup_required and s.plan_profile_version_id=x.version_id
+ and s.billing_cycle='monthly' and s.order_form_id=x.form_id and s.order_form_id<>a.order_form_id
+ and x.acceptances=(select count(*) from public.sellertray_master_agreement_acceptances where tenant_id=x.tenant_id)
+ and x.first_term=to_jsonb(a) from later_term s cross join later x join expansion_terms a on a.id=(x.first_term->>'id')::uuid),
+ 'Later monthly commitment has its own form and preserves the earlier annual term and Master acceptance');
+select extensions.ok((select count(*)=2 and sum(gross_amount)=6700
+ and sum(gross_amount) filter(where line_type='branch_setup')=5000
+ and sum(gross_amount) filter(where line_type='branch_subscription')=1700
+ from public.sellertray_commercial_order_price_snapshots p join later x on p.tenant_id=x.tenant_id
+ and p.commercial_order_id=x.purchase and p.branch_id=x.branch_id),
+ 'Monthly subscription and setup charges remain separate and unprorated');
+select public.select_sellertray_commercial_payment_method(s.tenant_id,s.installment_obligation_id,e.method,gen_random_uuid(),e.admin_id)
+ from later_term s cross join earned e;
+select public.record_sellertray_c2_direct_payment_confirmation(s.tenant_id,s.installment_obligation_id,e.method,
+ 'later-'||left(s.tenant_id::text,8),6700,now(),'Later outlet settlement proof','{}',gen_random_uuid(),e.admin_id)
+ from later_term s cross join earned e;
+set constraints public.c2_after_direct_confirmation immediate;
+select extensions.ok((select s.lifecycle_status='pending' and a.lifecycle_status='active' and x.first_term=to_jsonb(a)
+ from later_term s cross join later x join expansion_terms a on a.id=(x.first_term->>'id')::uuid),
+ 'Settled monthly purchase waits for its own handover without interrupting annual service');
+
+-- Advance the activation and event clocks only within this rollback test.
+create function pg_temp.later_event_clock() returns trigger language plpgsql as $clock$
+begin
+ new.recorded_at:=(select launch from later);
+ return new;
+end;
+$clock$;
+create function pg_temp.later_proof() returns jsonb language plpgsql as $proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ x later%rowtype;
+ result jsonb;
+ body text;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select * into strict x from later;
+ f.branch_id:=x.branch_id;
+ begin
+   body:=pg_get_functiondef('sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure);
+   execute replace(body,'statement_timestamp()',format('%L::timestamptz',x.launch));
+   create trigger later_test_clock before insert on public.sellertray_branch_subscription_events
+     for each row execute function pg_temp.later_event_clock();
+   perform pg_temp.complete_c2_setup(f,x.purchase,gen_random_uuid(),'L');
+   set constraints public.c2_after_branch_readiness immediate;
+   select jsonb_build_object(
+     'monthly',s.lifecycle_status='active' and s.activated_at=x.launch and s.entitlement_period_end=x.launch+interval '1 month',
+     'before',public.sellertray_branch_subscription_effective_status(s.id,x.launch-interval '1 second'),
+     'end',public.sellertray_branch_subscription_effective_status(s.id,x.launch+interval '1 month'),
+     'annual',public.sellertray_branch_subscription_effective_status(a.id,x.launch+interval '1 month'),
+     'untouched',x.first_term=to_jsonb(a) and f.legacy_before is not distinct from
+       (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=x.tenant_id))
+    into strict result from later_term s cross join expansion_terms a where a.id=(x.first_term->>'id')::uuid;
+   raise exception 'Restore activation clock' using errcode='ZX907';
+ exception when sqlstate 'ZX907' then return result;
+ end;
+end;
+$proof$;
+create temp table later_result as select pg_temp.later_proof() proof;
+select extensions.ok(proof @> '{"monthly":true,"before":"pending"}','Monthly activation six months later keeps its own anniversary') from later_result;
+select extensions.ok(proof @> '{"end":"expired","annual":"active","untouched":true}',
+ 'Monthly expiry preserves the annual Branch and legacy Business authority') from later_result;
+
 select * from extensions.finish();
 rollback;
