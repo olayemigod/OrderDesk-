@@ -69,7 +69,9 @@ const mergedCheckout=replaceOnce(checkout,lock,lock+`
     raise exception 'This SellerTray purchase has been cancelled or replaced and cannot be paid' using errcode='23514';
   end if;`);
 writeFileSync(join(dir,'20991231000000_rehearsal_only.sql'),
-  ['begin;',mergedSigner,mergedCheckout,'commit;',''].join('\n'),{flag:'wx'});
+  ['begin;',mergedSigner,mergedCheckout,
+   readFileSync('supabase/audits/c2-settlement-order-kind-rehearsal.sql','utf8'),
+   'commit;',''].join('\n'),{flag:'wx'});
 console.log('Prepared isolated C2 replay with',versions.length,'pinned migrations');
 
 // Exercise the actual native obligation inside the pinned rollback fixture.
@@ -85,4 +87,11 @@ $sql$,'23514','Branch settlement requires independent Branch entitlement reconci
 select extensions.ok((select f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t
   where t.tenant_id=f.tenant_id) from c2_legal_proof_fixture f),
  'Denied Branch reconciliation preserves the Business subscription');
+`+finish));
+
+const setup=join(dest,'tests','oa4_setup_readiness_activation.test.sql');
+writeFileSync(setup,replaceOnce(readFileSync(setup,'utf8'),finish,`
+select extensions.ok((select public.sellertray_branch_requires_commercial_setup(
+ tenant_id,branch_id,null) from sellertray_c1b_fixture),
+ 'A full discount without a confirmed payment does not establish paid setup history');
 `+finish));
