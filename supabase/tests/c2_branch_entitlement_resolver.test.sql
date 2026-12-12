@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(106);
+select extensions.plan(109);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -607,6 +607,19 @@ select extensions.throws_ok((select format('select sellertray_private.cancel_sel
  '42501','Scoped complimentary administration capability required','Explicit denial blocks even exact replay');
 select extensions.throws_ok((select format('select public.transition_sellertray_branch_subscription(%L,%L,%L,now(),null,null,%L,%L,%L,%L)',tenant_id,complimentary_id,'cancelled',complimentary_cancel_command,'Synthetic pending cancellation','platform_admin',actor_user_id) from c2_branch_resolver_fixture),
  '42501','Scoped complimentary administration capability required','Generic lifecycle route also denies revoked authority');
+
+select extensions.ok(not has_function_privilege('anon','sellertray_private.assess_sellertray_complimentary_prerequisites_internal(uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','sellertray_private.assess_sellertray_complimentary_prerequisites_internal(uuid,uuid)','EXECUTE')
+ and not has_function_privilege('service_role','sellertray_private.assess_sellertray_complimentary_prerequisites_internal(uuid,uuid)','EXECUTE'),
+ 'Complimentary prerequisite assessment remains owner-only');
+select extensions.ok((select x->>'prerequisitesSatisfied'='false' and x->>'settledSetupEvidenceFound'='false'
+ and x->>'masterAgreementAccepted'='false' and x->>'grantAuthorized'='false'
+ and x->>'runtimeCutoverActive'='false'
+ from c2_branch_resolver_fixture f cross join lateral
+ (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(f.tenant_id,f.branch_d_id) x) q),
+ 'A Branch without legal or setup evidence cannot receive complimentary activation');
+select extensions.throws_ok((select format('select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(%L,%L)',gen_random_uuid(),branch_d_id) from c2_branch_resolver_fixture),
+ '42501','Active SellerTray Business and Branch are required','Cross-Business assessment is denied');
 
 select * from extensions.finish();
 rollback;

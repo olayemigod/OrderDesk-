@@ -176,8 +176,16 @@ select set_config('request.jwt.claim.sub',owner_user_id::text,true) from sellert
 select extensions.lives_ok($test$select public.save_sellertray_branch(tenant_id,null,'PREP','Prepared Branch',false,true) from sellertray_c1b_fixture$test$,'Owner can prepare an additional Branch without selling entitlement');
 select extensions.lives_ok($test$select public.save_sellertray_business_profile(tenant_id,'Prepared Business',null,null,null,null,'NGN','Africa/Lagos') from sellertray_c1b_fixture$test$,'Owner can finish Business profile in preparation mode');
 select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok((select x->>'unresolvedPurchaseCount'='1' and x->>'prerequisitesSatisfied'='false'
+ from (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(tenant_id,branch_id) x from sellertray_c1b_fixture) q),
+ 'Outstanding subscription/setup purchase must not be bypassed by complimentary access');
 select public.platform_admin_record_commercial_adjustment(f.admin_user_id,f.tenant_id,f.commercial_order_id,gen_random_uuid(),1200,'Approved full discount','{}') from sellertray_c1b_fixture f;
 select public.accept_sellertray_master_agreement(f.tenant_id,f.agreement_id,'OA4 Owner','{}',f.checkout_1_command,f.owner_user_id) from sellertray_c1b_fixture f;
+
+select extensions.ok((select x->>'masterAgreementAccepted'='true' and x->>'unresolvedPurchaseCount'='0'
+ and x->>'settledSetupEvidenceFound'='false' and x->>'prerequisitesSatisfied'='false'
+ from (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(tenant_id,branch_id) x from sellertray_c1b_fixture) q),
+ 'Agreement acceptance and governed zero balance do not substitute for actual setup evidence');
 
 update sellertray_c1b_fixture set area_id=public.platform_admin_upsert_setup_service_area(admin_user_id,tenant_id,null,'OA4','Lagos',true,'Test coverage');
 update sellertray_c1b_fixture set worker_id=public.platform_admin_upsert_setup_worker(admin_user_id,tenant_id,null,'OA4-W','Installer One',true,1,0,array[area_id],'Test installer');
@@ -392,6 +400,10 @@ select extensions.throws_ok($test$select public.platform_admin_transition_branch
 select extensions.lives_ok($test$select public.platform_admin_transition_branch_setup(admin_user_id,tenant_id,appointment_1_id,'completed',completion_command,'Setup complete',e) from sellertray_c1b_fixture,oa4_evidence$test$,'exact completion replay succeeds');
 select extensions.throws_ok($test$select public.platform_admin_transition_branch_setup(admin_user_id,tenant_id,appointment_1_id,'completed',completion_command,'Changed reason',e) from sellertray_c1b_fixture,oa4_evidence$test$,'23505',null,'changed replay facts are rejected');
 select extensions.is(public.get_sellertray_onboarding_state_core(tenant_id)#>>'{branchSetup,readyCount}','1','only exact completed Branch becomes ready') from sellertray_c1b_fixture;
+select extensions.ok((select x->>'settledSetupEvidenceFound'='true' and x->>'prerequisitesSatisfied'='true'
+ and x->>'grantAuthorized'='false' from (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(tenant_id,branch_id) x from sellertray_c1b_fixture) q),
+ 'Completed same-Branch setup with governed settlement and accepted agreement satisfies preliminary evidence only');
+
 select extensions.ok(exists(select 1 from jsonb_array_elements(public.get_sellertray_onboarding_state_core(tenant_id)->'blockers') b where b->>'branchId'=branch_2_id::text and b->>'message' like 'Lekki%Setup scheduled%'),'blocking Branch is named with appointment status') from sellertray_c1b_fixture;
 select extensions.is(public.get_sellertray_onboarding_state_core(tenant_id)#>>'{activation,entitlementState}','not_active','one ready Branch cannot activate a multi-Branch purchase') from sellertray_c1b_fixture;
 select extensions.ok(exists(select 1 from public.sellertray_commercial_setup_appointment_events a where a.command_id=completion_command and a.details->>'workerId'=worker_id::text and a.details->>'actorUserId'=admin_user_id::text and a.details->>'completedAt' is not null),'installer actor and server completion time are immutable evidence') from sellertray_c1b_fixture;
@@ -417,6 +429,13 @@ select extensions.is(public.get_sellertray_onboarding_state_core(tenant_id)->'ac
 select extensions.is((public.get_sellertray_onboarding_state_core(tenant_id)#>>'{activation,guaranteeEnd}')::timestamptz,(public.get_sellertray_onboarding_state_core(tenant_id)#>>'{activation,effectiveFrom}')::timestamptz+interval '1 month','guarantee begins at original activation and lasts one month') from sellertray_c1b_fixture;
 select extensions.ok(not has_function_privilege('authenticated','public.platform_admin_retry_setup_activation(uuid,uuid,uuid,text)','execute'),'recovery has no direct client grant');
 select extensions.is((select count(*)::integer from public.sellertray_commercial_branch_setup_readiness r join sellertray_c1b_fixture f on f.tenant_id=r.tenant_id),2,'replay never duplicates Branch readiness');
+
+select extensions.ok((select x->>'prerequisitesSatisfied'='true'
+ and x->>'setupReadinessId'=(select r.id::text from public.sellertray_commercial_branch_setup_readiness r
+ where r.tenant_id=f.tenant_id and r.branch_id=f.branch_id)
+ and x->>'grantAuthorized'='false'
+ from sellertray_c1b_fixture f cross join lateral (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(f.tenant_id,f.branch_id) x) q),
+ 'Previously prepared Branch keeps exact readiness identity and no grant authorization');
 
 create temp table oa4_support(id uuid default gen_random_uuid()); insert into oa4_support default values;
 insert into auth.users(id,email) select id,'oa4-support@example.com' from oa4_support;
