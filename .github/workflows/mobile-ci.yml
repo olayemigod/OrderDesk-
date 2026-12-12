@@ -86,6 +86,7 @@ jobs:
         run: npm run typecheck
 
       - name: Expo SDK Doctor with fail-closed workspace lockfile check
+        id: expo-doctor
         run: |
           node --test scripts/expo-doctor-workspace-gate.test.mjs
           node scripts/expo-doctor-workspace-gate.mjs

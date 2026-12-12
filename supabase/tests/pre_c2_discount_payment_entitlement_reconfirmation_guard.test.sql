@@ -208,6 +208,21 @@ join public.sellertray_commercial_order_forms o
  on o.tenant_id=f.tenant_id and o.commercial_order_id=f.order_id
 where not exists (select 1 from public.sellertray_commercial_order_forms next
  where next.tenant_id=o.tenant_id and next.supersedes_order_form_id=o.id);
+select set_config('request.jwt.claim.sub',gen_random_uuid()::text,true),
+       set_config('request.jwt.claim.role','authenticated',true);
+select extensions.throws_ok($test$
+ select public.confirm_sellertray_agreement_package(
+   f.tenant_id,o.id,'Discount Gate Owner',
+   jsonb_build_object('authority_confirmed',true),gen_random_uuid(),f.actor_id)
+ from discount_guard_fixture f join public.sellertray_commercial_order_forms o
+   on o.tenant_id=f.tenant_id and o.commercial_order_id=f.order_id
+ limit 1
+$test$,'42501','Authenticated signer must match the current user',
+ 'An unrelated authenticated actor cannot confirm for the owner');
+-- Bind both confirmations to the authenticated synthetic owner.
+select set_config('request.jwt.claim.sub',actor_id::text,true),
+       set_config('request.jwt.claim.role','authenticated',true)
+from discount_guard_fixture;
 select public.confirm_sellertray_agreement_package(
  f.tenant_id,o.id,'Discount Gate Owner',
  jsonb_build_object('authority_confirmed',true),gen_random_uuid(),f.actor_id

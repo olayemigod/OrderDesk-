@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(25);
+select extensions.plan(110);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -144,6 +144,38 @@ from c2_branch_resolver_fixture;
 
 select set_config('request.jwt.claim.role','service_role',true);
 
+-- Policy C input validation is owner-only and creates no subscription.
+select extensions.ok(not has_function_privilege('anon','sellertray_private.validate_sellertray_complimentary_request_internal(uuid,uuid,uuid,text,text,text,timestamptz,integer)','EXECUTE')
+  and not has_function_privilege('authenticated','sellertray_private.validate_sellertray_complimentary_request_internal(uuid,uuid,uuid,text,text,text,timestamptz,integer)','EXECUTE')
+  and not has_function_privilege('service_role','sellertray_private.validate_sellertray_complimentary_request_internal(uuid,uuid,uuid,text,text,text,timestamptz,integer)','EXECUTE'),
+  'Complimentary validation is not an exposed merchant or service API');
+select extensions.ok((select x->>'durationDays'='30'
+  and (x->>'endsAt')::timestamptz-(x->>'startsAt')::timestamptz=interval '720 hours'
+  and x->>'purpose'='testing' and x->>'grantAuthorized'='false'
+  and x->>'runtimeCutoverActive'='false' and x->>'automaticRenewal'='false'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select sellertray_private.validate_sellertray_complimentary_request_internal(f.tenant_id,f.branch_a_id,f.plan_a_version_id,'monthly','testing','Synthetic test purpose') x) q),
+  'Default complimentary request is bounded to thirty days and grants no access');
+select extensions.ok((select x->>'durationDays'='90' and x->>'provenanceKind'='complimentary'
+  and (x->>'endsAt')::timestamptz-(x->>'startsAt')::timestamptz=interval '2160 hours'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select sellertray_private.validate_sellertray_complimentary_request_internal(f.tenant_id,f.branch_a_id,f.plan_a_version_id,'yearly','commercial_concession','Synthetic concession',now(),90) x) q),
+  'Ninety day request is accepted independently of the selected Plan billing cycle');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L,null,91)',tenant_id,branch_a_id,plan_a_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '22023','Complimentary access duration must be between 1 and 90 days','Reject over-ceiling duration');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L,null,0)',tenant_id,branch_a_id,plan_a_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '22023','Complimentary access duration must be between 1 and 90 days','Reject zero duration');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',tenant_id,branch_a_id,plan_a_version_id,'monthly','unspecified','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '22023','A valid complimentary purpose and reason are required','Reject unapproved purpose');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',tenant_id,branch_a_id,plan_a_version_id,'monthly','promotion',' ') from c2_branch_resolver_fixture),
+ '22023','A valid complimentary purpose and reason are required','Require an auditable reason');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L,%L::timestamptz)',tenant_id,branch_a_id,plan_a_version_id,'monthly','demonstration','Synthetic demonstration','infinity') from c2_branch_resolver_fixture),
+ '22023','Complimentary access must have a finite, non-retroactive start','Reject open-ended start');
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',gen_random_uuid(),branch_a_id,plan_a_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '42501','Active SellerTray Business and Branch are required','Reject cross-Business Branch subject');
+select extensions.ok(not exists(select 1 from public.sellertray_branch_subscriptions s join c2_branch_resolver_fixture f on s.tenant_id=f.tenant_id),
+  'Complimentary request validation creates no Branch subscription');
+
 update c2_branch_resolver_fixture f
 set subscription_a_id=public.register_sellertray_branch_subscription_term(
       f.tenant_id,f.branch_a_id,f.plan_a_version_id,'yearly','2026-03-15T00:00:00Z',
@@ -155,6 +187,15 @@ set subscription_a_id=public.register_sellertray_branch_subscription_term(
       null,null,null,false,null,null,null,'legacy_compatibility',jsonb_build_object('test','resolver_b'),
       gen_random_uuid(),'system',f.actor_user_id
     );
+
+select extensions.ok(not has_function_privilege('authenticated','sellertray_private.assert_sellertray_complimentary_term_available_internal(uuid,uuid,timestamptz,timestamptz)','EXECUTE')
+  and not has_function_privilege('service_role','sellertray_private.assert_sellertray_complimentary_term_available_internal(uuid,uuid,timestamptz,timestamptz)','EXECUTE'),
+  'Complimentary commitment check remains private and owner-only');
+select extensions.throws_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_b_id,'2026-10-15T00:00:00Z','2026-11-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '23514','Resolve the existing pending Branch subscription before requesting complimentary access',
+  'Complimentary request cannot supersede a pending Branch commitment');
+select extensions.lives_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_d_id,'2026-10-15T00:00:00Z','2026-11-15T00:00:00Z') from c2_branch_resolver_fixture),
+  'Another Branch pending commitment does not restrict an uncommitted Branch');
 
 do $$
 begin
@@ -172,6 +213,13 @@ $$;
 
 select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_a_id,'2026-09-15T00:00:00Z')->>'accessMode'='full' from c2_branch_resolver_fixture),'Branch A remains fully entitled while the later Branch B commitment is still pending');
 select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_b_id,'2026-09-15T00:00:00Z')->>'accessMode'='preparation' from c2_branch_resolver_fixture),'Branch B preparation does not inherit Branch A entitlement');
+
+select extensions.throws_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_a_id,'2026-10-15T00:00:00Z','2026-11-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '23P01','Complimentary access cannot overlap an existing Branch subscription commitment','Existing active Branch term is protected');
+select extensions.throws_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_b_id,'2026-10-01T00:00:00Z','2026-10-10T00:00:00Z') from c2_branch_resolver_fixture),
+  '23P01','Complimentary access cannot overlap an existing Branch subscription commitment','Provisional expected full term remains protected after provisional window');
+select extensions.lives_ok((select format('select sellertray_private.assert_sellertray_complimentary_term_available_internal(%L,%L,%L,%L)',tenant_id,branch_b_id,'2026-10-20T00:00:00Z','2026-11-20T00:00:00Z') from c2_branch_resolver_fixture),
+  'Exact non-overlapping term-end boundary is available for review');
 
 update c2_branch_resolver_fixture f
 set b_sep25=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_b_id,'2026-09-25T00:00:00Z');
@@ -213,6 +261,9 @@ set status='retired',effective_until='2026-10-10T00:00:00Z',retired_by_user_id=f
 from c2_branch_resolver_fixture f
 where v.id=f.plan_a_version_id;
 
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',tenant_id,branch_a_id,plan_a_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '23514','A currently published Plan Profile Version is required','New complimentary request cannot use a retired Plan version');
+
 update c2_branch_resolver_fixture f
 set a_oct15=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_a_id,'2026-10-15T00:00:00Z'),
     d_oct15=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_d_id,'2026-10-15T00:00:00Z'),
@@ -234,6 +285,8 @@ select extensions.ok((select summary_oct15->>'nearestRenewalAt'='2026-10-20T00:0
 -- Branch activity and lifecycle gates suppress effective entitlement without
 -- deleting configured Plan/Add-on truth.
 update public.branches b set is_active=false from c2_branch_resolver_fixture f where b.id=f.branch_a_id;
+select extensions.throws_ok((select format('select sellertray_private.validate_sellertray_complimentary_request_internal(%L,%L,%L,%L,%L,%L)',tenant_id,branch_a_id,plan_b_version_id,'monthly','testing','Synthetic test purpose') from c2_branch_resolver_fixture),
+ '42501','Active SellerTray Business and Branch are required','Inactive Branch is not a new complimentary request subject');
 update c2_branch_resolver_fixture f set a_inactive=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_a_id,'2026-10-15T00:00:00Z');
 select extensions.ok((select a_inactive->>'accessMode'='read_only' and (select (x->>'configuredEnabled')::boolean and not (x->>'effectiveEnabled')::boolean from jsonb_array_elements(a_inactive->'features') x where x->>'code'='catalogue') from c2_branch_resolver_fixture),'Inactive Branch becomes read-only while preserving configured entitlement history');
 update public.branches b set is_active=true from c2_branch_resolver_fixture f where b.id=f.branch_a_id;
@@ -252,6 +305,325 @@ set a_suspended=public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branc
 select extensions.ok((select a_suspended->>'effectiveStatus'='suspended' and a_suspended->>'accessMode'='read_only' and (select (x->>'configuredEnabled')::boolean and not (x->>'effectiveEnabled')::boolean from jsonb_array_elements(a_suspended->'features') x where x->>'code'='catalogue') from c2_branch_resolver_fixture),'Suspension removes effective Branch entitlement without erasing configured Plan truth');
 select extensions.ok((select b_oct17->>'effectiveStatus'='active' and b_oct17->>'accessMode'='full' from c2_branch_resolver_fixture),'Suspending Branch A does not suspend or alter Branch B');
 select extensions.ok((select not ((a_oct15->'capabilities'->0) ? 'userAuthorized') from c2_branch_resolver_fixture),'Plan entitlement resolution does not silently replace separate user authorization truth');
+
+-- Exact term-end boundary: the legacy compatibility row remains writable
+-- before cutover, but must not manufacture effective C2 Branch entitlement.
+select extensions.ok(
+  (select public.resolve_sellertray_branch_entitlement(tenant_id,branch_b_id,'2026-10-19T23:59:59Z')->>'accessMode'='full'
+   from c2_branch_resolver_fixture),
+  'Branch B remains entitled immediately before its own full-term end'
+);
+select extensions.ok(
+  (select e->>'effectiveStatus'='expired'
+          and e->>'accessMode'='read_only'
+          and e->>'runtimeCutoverActive'='false'
+          and (e->'legacyCompatibility'->>'canWrite')::boolean
+          and not exists (select 1 from jsonb_array_elements(e->'features') x where (x->>'effectiveEnabled')::boolean)
+          and not exists (select 1 from jsonb_array_elements(e->'capabilities') x where (x->>'effectiveEnabled')::boolean)
+   from c2_branch_resolver_fixture f
+   cross join lateral (select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_b_id,'2026-10-20T00:00:00Z') e) r),
+  'Exact full-term end fails closed despite a writable legacy compatibility row'
+);
+
+-- Explanation is derived from the same C2 authority, not from the legacy flag.
+select extensions.ok((select a_oct15->>'accessProjectionVersion'='1'
+  and a_oct15 ? 'accessReasonCode' and a_oct15->'accessReasonCode'='null'::jsonb
+  from c2_branch_resolver_fixture),'Full entitlement has a versioned projection without a denial reason');
+select extensions.ok((select d_oct15->>'accessReasonCode'='subscription_missing'
+  and d_oct15->>'accessMode'='unresolved' from c2_branch_resolver_fixture),
+  'Missing Branch term is explicitly unresolved despite writable legacy compatibility');
+select extensions.ok((select a_inactive->>'accessReasonCode'='branch_inactive'
+  and a_inactive->>'effectiveStatus'='active' from c2_branch_resolver_fixture),
+  'Inactive Branch reason is independent of recorded subscription lifecycle');
+select extensions.ok((select a_suspended->>'accessReasonCode'='subscription_suspended'
+  from c2_branch_resolver_fixture),'Suspension exposes stable reason');
+select extensions.ok((select b_oct05->>'accessReasonCode'='subscription_expired'
+  from c2_branch_resolver_fixture),'Historical provisional lapse exposes expiry reason');
+select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_b_id,'2026-09-15T00:00:00Z')->>'accessReasonCode'='subscription_pending'
+  from c2_branch_resolver_fixture),'Pending Branch has an explicit preparation reason');
+-- Suspended Branch A has an active historical term before suspension, but a
+-- currently inactive Branch must never inflate the aggregate entitlement count.
+update public.branches b set is_active=false from c2_branch_resolver_fixture f where b.id=f.branch_a_id;
+select extensions.ok((select (s->>'entitledBranchCount')::integer=1
+  and (s->>'c2SubscriptionCount')::integer=2
+  and s->>'nearestRenewalAt'='2026-10-20T00:00:00+00:00'
+  from c2_branch_resolver_fixture f
+  cross join lateral (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,'2026-10-15T00:00:00Z') s) r),
+  'Aggregate counts actual full access rather than active lifecycle labels');
+-- Exercise actual JWT identities rather than relying on a postgres session bypass.
+-- Existing synthetic actor is not a merchant member yet.
+select set_config('request.jwt.claim.role','authenticated',true);
+select set_config('request.jwt.claim.sub',actor_user_id::text,true) from c2_branch_resolver_fixture;
+select extensions.throws_ok(
+  (select format('select public.resolve_sellertray_branch_entitlement(%L::uuid,%L::uuid,%L::timestamptz)',tenant_id,branch_b_id,'2026-10-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '42501','SellerTray Branch read access required','Authenticated nonmember cannot resolve Branch access');
+select extensions.throws_ok(
+  (select format('select public.get_sellertray_business_branch_subscription_summary(%L::uuid,%L::timestamptz)',tenant_id,'2026-10-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '42501','Branch subscription summary requires an Owner or Manager','Missing membership fails closed on aggregate reads');
+select set_config('request.jwt.claim.role','service_role',true);
+insert into public.tenant_members(tenant_id,user_id,role)
+select tenant_id,actor_user_id,'staff' from c2_branch_resolver_fixture;
+select set_config('request.jwt.claim.role','authenticated',true);
+select extensions.throws_ok(
+  (select format('select public.get_sellertray_business_branch_subscription_summary(%L::uuid,%L::timestamptz)',tenant_id,'2026-10-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '42501','Branch subscription summary requires an Owner or Manager','Cashier cannot read Business commercial aggregate');
+select extensions.throws_ok(
+  (select format('select public.resolve_sellertray_branch_entitlement(%L::uuid,%L::uuid,%L::timestamptz)',tenant_id,branch_b_id,'2026-10-15T00:00:00Z') from c2_branch_resolver_fixture),
+  '42501','SellerTray Branch read access required','Cashier without Branch assignment cannot resolve nondefault Branch');
+select set_config('request.jwt.claim.role','service_role',true);
+update public.tenant_members m set role='owner' from c2_branch_resolver_fixture f where m.tenant_id=f.tenant_id and m.user_id=f.actor_user_id;
+select set_config('request.jwt.claim.role','authenticated',true);
+select extensions.ok((select (public.get_sellertray_business_branch_subscription_summary(tenant_id,'2026-10-15T00:00:00Z')->>'branchCount')::integer=3
+  from c2_branch_resolver_fixture),'Owner can read the Business aggregate under authenticated authority');
+
+-- Approved Policy B remains a target commercial prerequisite, not a live grant.
+select extensions.ok((select summary_oct15->>'candidateManagementCommercialEligible'='true'
+  and summary_oct15->>'candidateManagementAuthority'='commercial_prerequisite_only'
+  and summary_oct15->>'runtimeCutoverActive'='false' from c2_branch_resolver_fixture),
+  'Business management commercial candidate uses entitled Branches without granting runtime authority');
+select extensions.ok((select x->>'candidateManagementCommercialEligible'='true'
+  and x->>'entitledBranchCount'='1'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,'2026-10-17T00:00:00Z') x) q),
+  'One eligible Branch preserves Business management commercial prerequisite');
+select extensions.ok((select x->>'candidateManagementCommercialEligible'='false'
+  and x->>'entitledBranchCount'='0'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,'2027-03-16T00:00:00Z') x) q),
+  'All expired or restricted Branches deny Business management commercial prerequisite');
+
+-- Current display projection uses server time and identity, not a
+-- caller-selected C2 time. Legacy compatibility is still the live gate.
+select extensions.ok((select x->>'runtimeAuthority'='business_compatibility' and x->>'runtimeCutoverActive'='false'
+ and x->>'tenantId'=f.tenant_id::text and x->>'branchId'=f.branch_b_id::text
+ and (x->>'resolvedAt')::timestamptz=now()
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_b_id) x) q),
+ 'Current Branch access is server-timed and does not claim runtime cutover');
+select extensions.ok((select x->>'accessMode'='read_only' and x->>'reasonCode'='branch_inactive'
+ and x->>'recoveryAction'='review_branch'
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_a_id) x) q),
+ 'Inactive Branch exposes a distinct current access restriction');
+select extensions.throws_ok((select format('select public.get_sellertray_current_branch_access(%L,%L)',gen_random_uuid(),branch_b_id)
+ from c2_branch_resolver_fixture),'42501','SellerTray Branch read access required','Cross-Business Branch identity is denied');
+select extensions.ok(not has_function_privilege('anon','public.get_sellertray_current_branch_access(uuid,uuid)','EXECUTE')
+ and not has_function_privilege('service_role','public.get_sellertray_current_branch_access(uuid,uuid)','EXECUTE'),
+ 'Current merchant projection cannot be called anonymously or by service-role impersonation');
+
+select extensions.ok((select x->>'actorUserId'=f.actor_user_id::text
+ and (x->>'offlineValidUntil')::timestamptz <= (x->>'resolvedAt')::timestamptz+interval '24 hours'
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_b_id) x) q
+ where x->>'accessMode'='full'),'Current writable projection is actor-bound and offline deadline is bounded');
+select extensions.ok((select x->'offlineValidUntil'='null'::jsonb
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_a_id) x) q),
+ 'Inactive Branch cannot receive an offline lease');
+
+-- The current commercial gate and target evidence remain distinct. In
+-- particular a legacy-only writable Branch is not a C2-entitled Branch.
+select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok((select public.sellertray_current_branch_operational_access_internal(tenant_id,branch_d_id,actor_user_id)
+  and not public.sellertray_current_branch_operational_access_internal(tenant_id,branch_a_id,actor_user_id)
+  and not public.sellertray_current_branch_operational_access_internal(tenant_id,branch_d_id,gen_random_uuid())
+  from c2_branch_resolver_fixture),'Current operation requires writable Business, active Branch and current assigned actor');
+select extensions.ok((select x->>'currentCanWrite'='true' and x->>'candidateCanWrite'='false'
+  and x->>'runtimeCutoverActive'='false' and x->>'candidateReasonCode'='subscription_missing'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select public.sellertray_branch_runtime_cutover_candidate_internal(f.tenant_id,f.branch_d_id,f.actor_user_id) x) q),
+  'Legacy-only Branch keeps current access but cannot manufacture target entitlement');
+select extensions.throws_ok((select format('select public.sellertray_branch_runtime_cutover_candidate_internal(%L,%L,%L)',
+  tenant_id,branch_b_id,gen_random_uuid()) from c2_branch_resolver_fixture),
+  '42501','SellerTray Branch read access required','Target inspection cannot use an unrelated actor');
+select extensions.ok(not has_function_privilege('authenticated','public.sellertray_current_branch_operational_access_internal(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.sellertray_branch_runtime_cutover_candidate_internal(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.sellertray_branch_runtime_cutover_candidate_internal(uuid,uuid,uuid)','EXECUTE'),
+ 'Internal actor-bearing operational and candidate checks cannot be invoked by merchant clients');
+select extensions.ok((select bool_and(position('sellertray_current_branch_operational_access_internal(' in pg_get_functiondef(signature::regprocedure))>0)
+  from (values ('public.create_sellertray_pos_order_atomic(uuid,uuid,uuid,uuid,text,text,text,jsonb)'),
+    ('public.create_sellertray_pos_order_idempotent(uuid,uuid,uuid,uuid,text,text,text,jsonb,uuid)'),
+    ('public.apply_sellertray_inventory_operation(uuid,uuid,uuid,uuid,text,numeric,text,text,text,text,uuid)'),
+    ('public.checkout_sellertray_pos_sale(uuid,uuid,jsonb,boolean,uuid,uuid)'),
+    ('public.record_sellertray_shift_cash_movement(uuid,uuid,text,numeric,text,text,text,text,uuid)'),
+    ('public.receive_sellertray_purchase_order(uuid,uuid,text,text,jsonb)')) commands(signature)),
+  'All six enumerated command boundaries consume the current shared operational check');
+select extensions.throws_ok((select format('select public.create_sellertray_pos_order_atomic(%L::uuid,%L::uuid,%L::uuid,null::uuid,null::text,null::text,null::text,%L::jsonb)',
+ tenant_id,branch_a_id,actor_user_id,'[]') from c2_branch_resolver_fixture),
+ '42501','You do not have access to sell from this Branch','Actual POS command cannot start a sale in an inactive Branch');
+-- AI uses the selected Branch for service access, without changing legacy
+-- Business-wide management report semantics or inventing a target grant.
+select set_config('request.jwt.claim.sub',(select actor_user_id::text from c2_branch_resolver_fixture),true);
+select set_config('request.jwt.claim.role','authenticated',true);
+select extensions.ok((select a->>'currentAllowed'='true' and a->>'targetEntitlementAllows'='false'
+ and a->>'branchId'=f.branch_d_id::text and a->>'dataScope'='business_management_reports'
+ from c2_branch_resolver_fixture f cross join lateral
+ (select public.get_sellertray_ai_insight_access(f.tenant_id,f.branch_d_id) a) q),
+ 'Legacy-only active Branch permits current AI but does not manufacture a C2 AI grant');
+select extensions.ok((select not (public.get_sellertray_ai_insight_access(tenant_id,branch_a_id)->>'currentAllowed')::boolean
+ from c2_branch_resolver_fixture),'Inactive Branch cannot use current AI service');
+select extensions.throws_ok((select format('select public.get_sellertray_ai_insight_access(%L,%L)',tenant_id,gen_random_uuid())
+ from c2_branch_resolver_fixture),'42501','SellerTray Branch read access required','Unknown Branch cannot authorize AI');
+select extensions.throws_ok((select format('select public.get_sellertray_ai_insight_access(%L,%L)',gen_random_uuid(),branch_d_id)
+ from c2_branch_resolver_fixture),'42501','Owner or Manager report access is required for SellerTray AI insights','Unrelated Business denied before AI context');
+select extensions.ok(not has_function_privilege('anon','public.get_sellertray_ai_insight_access(uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.sellertray_ai_insight_context_for_branch(uuid,uuid,integer)','EXECUTE'),
+ 'AI access and context require authenticated merchant identity');
+update public.tenant_subscriptions s set status='suspended' from c2_branch_resolver_fixture f where s.tenant_id=f.tenant_id;
+select extensions.throws_ok((select format('select public.sellertray_ai_insight_context_for_branch(%L,%L,30)',tenant_id,branch_d_id)
+ from c2_branch_resolver_fixture),'42501','AI access is restricted for this Branch. Review Billing or select an available Branch.',
+ 'Actual AI context fails closed after current commercial restriction');
+select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok((select not public.sellertray_current_branch_operational_access_internal(tenant_id,branch_d_id,actor_user_id)
+  from c2_branch_resolver_fixture),'Current commercial restriction remains enforced on an otherwise permitted Branch');
+select extensions.throws_ok((select format('select public.create_sellertray_pos_order_idempotent(%L::uuid,%L::uuid,%L::uuid,null::uuid,null::text,null::text,null::text,%L::jsonb,%L::uuid)',
+ tenant_id,branch_d_id,actor_user_id,'[]',gen_random_uuid()) from c2_branch_resolver_fixture),
+ '42501','SellerTray subscription is read-only','Actual replay draft command revalidates current commercial access');
+
+
+select extensions.ok(
+  position('sellertray_current_branch_commercial_access_internal' in pg_get_functiondef('public.sellertray_current_branch_operational_access_internal(uuid,uuid,uuid)'::regprocedure))>0
+  and position('orderdesk_subscription_can_write' in pg_get_functiondef('public.sellertray_current_branch_commercial_access_internal(uuid,uuid)'::regprocedure))>0
+  and position('sellertray_user_can_operate_branch' in pg_get_functiondef('public.sellertray_current_branch_operational_access_internal(uuid,uuid,uuid)'::regprocedure))>0,
+  'Common predicate retains commercial AND operator Branch authority underlying existing source contracts');
+select extensions.ok((select bool_and(position('sellertray_current_branch_operational_access_internal(' in pg_get_functiondef(signature::regprocedure))>0)
+  from (values ('public.create_sellertray_stock_transfer(uuid,uuid,uuid,text,text,jsonb,uuid)'),
+    ('public.dispatch_sellertray_stock_transfer(uuid,uuid,uuid)'),
+    ('public.receive_sellertray_stock_transfer(uuid,uuid,uuid)'),
+    ('public.cancel_sellertray_stock_transfer(uuid,uuid,text,uuid)'),
+    ('public.start_sellertray_stock_count(uuid,uuid,text,text,uuid)'),
+    ('public.capture_sellertray_stock_count_item(uuid,uuid,uuid,uuid,numeric,uuid)'),
+    ('public.submit_sellertray_stock_count(uuid,uuid,uuid)'),
+    ('public.apply_sellertray_stock_count(uuid,uuid,uuid)'),
+    ('public.return_sellertray_pos_sale(uuid,uuid,uuid,text,jsonb,text,text)'),
+    ('public.record_sellertray_business_expense(uuid,uuid,text,uuid,uuid,text,numeric,text,text,text,uuid)'),
+    ('public.collect_sellertray_customer_receivable(uuid,uuid,uuid,numeric,uuid)'),
+    ('public.confirm_sellertray_offline_payment(uuid,uuid,text)')) commands(signature)),
+  'All twelve additional stock, return, expense and human-payment commands consume shared current access');
+select extensions.ok((select bool_and(position('sellertray_user_can_manage_order_payment' in pg_get_functiondef(signature::regprocedure))>0)
+  from (values ('public.collect_sellertray_customer_receivable(uuid,uuid,uuid,numeric,uuid)'),('public.confirm_sellertray_offline_payment(uuid,uuid,text)')) commands(signature)),
+  'Both human-payment commands retain the existing separate order-payment permission');
+select extensions.throws_ok((select format('select public.start_sellertray_stock_count(%L,%L,%L,%L,%L)',
+ tenant_id,branch_d_id,'C2 restricted count','Test current access',actor_user_id) from c2_branch_resolver_fixture),
+ '42501','SellerTray subscription is read-only','Stock-count creation is blocked by current commercial restriction');
+select extensions.throws_ok((select format('select public.create_sellertray_stock_transfer(%L,%L,%L,%L,%L,%L::jsonb,%L)',
+ tenant_id,branch_b_id,branch_d_id,'C2 restricted transfer','Test current access','[{}]',actor_user_id) from c2_branch_resolver_fixture),
+ '42501','SellerTray subscription is read-only','Stock transfer creation is blocked by current commercial restriction');
+
+-- Synthetic canonical complimentary commitment. No active grant or
+-- provider/payment record is created; the whole fixture rolls back.
+alter table c2_branch_resolver_fixture add column complimentary_id uuid default gen_random_uuid();
+insert into public.sellertray_branch_subscriptions(
+  id,tenant_id,branch_id,plan_profile_version_id,billing_cycle,committed_at,
+  provenance_kind,provenance,creation_command_id,created_actor_kind,created_by_user_id,
+  complimentary_requested_start,complimentary_requested_end
+)
+select complimentary_id,tenant_id,branch_d_id,plan_b_version_id,'monthly',now(),
+ 'complimentary',jsonb_build_object('purpose','testing','reason','Synthetic pending complimentary commitment'),
+ gen_random_uuid(),'platform_admin',actor_user_id,now(),now()+interval '720 hours'
+from c2_branch_resolver_fixture;
+insert into public.sellertray_branch_subscription_events(
+  tenant_id,branch_subscription_id,branch_id,command_id,event_type,effective_at,actor_kind,actor_user_id,reason,details
+)
+select s.tenant_id,s.id,s.branch_id,s.creation_command_id,'created',s.committed_at,'platform_admin',s.created_by_user_id,
+ 'Synthetic pending complimentary commitment',jsonb_build_object('provenanceKind','complimentary')
+from public.sellertray_branch_subscriptions s join c2_branch_resolver_fixture f on s.id=f.complimentary_id;
+
+select extensions.ok((select x->>'provenanceKind'='complimentary' and x->>'complimentary'='true'
+  and x->>'accessMode'='preparation' and x->'nextRenewalAt'='null'::jsonb
+  and x->>'settlementQualified'='false' and x->>'fullySettled'='false'
+  and x->>'runtimeCutoverActive'='false'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_d_id,now()) x) q),
+  'Canonical complimentary commitment is explicitly non-paid and remains in preparation');
+select extensions.ok((select a_oct15->>'provenanceKind'='legacy_compatibility' and a_oct15->>'complimentary'='false'
+  and a_oct15->>'nextRenewalAt'='2027-03-15T00:00:00+00:00' from c2_branch_resolver_fixture),
+  'Existing legacy term provenance and renewal remain unchanged');
+select extensions.throws_ok((select format('update public.sellertray_branch_subscriptions set complimentary_requested_end=complimentary_requested_end+interval ''24 hours'' where id=%L',complimentary_id) from c2_branch_resolver_fixture),
+ '55000','Complimentary subscription requested period is immutable','Existing complimentary commitment cannot be extended by editing its dates');
+select extensions.throws_ok((select format('select public.transition_sellertray_branch_subscription(%L,%L,%L,now(),now()+interval ''720 hours'',now()+interval ''720 hours'',gen_random_uuid(),%L,%L,%L)',
+ tenant_id,complimentary_id,'active','Synthetic prohibited activation','platform_admin',actor_user_id) from c2_branch_resolver_fixture),
+ '23514',null,'Generic lifecycle cannot activate complimentary commitment before authorized command is ready');
+select extensions.throws_ok((select format('update public.sellertray_branch_subscriptions set settlement_qualified_at=now(),fully_settled_at=now() where id=%L',complimentary_id) from c2_branch_resolver_fixture),
+ '23514',null,'Complimentary commitment cannot be represented as paid settlement');
+select extensions.ok((select s.lifecycle_status='pending' and s.entitlement_period_start is null and s.commercial_order_id is null
+ and s.settlement_qualified_at is null and s.fully_settled_at is null
+ from public.sellertray_branch_subscriptions s join c2_branch_resolver_fixture f on s.id=f.complimentary_id),
+ 'Denied activation and payment edits preserve the pending non-paid commitment');
+select extensions.throws_ok((select format('insert into public.sellertray_branch_subscriptions(tenant_id,branch_id,plan_profile_version_id,billing_cycle,committed_at,provenance_kind,provenance,creation_command_id,created_actor_kind,created_by_user_id,complimentary_requested_start,complimentary_requested_end) values (%L,%L,%L,%L,now(),%L,%L::jsonb,gen_random_uuid(),%L,%L,now(),now()+interval ''2184 hours'')',
+ tenant_id,branch_d_id,plan_b_version_id,'monthly','complimentary','{"purpose":"testing","reason":"Synthetic invalid duration"}','platform_admin',actor_user_id) from c2_branch_resolver_fixture),
+ '23514',null,'Canonical database constraint independently denies a 91-day commitment');
+select extensions.throws_ok((select format('select public.register_sellertray_branch_subscription_term(%L,%L,%L,%L,now(),null,null,null,false,null,null,null,%L,%L::jsonb,gen_random_uuid(),%L,%L)',
+ tenant_id,branch_d_id,plan_b_version_id,'monthly','complimentary','{"purpose":"testing","reason":"Synthetic prohibited registration"}','platform_admin',actor_user_id) from c2_branch_resolver_fixture),
+ '22023','Valid Branch Subscription provenance, command and actor kind are required','Existing generic term registration cannot create complimentary access');
+
+-- Approved Policy C requires explicit, scoped Admin capability and MFA.
+alter table c2_branch_resolver_fixture add column complimentary_cancel_command uuid default gen_random_uuid();
+insert into public.platform_admins(user_id,role) select actor_user_id,'admin' from c2_branch_resolver_fixture;
+select set_config('request.jwt.claim.role','authenticated',true);
+select set_config('request.jwt.claim.sub',actor_user_id::text,true) from c2_branch_resolver_fixture;
+select set_config('request.jwt.claims',jsonb_build_object('sub',actor_user_id,'role','authenticated','aal','aal1')::text,true) from c2_branch_resolver_fixture;
+select extensions.ok(not has_function_privilege('authenticated','sellertray_private.authorize_sellertray_complimentary_admin_internal(uuid,uuid,text)','EXECUTE')
+ and not has_function_privilege('service_role','sellertray_private.authorize_sellertray_complimentary_admin_internal(uuid,uuid,text)','EXECUTE')
+ and not has_function_privilege('authenticated','sellertray_private.cancel_sellertray_pending_complimentary_internal(uuid,uuid,uuid,text)','EXECUTE')
+ and not has_function_privilege('service_role','sellertray_private.cancel_sellertray_pending_complimentary_internal(uuid,uuid,uuid,text)','EXECUTE'),
+ 'New complimentary administration commands remain owner-only');
+select extensions.throws_ok((select format('select sellertray_private.authorize_sellertray_complimentary_admin_internal(%L,%L,%L)',tenant_id,branch_d_id,'revoke') from c2_branch_resolver_fixture),
+ '42501','Verified administrator MFA is required','AAL1 cannot authorize complimentary administration');
+select set_config('request.jwt.claims',jsonb_build_object('sub',actor_user_id,'role','authenticated','aal','aal2')::text,true) from c2_branch_resolver_fixture;
+select extensions.ok((select not public.platform_admin_has_capability(actor_user_id,'admin.complimentary.grant',tenant_id,now())
+ and not public.platform_admin_has_capability(actor_user_id,'admin.complimentary.revoke',tenant_id,now())
+ and public.platform_admin_has_capability(actor_user_id,'admin.plans.manage',tenant_id,now()) from c2_branch_resolver_fixture),
+ 'Complimentary capabilities require explicit assignment even for Admin while unrelated fallback is preserved');
+select extensions.throws_ok((select format('select sellertray_private.cancel_sellertray_pending_complimentary_internal(%L,%L,%L,%L)',tenant_id,complimentary_id,complimentary_cancel_command,'Synthetic pending cancellation') from c2_branch_resolver_fixture),
+ '42501','Scoped complimentary administration capability required','MFA alone cannot cancel complimentary commitment');
+insert into public.platform_admin_capability_grant_versions(grantee_user_id,capability_code,scope_kind,tenant_id,enabled,effective_from,created_by_user_id,reason)
+select actor_user_id,'admin.complimentary.revoke','tenant',tenant_id,true,now()-interval '2 minutes',actor_user_id,'Synthetic scoped revocation capability'
+from c2_branch_resolver_fixture;
+select extensions.ok((select sellertray_private.authorize_sellertray_complimentary_admin_internal(tenant_id,branch_d_id,'revoke')=actor_user_id
+ and not public.platform_admin_has_capability(actor_user_id,'admin.complimentary.grant',tenant_id,now())
+ and not public.platform_admin_has_capability(actor_user_id,'admin.complimentary.revoke',gen_random_uuid(),now()) from c2_branch_resolver_fixture),
+ 'Explicit revocation permission is Business scoped and does not authorize a grant');
+select extensions.throws_ok((select format('select sellertray_private.authorize_sellertray_complimentary_admin_internal(%L,%L,%L)',tenant_id,gen_random_uuid(),'revoke') from c2_branch_resolver_fixture),
+ '42501','Scoped complimentary administration capability required','Incorrect Branch is denied');
+select extensions.ok((select x->>'status'='cancelled' and x->>'alreadyApplied'='false' from c2_branch_resolver_fixture f cross join lateral
+ (select sellertray_private.cancel_sellertray_pending_complimentary_internal(f.tenant_id,f.complimentary_id,f.complimentary_cancel_command,'Synthetic pending cancellation') x) q),
+ 'Scoped MFA administrator can cancel a synthetic pending commitment');
+select extensions.ok((select x->>'status'='cancelled' and x->>'alreadyApplied'='true' from c2_branch_resolver_fixture f cross join lateral
+ (select sellertray_private.cancel_sellertray_pending_complimentary_internal(f.tenant_id,f.complimentary_id,f.complimentary_cancel_command,'Synthetic pending cancellation') x) q),
+ 'Matching cancellation replay is idempotent');
+select extensions.throws_ok((select format('select sellertray_private.cancel_sellertray_pending_complimentary_internal(%L,%L,%L,%L)',tenant_id,complimentary_id,complimentary_cancel_command,'Different cancellation reason') from c2_branch_resolver_fixture),
+ '23505','Branch Subscription lifecycle command is already used for different facts','Changed cancellation facts cannot reuse a command');
+select extensions.ok((select count(*)=1 from public.platform_admin_audit a join c2_branch_resolver_fixture f on f.tenant_id=a.tenant_id
+ where a.action='complimentary_commitment_cancelled' and a.detail->>'commandId'=f.complimentary_cancel_command::text),
+ 'Pending cancellation and replay create exactly one Admin audit entry');
+select extensions.ok((select s.lifecycle_status='cancelled' and s.activated_at is null and s.settlement_qualified_at is null
+ from public.sellertray_branch_subscriptions s join c2_branch_resolver_fixture f on s.id=f.complimentary_id),
+ 'Cancellation creates no paid or operational entitlement');
+insert into public.platform_admin_capability_grant_versions(grantee_user_id,capability_code,scope_kind,tenant_id,enabled,effective_from,created_by_user_id,reason)
+select actor_user_id,'admin.complimentary.revoke','tenant',tenant_id,false,now()-interval '1 minute',actor_user_id,'Synthetic explicit revocation denial'
+from c2_branch_resolver_fixture;
+select extensions.throws_ok((select format('select sellertray_private.cancel_sellertray_pending_complimentary_internal(%L,%L,%L,%L)',tenant_id,complimentary_id,complimentary_cancel_command,'Synthetic pending cancellation') from c2_branch_resolver_fixture),
+ '42501','Scoped complimentary administration capability required','Explicit denial blocks even exact replay');
+select extensions.throws_ok((select format('select public.transition_sellertray_branch_subscription(%L,%L,%L,now(),null,null,%L,%L,%L,%L)',tenant_id,complimentary_id,'cancelled',complimentary_cancel_command,'Synthetic pending cancellation','platform_admin',actor_user_id) from c2_branch_resolver_fixture),
+ '42501','Scoped complimentary administration capability required','Generic lifecycle route also denies revoked authority');
+
+select extensions.ok(not has_function_privilege('anon','sellertray_private.assess_sellertray_complimentary_prerequisites_internal(uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','sellertray_private.assess_sellertray_complimentary_prerequisites_internal(uuid,uuid)','EXECUTE')
+ and not has_function_privilege('service_role','sellertray_private.assess_sellertray_complimentary_prerequisites_internal(uuid,uuid)','EXECUTE'),
+ 'Complimentary prerequisite assessment remains owner-only');
+select extensions.ok((select x->>'prerequisitesSatisfied'='false' and x->>'settledSetupEvidenceFound'='false'
+ and x->>'masterAgreementAccepted'='false' and x->>'grantAuthorized'='false'
+ and x->>'runtimeCutoverActive'='false'
+ from c2_branch_resolver_fixture f cross join lateral
+ (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(f.tenant_id,f.branch_d_id) x) q),
+ 'A Branch without legal or setup evidence cannot receive complimentary activation');
+select extensions.throws_ok((select format('select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(%L,%L)',gen_random_uuid(),branch_d_id) from c2_branch_resolver_fixture),
+ '42501','Active SellerTray Business and Branch are required','Cross-Business assessment is denied');
+
+select extensions.ok((select summary_oct15->>'complimentaryEntitledBranchCount'='0'
+ and summary_oct15->>'nonComplimentaryEntitledBranchCount'='2' from c2_branch_resolver_fixture),
+ 'Existing legacy/provisional coverage remains separately counted without claiming paid revenue');
 
 select * from extensions.finish();
 rollback;

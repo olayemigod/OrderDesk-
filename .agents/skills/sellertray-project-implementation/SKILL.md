@@ -782,3 +782,30 @@ neither Android QA signing/Expo sender credentials nor actual Test push
 delivery are accepted. The Expo credential wizard was exited without an
 approved QA keystore. Keep mobile QA builds blocked until all backend,
 provider, signing and credential gates pass.
+
+# 21. Approved C2 commercial access and release policy (11 December 2026)
+
+Owner explicitly approved policies A–D for candidate implementation and automated verification. These rules supersede earlier unresolved proposals. Current compatibility authority remains active until separate runtime cutover approval. No actual complimentary grant, permanent hosted reconstruction, hosted migration, Production deployment, Build49 replacement or Tandar modification is authorized by this decision.
+
+## A — Controlled recovery after commercial expiry/suspension
+
+- Deny new POS/WhatsApp orders, new sales, purchase orders/receipts, inventory adjustments/posting, opening shifts and operational expenses for commercially restricted Branches. Do not extend this restriction to independently entitled Branches.
+- Preserve authorized historical records/reports and receipt reprint, renewal/billing, verified outstanding payment reconciliation, closure of existing shifts, closed-shift review including inactive Branches, safe cancellation of unposted transactions, verified existing supplier obligations, audited supplier payment reversals and historical inventory valuation correction without quantity mutation.
+- Require persisted tenant/Branch/transaction identity, current user authorization and appropriate historical/operational scope and capability; no cross-Business/Branch escalation. Preserve audit, immutable financial/stock evidence and idempotent retry; no reversal of posted stock via unposted cancellation, no fabricated evidence, no new selling via recovery. Security-related suspensions, retired Businesses and revoked users must not be bypassed. Separate new open-shift cash corrections from historical review; retain operational access for new drawer mutations. Verified provider evidence must be preserved even when new operations are restricted, without bypassing payment verification.
+
+## B — Independent Branch and shared Business management
+
+- New operational actions use effective entitlement for their actual Branch plus action-specific user capability and Branch permission. Missing terms must not inherit another Branch's subscription. Transfers must enforce relevant source/destination authority.
+- Shared products/UOM, customers, suppliers, Business profile/settings, staff and shared configuration use governed Business management authority, commercially eligible when at least one active eligible Branch has effective full entitlement (including valid existing provisional entitlement). This is a commercial prerequisite, not a grant of user authorization or feature/capability. All expired/restricted Branches means Business configuration read-only except separately authorized recovery, security, onboarding and renewal. Historical consolidated reports remain permission-scoped. Do not infer a default Branch or manufacture a Business-wide plan.
+- Keep candidate and current authority clearly separate; no runtime activation by implementing a read projection or by CI.
+
+## C — Time-bound Complimentary Access
+
+- Specific Branch and existing published Plan Profile version; purposes testing, demonstration, promotion or commercial concession. Default 30 days; maximum 90 days per grant; extensions require separate explicit approval. No open-ended grants, automatic renewal, merchant self-activation or automatic paid conversion.
+- Authorized platform administrator with MFA/AAL2 and scoped approval/revocation capability; record reason, purpose, start/end, actor, immutable event, idempotency and provenance. Reuse canonical Branch term lifecycle, overlap locks and resolver; no separate access flag or fictitious payment. Enforce expiry/revocation, preserve paid terms, agreements, applicable setup and equipment fees and existing obligations. Pending purchases require governed recovery; no silent replacement. Distinguish complimentary from paid revenue and conversions. No grants to real merchants under this implementation approval, including NLM and REV.
+- Test only synthetic rollback/disposable fixtures until separate execution authorization. Any effective complimentary access must follow the shared Branch entitlement, roles, WhatsApp, AI and offline expiry rules.
+
+## D — Installed Build49 compatibility and release sequence
+
+- Build49 uses direct tenants profile updates; the candidate removes that obsolete ACL and uses the governed RPC. Coordinate next RPC-capable Mobile release and verified supported-client transition before enforcing restrictive migration in Production. Do not restore bypass, publish APK, force upgrade or change Build49 under this approval.
+- Preserve current Production, Tandar, Auth and merchant records. Method B permanent Test reconstruction, isolated hosted deployment, Batch 6 activation, Batch 7 acceptance and Production release are separate evidence-based gates. Verify exact artifact and rollback path before requesting authorization. Reuse already verified rehearsals; no destructive or broad remote push.

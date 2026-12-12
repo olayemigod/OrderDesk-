@@ -12,6 +12,7 @@ on:
     paths:
       - 'supabase/migrations/**'
       - 'supabase/tests/**'
+      - 'supabase/audits/**'
       - 'supabase/functions/**'
       - 'supabase/config.toml'
       - 'apps/mobile/src/data/**'
@@ -26,6 +27,7 @@ on:
     paths:
       - 'supabase/migrations/**'
       - 'supabase/tests/**'
+      - 'supabase/audits/**'
       - 'supabase/functions/**'
       - 'supabase/config.toml'
       - 'apps/mobile/src/data/**'
@@ -60,10 +62,17 @@ jobs:
         run: node supabase/tests/tax-backfill-generated-line-contract.mjs
 
       - name: Verify C1B installment webhook retry contract
-        run: node supabase/functions/paystack-webhook/c1b-contract.mjs
+        run: |
+          node supabase/functions/paystack-webhook/c1b-contract.mjs
+          node supabase/functions/paystack-webhook/c2-scope-contract.mjs
+
+      - name: Verify durable installment provider event retry
+        run: node --test supabase/functions/paystack-webhook/installment-provider-event.test.mjs
 
       - name: Verify platform Paystack provider environment isolation
         run: node --test supabase/functions/paystack-webhook/environment-guard.test.mjs
+      - name: Verify independent Paystack transaction lookup boundary
+        run: node --test supabase/functions/platform-admin-commercial/paystack-verification.test.mjs
 
       - name: Verify WhatsApp retired and disconnected tenant routing isolation
         run: node --test supabase/functions/whatsapp-webhook/routing-boundary.test.mjs
@@ -113,6 +122,14 @@ jobs:
 
       - name: Run SellerTray database tests
         run: supabase test db
+
+      - name: Inventory C2 nested authority dependencies (local catalog only)
+        run: |
+          psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -v ON_ERROR_STOP=1 -f supabase/audits/c2-nested-authority-census.sql
+
+      - name: Inventory C2 direct grants and table-mediated authority (local catalog only)
+        run: |
+          psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -v ON_ERROR_STOP=1 -f supabase/audits/c2-direct-write-surface-census.sql
 
       - name: Stop local Supabase
         if: always()

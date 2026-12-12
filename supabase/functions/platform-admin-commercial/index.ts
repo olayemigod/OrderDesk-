@@ -1,3 +1,4 @@
+import { verifyObservedPaystackCharge } from './paystack-verification.mjs';
 type JsonRecord = Record<string, unknown>;
 type PortfolioAction = 'installments' | 'agreements';
 
@@ -29,6 +30,252 @@ Deno.serve(async (request) => {
   let body: JsonRecord;
   try { body = JSON.parse(bodyRead.text) as JsonRecord; }
   catch { return json({ error: 'Invalid JSON' }, 400); }
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'Invalid request' }, 400);
+  if (body.action === 'branch_access') {
+    const tenantId = cleanUuid(body.tenantId);
+    const after = body.afterBranchId == null ? null : cleanUuid(body.afterBranchId);
+    const limit = body.limit ?? 20;
+    if (!tenantId || (body.afterBranchId != null && !after) || typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 50)
+      return json({ error: 'Choose a Business and a valid Branch access page' }, 400);
+    try {
+      const page = await rpc<JsonRecord>('list_sellertray_admin_branch_access_internal', {
+        p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_after_branch_id: after, p_limit: limit,
+      });
+      return json({ ok: true, page });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Merchant read capability required') return json({ error: message }, 403);
+      if (message === 'Active Business not found') return json({ error: message }, 404);
+      return json({ error: 'Unable to load Branch access' }, 400);
+    }
+  }
+  if (body.action === 'complimentary_readiness') {
+    const tenantId = cleanUuid(body.tenantId);
+    const branchId = cleanUuid(body.branchId);
+    if (!tenantId || !branchId) return json({ error: 'Choose a Business and Branch' }, 400);
+    try {
+      const assessment = await rpc<JsonRecord>('assess_sellertray_admin_complimentary_readiness_internal', {
+        p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_branch_id: branchId,
+      });
+      return json({ ok: true, assessment });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Scoped complimentary assessment capability required') return json({ error: message }, 403);
+      return json({ error: 'Unable to check complimentary readiness' }, 400);
+    }
+  }
+  // Existing verified identity and AAL2 gate above applies to both recovery actions.
+  if (body.action === 'recovery_status' || body.action === 'review_recovery') {
+    const tenantId = cleanUuid(body.tenantId);
+    const orderId = cleanUuid(body.commercialOrderId);
+    if (!tenantId || !orderId) return json({ error: 'Business and commercial purchase are required' }, 400);
+    const subject = { p_tenant_id: tenantId, p_commercial_order_id: orderId, p_actor_user_id: identity.userId };
+    try {
+      if (body.action === 'recovery_status') {
+        const recovery = await rpc<JsonRecord>('get_sellertray_commercial_recovery_status_internal', { ...subject, p_admin: true });
+        return json({ ok: true, recovery });
+      }
+      const requestId = cleanUuid(body.requestId);
+      const commandId = cleanUuid(body.commandId);
+      const outcome = cleanEnum(body.outcome, ['declined', 'further_review_required', 'unpaid_candidate']);
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+      const assessment = body.expectedAssessment;
+      if (!requestId || !commandId || !outcome || reason.length < 6 || reason.length > 1000 ||
+          !assessment || typeof assessment !== 'object' || Array.isArray(assessment)) {
+        return json({ error: 'Recovery request, review outcome, current assessment and reason are required' }, 400);
+      }
+      const review = await rpc<JsonRecord>('review_sellertray_commercial_purchase_recovery_internal', {
+        ...subject, p_request_id: requestId, p_command_id: commandId, p_outcome: outcome,
+        p_reason: reason, p_expected_assessment: assessment,
+      });
+      return json({ ok: true, review });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Commercial installment management capability required') return json({ error: message }, 403);
+      if (/^(Commercial recovery evidence changed; refresh the assessment before reviewing|Commercial purchase requires further evidence review|Recovery review command id already belongs to different facts)$/.test(message)) return json({ error: message }, 409);
+      if (/^(Commercial purchase not found for this Business|Recovery request not found for this purchase)$/.test(message)) return json({ error: 'Commercial recovery subject not found' }, 404);
+      return json({ error: 'Unable to process SellerTray purchase recovery' }, 400);
+    }
+  }
+
+  if (body.action === 'execute_purchase_recovery') {
+    const tenantId = cleanUuid(body.tenantId);
+    const orderId = cleanUuid(body.commercialOrderId);
+    const reviewId = cleanUuid(body.reviewId);
+    const commandId = cleanUuid(body.commandId);
+    const requestedAction = cleanEnum(body.requestedAction, ['cancel', 'replace']);
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+    if (!tenantId || !orderId || !reviewId || !commandId || !requestedAction || reason.length < 6 || reason.length > 1000)
+      return json({ error: 'Purchase, review, command and execution reason required' }, 400);
+    try {
+      const execution = await rpc<JsonRecord>('execute_sellertray_admin_purchase_recovery_internal', {
+        p_tenant_id: tenantId, p_order_id: orderId, p_review_id: reviewId, p_command_id: commandId,
+        p_action: requestedAction, p_reason: reason, p_actor_user_id: identity.userId,
+      });
+      return json({ ok: true, execution });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Commercial installment management capability required' || message === 'Replacement request must remain authorized by the Business Owner')
+        return json({ error: message }, 403);
+      const conflicts = ['Current recovery execution evidence changed; inspect purchase again','Commercial recovery evidence changed or requires further review',
+        'Commercial purchase is already cancelled','Commercial purchase already has a replacement','Current unpaid candidate review is required',
+        'Current Owner replacement request is required','Current recovery request is required','Replacement cannot create a competing subscription purchase',
+        'Current governed replacement prices are unavailable','Current replacement Order Form is not ready','Active Business is required for replacement',
+        'Replacement requires an active plan and active Branches belonging to this Business','Replacement requires the current Master Agreement and initial purchase preparation state',
+        'Cancellation command id already belongs to different facts','Replacement command id already belongs to different facts',
+        'Zero-value replacement requires separate review'];
+      if (conflicts.includes(message)) return json({ error: message }, 409);
+      return json({ error: 'Recovery execution outcome requires review; retry the same command' }, 502);
+    }
+  }
+
+  // Explicit Business scope, or a separate platform-authorized unattributed
+  // queue. The browser never supplies the actor identity.
+  if (body.action === 'payment_exceptions') {
+    const tenantId = body.tenantId === null ? null : cleanUuid(body.tenantId);
+    if (body.tenantId !== null && !tenantId) return json({ error: 'Choose an explicit payment exception scope' }, 400);
+    const limit = body.limit ?? 20;
+    const before = body.beforeRecordedAt ?? null;
+    const fingerprint = body.beforeFingerprint ?? null;
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 50 ||
+        (before === null) !== (fingerprint === null) ||
+        (before !== null && (typeof before !== 'string' || before.length > 48 || !Number.isFinite(Date.parse(before)))) ||
+        (fingerprint !== null && (typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint)))) {
+      return json({ error: 'Invalid payment exception page' }, 400);
+    }
+    try {
+      const exceptions = await rpc<JsonRecord>('list_sellertray_provider_charge_exceptions_internal', {
+        p_actor_user_id: identity.userId, p_tenant_id: tenantId,
+        p_before_recorded_at: before, p_before_fingerprint: fingerprint, p_limit: limit,
+      });
+      return json({ ok: true, exceptions });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Payment reconciliation capability required') {
+        return json({ error: error.message }, 403);
+      }
+      return json({ error: 'Unable to load payment exceptions' }, 400);
+    }
+  }
+
+  if (body.action === 'match_existing_payment') {
+    const tenantId = body.tenantId === null ? null : cleanUuid(body.tenantId);
+    const fingerprint = body.eventFingerprint;
+    const commandId = cleanUuid(body.commandId);
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+    if ((body.tenantId !== null && !tenantId) || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint)
+      || !commandId || reason.length < 6 || reason.length > 1000) {
+      return json({ error: 'Payment observation, command and review reason required' }, 400);
+    }
+    try {
+      const match = await rpc<JsonRecord>('match_sellertray_provider_charge_existing_payment_internal', {
+        p_actor_user_id: identity.userId, p_scope_tenant_id: tenantId,
+        p_event_fingerprint: fingerprint, p_command_id: commandId, p_reason: reason,
+      });
+      return json({ ok: true, match });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Payment reconciliation capability required') return json({ error: message }, 403);
+      if (message === 'Payment observation not found in this scope') return json({ error: message }, 404);
+      if (['No authorized exact confirmed payment match; further reconciliation required',
+        'Payment match command already belongs to different facts','Payment observation already has a recorded match'].includes(message)) {
+        return json({ error: message }, 409);
+      }
+      return json({ error: 'Unable to record existing payment match' }, 400);
+    }
+  }
+
+  // On-demand provider verification persists only immutable evidence. Never accept
+  // a provider reference from the browser and never create financial facts.
+  if (body.action === 'verify_payment_exception') {
+    const tenantId = body.tenantId === null ? null : cleanUuid(body.tenantId);
+    const fingerprint = body.eventFingerprint;
+    const commandId = cleanUuid(body.commandId);
+    if ((body.tenantId !== null && !tenantId) || typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint) || !commandId) {
+      return json({ error: 'Choose an explicit payment observation scope' }, 400);
+    }
+    const subject = { p_actor_user_id: identity.userId, p_scope_tenant_id: tenantId,
+      p_event_fingerprint: fingerprint, p_command_id: commandId };
+    try {
+      const reservation = await rpc<JsonRecord>('begin_sellertray_provider_verification_internal', subject);
+      if (reservation.state === 'completed' && reservation.verification) {
+        return json({ ok: true, eventFingerprint: fingerprint, verification: reservation.verification });
+      }
+      const requestId = cleanUuid(reservation.requestId);
+      const observation = reservation.observation as Parameters<typeof verifyObservedPaystackCharge>[0]['observation'];
+      if (reservation.state !== 'reserved' || !requestId || !observation ||
+          observation.tenant_id !== tenantId || observation.event_fingerprint !== fingerprint) {
+        return json({ error: 'Unable to establish provider verification request' }, 502);
+      }
+      const verification = await verifyObservedPaystackCharge({
+        observation, supabaseUrl: SUPABASE_URL, secretKey: Deno.env.get('PAYSTACK_SECRET_KEY') ?? '',
+      });
+      const saved = await rpc<JsonRecord>('complete_sellertray_provider_verification_internal', {
+        ...subject, p_request_id: requestId, p_provider_result: verification,
+      });
+      if (!saved) return json({ error: 'Unable to retain provider verification evidence' }, 502);
+      return json({ ok: true, eventFingerprint: fingerprint, verification: saved });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Payment reconciliation capability required') return json({ error: message }, 403);
+      if (message === 'Payment observation not found in this scope') return json({ error: message }, 404);
+      if (['Verification command already belongs to different facts','Verification request expired or superseded; start a new check',
+        'Verification already in progress; retry the same command'].includes(message)) return json({ error: message }, 409);
+      if (message === 'Verification request identity mismatch') return json({ error: message }, 403);
+      const safe = ['Payment verification environment not configured','A valid stored provider reference is required',
+        'Provider verification unavailable','Provider verification identity could not be established','Provider returned incomplete or unsafe payment evidence'];
+      return json({ error: safe.includes(message) ? message : 'Unable to verify payment observation' }, 502);
+    }
+  }
+
+  if (body.action === 'allocate_verified_payment' || body.action === 'reconcile_allocated_payment') {
+    const tenantId = cleanUuid(body.tenantId);
+    const commandId = cleanUuid(body.commandId);
+    if (!tenantId || !commandId) return json({ error: 'Business and command required' }, 400);
+    try {
+      if (body.action === 'reconcile_allocated_payment') {
+        const allocationId = cleanUuid(body.allocationId);
+        if (!allocationId) return json({ error: 'Payment allocation required' }, 400);
+        const reconciliation = await rpc<JsonRecord>('reconcile_sellertray_allocated_provider_charge_internal', {
+          p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_allocation_id: allocationId, p_command_id: commandId,
+        });
+        return json({ ok: true, reconciliation });
+      }
+      const fingerprint = body.eventFingerprint;
+      const verificationId = cleanUuid(body.verificationId);
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+      if (typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint) || !verificationId || reason.length < 6 || reason.length > 1000) {
+        return json({ error: 'Payment observation, verification, command and reason required' }, 400);
+      }
+      const allocation = await rpc<JsonRecord>('allocate_sellertray_verified_provider_charge_internal', {
+        p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_event_fingerprint: fingerprint,
+        p_verification_id: verificationId, p_command_id: commandId, p_reason: reason,
+      });
+      const allocationId = cleanUuid(allocation.allocationId);
+      if (!allocationId || allocation.paymentConfirmed !== true) return json({ error: 'Allocation outcome requires review; retry the same command' }, 502);
+      // A distinct RPC transaction: failure must never undo a payment that
+      // already committed. An exact allocation retry safely reuses this command.
+      let reconciliation: JsonRecord | null = null;
+      try {
+        reconciliation = await rpc<JsonRecord>('reconcile_sellertray_allocated_provider_charge_internal', {
+          p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_allocation_id: allocationId, p_command_id: commandId,
+        });
+      } catch { /* allocation committed; explicit retry remains available */ }
+      return json({ ok: true, allocation, reconciliation });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Business payment reconciliation capability required') return json({ error: message }, 403);
+      const safe = ['Payment must have an exact linked Business installment checkout','Fresh latest exact provider verification required',
+        'Payment does not match the reserved installment money and identity','Existing confirmed payment requires matching, not allocation',
+        'Provider processing receipt requires further review','Provider reference belongs to a usage settlement',
+        'Allocation command already belongs to different facts','Payment allocation not found in this Business',
+        'Reconciliation command already belongs to different facts','Installment checkout cannot be confirmed from its current state',
+        'Installment checkout provider initialization was not begun','Installment checkout was superseded by newer commercial settlement facts',
+        'SellerTray installment is already paid by another provider transaction'];
+      if (safe.includes(message)) return json({ error: message }, 409);
+      return json({ error: 'Payment command outcome requires review; retry the same command' }, 502);
+    }
+  }
 
   const action = cleanAction(body.action);
   if (!action) return json({ error: 'Unsupported commercial portfolio action' }, 400);

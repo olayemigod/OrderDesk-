@@ -95,9 +95,10 @@ Deno.serve(async (request) => {
   }
 
   const tenantId = cleanUuid(body.tenantId);
+  const branchId = cleanUuid(body.branchId);
   const question = cleanQuestion(body.question);
   const days = boundedDays(body.days);
-  if (!tenantId) return json({ error: 'Business is required' }, 400);
+  if (!tenantId || !branchId) return json({ error: 'Business and selected Branch are required' }, 400);
   if (!question) {
     return json({ error: `Ask a question up to ${MAX_QUESTION_LENGTH} characters` }, 400);
   }
@@ -105,6 +106,16 @@ Deno.serve(async (request) => {
   const requestId = crypto.randomUUID();
   const startedAt = Date.now();
 
+  // Authorize before rate-budget consumption, report loading or provider I/O.
+  try {
+    const access = await userRpc(authorization, 'get_sellertray_ai_insight_access', { p_tenant_id: tenantId, p_branch_id: branchId });
+    if (!isRecord(access) || access.tenantId !== tenantId || access.branchId !== branchId ||
+        access.actorUserId !== userId || access.runtimeCutoverActive !== false || access.currentAllowed !== true) {
+      return json({ error: 'AI access is restricted for this Branch. Review Billing or select an available Branch.' }, 403);
+    }
+  } catch (error) {
+    return json({ error: safeMessage(error, 'Unable to verify AI access.') }, 403);
+  }
   const withinBudget = await consumeRateLimit(tenantId, userId);
   if (!withinBudget) {
     await recordTelemetry({
@@ -123,7 +134,8 @@ Deno.serve(async (request) => {
 
   let context: unknown;
   try {
-    context = await loadGovernedContext(authorization, tenantId, days);
+    context = await loadGovernedContext(authorization, tenantId, branchId, days);
+    if (!isRecord(context) || context.businessId !== tenantId || context.serviceBranchId !== branchId || context.dataScope !== 'business_management_reports') throw new Error('AI context scope could not be verified.');
   } catch (error) {
     await recordTelemetry({
       requestId,
@@ -282,6 +294,9 @@ Deno.serve(async (request) => {
 
     return json({
       requestId,
+      tenantId,
+      branchId,
+      dataScope: 'business_management_reports',
       days,
       generatedAt: new Date().toISOString(),
       ...result,
@@ -321,33 +336,22 @@ async function verifiedUser(authorization: string): Promise<string | null> {
   }
 }
 
-async function loadGovernedContext(
-  authorization: string,
-  tenantId: string,
-  days: number,
-): Promise<unknown> {
-  const response = await fetch(
-    `${SUPABASE_URL}/rest/v1/rpc/sellertray_ai_insight_context`,
-    {
-      method: 'POST',
-      headers: {
-        apikey: SUPABASE_ANON_KEY,
-        authorization,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ p_tenant_id: tenantId, p_days: days }),
-      signal: AbortSignal.timeout(12_000),
-    },
-  );
+async function loadGovernedContext(authorization: string, tenantId: string, branchId: string, days: number): Promise<unknown> {
+  return userRpc(authorization, 'sellertray_ai_insight_context_for_branch', {
+    p_tenant_id: tenantId, p_branch_id: branchId, p_days: days,
+  });
+}
+
+async function userRpc(authorization: string, name: string, body: JsonRecord): Promise<unknown> {
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${encodeURIComponent(name)}`, {
+    method: 'POST',
+    headers: { apikey: SUPABASE_ANON_KEY, authorization, 'content-type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(12_000),
+  });
   const raw = await response.text();
-  if (!response.ok) {
-    throw new Error(safeSupabaseError(raw));
-  }
-  try {
-    return JSON.parse(raw);
-  } catch {
-    throw new Error('SellerTray business context could not be read.');
-  }
+  if (!response.ok) throw new Error(safeSupabaseError(raw));
+  try { return JSON.parse(raw); }
+  catch { throw new Error('SellerTray business context could not be read.'); }
 }
 
 async function consumeRateLimit(tenantId: string, userId: string): Promise<boolean> {

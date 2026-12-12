@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import { ActivityIndicator, Alert, AppState, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { loadSubscriptionAccess } from '../data/subscriptionRepository';
-import { assertCachedOperationalAccess } from '../data/operationalAccessCache';
+import { assertCachedOperationalAccess, loadCurrentBranchAccess } from '../data/operationalAccessCache';
 
 import {
   completePosSale,
@@ -100,7 +99,7 @@ export function SellWorkspace({ tenantId, actorUserId, branch, currency, onDraft
       loadPaymentsWithCache(tenantId, branch.id),
       loadPolicyWithCache(tenantId),
       loadTaxWithCache(tenantId),
-      confirmOperationalAccess(tenantId, actorUserId),
+      confirmOperationalAccess(tenantId, branch.id, actorUserId),
     ]).then(([catalog, stock, payments, policy, tax]) => {
       if (!active) return;
       setAccessSubject(`${tenantId}:${branch.id}:${actorUserId}`);
@@ -451,13 +450,13 @@ export function SellWorkspace({ tenantId, actorUserId, branch, currency, onDraft
   </View>;
 }
 
-async function confirmOperationalAccess(tenantId: string, actorUserId: string): Promise<void> {
+async function confirmOperationalAccess(tenantId: string, branchId: string, actorUserId: string): Promise<void> {
   try {
-    const access = await loadSubscriptionAccess(tenantId);
-    if (access.accessMode !== 'full') throw new Error('Complete Business setup and payment before starting live sales.');
+    const access = await loadCurrentBranchAccess(tenantId, branchId, actorUserId);
+    if (access.accessMode !== 'full') throw new Error('This Branch is restricted. Review setup and billing with your Business Owner.');
   } catch (error) {
     if (!isLikelyConnectivityError(error)) throw error;
-    await assertCachedOperationalAccess(tenantId, actorUserId);
+    await assertCachedOperationalAccess(tenantId, branchId, actorUserId);
   }
 }
 async function loadProductsWithCache(tenantId: string) { try { const data = await loadCommerceProducts(tenantId); await saveCommerceProductCache(tenantId, data).catch(() => undefined); return { data, cached: false }; } catch (error) { if (!isLikelyConnectivityError(error)) throw error; const cached = await loadCommerceProductCache(tenantId); if (!cached) throw error; return { data: cached.data, cached: true }; } }

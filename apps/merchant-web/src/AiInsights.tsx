@@ -21,7 +21,7 @@ const SUGGESTIONS = [
   'What do we still owe suppliers?',
 ];
 
-export default function AiInsights({ tenantId }: { tenantId: string }) {
+export default function AiInsights({ tenantId, branchId, branchName, accessRestricted }: { tenantId: string; branchId: string; branchName: string; accessRestricted: boolean }) {
   const [question, setQuestion] = useState('');
   const [days, setDays] = useState(30);
   const [busy, setBusy] = useState(false);
@@ -30,6 +30,7 @@ export default function AiInsights({ tenantId }: { tenantId: string }) {
 
   async function ask(event?: FormEvent) {
     event?.preventDefault();
+    if (accessRestricted) { setError('AI access is restricted for this Branch. Review Billing or select an available Branch.'); return; }
     const clean = question.trim();
     if (!clean) {
       setError('Ask a business question first.');
@@ -39,9 +40,11 @@ export default function AiInsights({ tenantId }: { tenantId: string }) {
     setError(null);
     try {
       const { data, error: invokeError } = await supabase.functions.invoke('merchant-ai', {
-        body: { tenantId, question: clean, days },
+        body: { tenantId, branchId, question: clean, days },
       });
       if (invokeError) throw invokeError;
+      const scope = object(data);
+      if (scope.tenantId !== tenantId || scope.branchId !== branchId || scope.dataScope !== 'business_management_reports') throw new Error('SellerTray AI response scope could not be verified.');
       const next = parseInsight(data);
       if (!next) throw new Error('SellerTray AI returned an unreadable response.');
       setResult(next);
@@ -66,7 +69,7 @@ export default function AiInsights({ tenantId }: { tenantId: string }) {
     <article className="panel ai-question-panel">
       <form onSubmit={(event) => void ask(event)} aria-busy={busy}>
         <div className="ai-question-head">
-          <div><h3 id="sellertray-ai-question-heading">What do you want to know?</h3><p id="sellertray-ai-question-help" className="muted">SellerTray answers from the selected business only.</p></div>
+          <div><h3 id="sellertray-ai-question-heading">What do you want to know?</h3><p id="sellertray-ai-question-help" className="muted">Selected service Branch: {branchName}. Analysis covers authorized Business-wide reports, including historical Branch activity.</p></div>
           <label className="select-field ai-period"><span>Analysis period</span><SellerTraySelect value={days} onChange={(event) => setDays(Number(event.target.value))} disabled={busy}>
             <option value={7}>Last 7 days</option>
             <option value={30}>Last 30 days</option>
@@ -89,10 +92,11 @@ export default function AiInsights({ tenantId }: { tenantId: string }) {
         <div className="ai-suggestions">
           {SUGGESTIONS.map((suggestion) => <button key={suggestion} type="button" className="ai-suggestion" onClick={() => chooseSuggestion(suggestion)} disabled={busy}>{suggestion}</button>)}
         </div>
+        {accessRestricted ? <div className="error-banner compact" role="alert">AI access is restricted for this Branch. Review Billing or select an available Branch. Existing reports remain available according to your permissions.</div> : null}
         {error ? <div className="error-banner compact" role="alert" aria-live="assertive">{error}</div> : null}
         <div className="ai-submit-row">
           <span className="muted">SellerTray AI can recommend what to review, but it cannot execute sales, stock, payment, purchasing or settings changes.</span>
-          <button className="primary-button" type="submit" disabled={busy || !question.trim()}>{busy ? 'Analysing' : 'Ask SellerTray'}</button>
+          <button className="primary-button" type="submit" disabled={busy || accessRestricted || !question.trim()}>{busy ? 'Analysing' : 'Ask SellerTray'}</button>
         </div>
       </form>
     </article>

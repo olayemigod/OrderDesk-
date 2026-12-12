@@ -13,6 +13,7 @@ import {
 import { checkoutPosPaymentAllocations } from '../data/posPaymentRepository';
 import { loadSellerTrayTaxQuote } from '../data/taxRepository';
 import { supabase } from '../lib/supabase';
+import { assertOfflineActor } from '../data/operationalAccessCache';
 
 const ACTIVE_REACHABILITY_INTERVAL_MS = 5_000;
 const PAYMENT_EPSILON = 0.005;
@@ -73,6 +74,10 @@ export function useOfflineSalesSync() {
   }, [actorUserId]);
 
   const replaySale = useCallback(async (sale: OfflinePosSale) => {
+    // Replays use the original Business, Branch, actor and command identity.
+    // The existing server draft/checkout commands revalidate current access;
+    // do not require a still-valid local lease for already captured money.
+    await assertOfflineActor(sale.actorUserId);
     let expectedTaxConfigurationId = sale.taxConfigurationId;
     let expectedTaxConfigurationRevision = sale.taxConfigurationRevision;
 
@@ -92,6 +97,7 @@ export function useOfflineSalesSync() {
       expectedTaxConfigurationRevision = currentTax.revision;
     }
 
+    await assertOfflineActor(sale.actorUserId);
     const orderId = await prepareGovernedPosDraft({
       tenantId: sale.tenantId,
       branchId: sale.branchId,
@@ -112,6 +118,7 @@ export function useOfflineSalesSync() {
       })),
     });
 
+    await assertOfflineActor(sale.actorUserId);
     if (sale.completionIntent === 'cash') {
       const result = await completePosSale(sale.tenantId, orderId, null);
       if (result.status !== 'completed' || result.paymentStatus !== 'paid') {

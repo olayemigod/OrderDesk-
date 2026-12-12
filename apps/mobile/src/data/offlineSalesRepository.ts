@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { assertCachedOperationalAccess } from './operationalAccessCache';
+import { isLikelyConnectivityError } from './connectivityError';
+export { isLikelyConnectivityError } from './connectivityError';
 
 import type { CommerceProduct, PosPaymentMethod, PosPaymentMethodType } from './commerceRepository';
 import { PosDraftRequestError } from './commerceRepository';
@@ -136,7 +138,7 @@ export async function queueOfflinePosSale(input: {
   const rows = await readOutbox();
   const existing = rows.find((row) => row.clientReference === input.clientReference);
   if (existing) return existing;
-  await assertCachedOperationalAccess(input.tenantId, input.actorUserId);
+  await assertCachedOperationalAccess(input.tenantId, input.branchId, input.actorUserId);
   if (rows.filter((row) => row.status !== 'synced').length >= MAX_OPEN_INTENTS) {
     throw new Error('Sync older offline sales before recording another one.');
   }
@@ -291,14 +293,6 @@ export async function loadCustomerCache(tenantId: string): Promise<OfflineCache<
 export async function saveTaxContextCache(tenantId: string, context: SellerTrayTaxContext): Promise<void> { await writeCache(`${TAX_KEY_PREFIX}${tenantId}`, context); }
 export async function loadTaxContextCache(tenantId: string): Promise<OfflineCache<SellerTrayTaxContext> | null> { return readCache(`${TAX_KEY_PREFIX}${tenantId}`); }
 
-export function isLikelyConnectivityError(error: unknown): boolean {
-  if (error instanceof PosDraftRequestError) return error.kind === 'network';
-  if (error instanceof TypeError) return true;
-  const message = error instanceof Error ? error.message : error && typeof error === 'object' && 'message' in error && typeof (error as { message?: unknown }).message === 'string' ? String((error as { message: string }).message) : String(error ?? '');
-  if (/network request failed|failed to fetch|fetch failed|networkerror|unknownhost|unable to resolve host|connection.*failed|failed to send a request to the edge function/i.test(message)) return true;
-  return false;
-}
-
 function shouldReserveCachedStock(sale: OfflinePosSale): boolean {
   if (sale.completionIntent === 'cash') return true;
   if (sale.completionIntent !== 'payment' || !sale.paymentPlan) return false;
@@ -335,7 +329,7 @@ function classifySyncFailure(error: unknown): { status: 'pending' | 'needs_revie
     return { status: 'failed', message: error.message || 'SellerTray could not sync this offline sale.' };
   }
   if (isLikelyConnectivityError(error)) return { status: 'pending', message: 'Waiting for a connection.' };
-  const message = error instanceof Error && error.message ? error.message : 'SellerTray could not sync this offline sale.';
+  const message = error instanceof Error && error.message ? error.message : error && typeof error === 'object' && 'message' in error && typeof error.message === 'string' ? error.message : 'SellerTray could not sync this offline sale.';
   if (/permission|access|stock|price|unit|uom|branch|shift|register|read-only|customer|override|tax|bank|card|terminal|payment|evidence|reference|verification/i.test(message)) return { status: 'needs_review', message };
   return { status: 'failed', message };
 }

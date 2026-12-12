@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(19);
+select extensions.plan(35);
 
 create temp table sellertray_whatsapp_branch_fixture (
   tenant_id uuid not null,
@@ -358,6 +358,102 @@ select extensions.ok(
   ),
   'explicit Staff assignment removes implicit default-Branch fallback'
 );
+
+-- Route has moved to Main; the first message must still resolve its original Branch.
+select extensions.ok((select x->>'branchId'=f.second_branch_id::text and x->>'accessMode'='full'
+  and x->>'runtimeCutoverActive'='false' from sellertray_whatsapp_branch_fixture f cross join lateral
+  (select public.get_sellertray_whatsapp_order_access_internal(f.tenant_id,f.customer_id,f.first_message_id) x) q),
+  'Preflight uses stored receiving Branch, not the current connection route');
+select extensions.throws_ok((select format('select public.get_sellertray_whatsapp_order_access_internal(%L,%L,%L)',tenant_id,gen_random_uuid(),first_message_id)
+ from sellertray_whatsapp_branch_fixture),'23503','Source message does not belong to this customer/business','Wrong customer cannot inspect message access');
+select extensions.ok(not has_function_privilege('authenticated','public.get_sellertray_whatsapp_order_access_internal(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.get_sellertray_whatsapp_order_access_internal(uuid,uuid,uuid)','EXECUTE')
+ and has_function_privilege('service_role','public.get_sellertray_whatsapp_order_access_internal(uuid,uuid,uuid)','EXECUTE'),
+ 'Message access lookup is service only');
+select extensions.ok((select public.sellertray_current_branch_commercial_access_internal(tenant_id,second_branch_id)
+ and not public.sellertray_current_branch_commercial_access_internal(tenant_id,gen_random_uuid())
+ from sellertray_whatsapp_branch_fixture),'Commercial Branch access cannot manufacture an unavailable Branch');
+-- Real delivery state transitions in the rollback fixture. The receiving
+-- route is Main, while the first order still belongs to the second Branch.
+select set_config('request.jwt.claim.sub',(select owner_user_id::text from sellertray_whatsapp_branch_fixture),true);
+select set_config('request.jwt.claim.role','service_role',true);
+insert into public.merchant_operational_policies(tenant_id,payment_gate)
+select tenant_id,'none' from sellertray_whatsapp_branch_fixture
+on conflict(tenant_id) do update set payment_gate='none';
+
+create temp table qa_wa_delivery_orders(label text primary key,order_id uuid not null,branch_id uuid not null);
+insert into qa_wa_delivery_orders
+select 'one',gen_random_uuid(),second_branch_id from sellertray_whatsapp_branch_fixture
+union all select 'two',gen_random_uuid(),default_branch_id from sellertray_whatsapp_branch_fixture;
+
+insert into public.orders(id,tenant_id,branch_id,customer_id,status,source,customer_note,parser_source,review_reasons,currency,total_amount)
+select q.order_id,f.tenant_id,q.branch_id,f.customer_id,'needs_review','manual','Synthetic delivery fixture','manual','{}'::text[],'NGN',2500
+from qa_wa_delivery_orders q cross join sellertray_whatsapp_branch_fixture f;
+insert into public.order_items(tenant_id,order_id,item_name,original_item_name,quantity,unit_price,match_source,match_confidence)
+select f.tenant_id,q.order_id,'Delivery test item','Delivery test item',1,2500,'manual',1
+from qa_wa_delivery_orders q cross join sellertray_whatsapp_branch_fixture f;
+
+update public.orders set status='accepted' where id in (select order_id from qa_wa_delivery_orders);
+update public.orders set status='processing' where id in (select order_id from qa_wa_delivery_orders);
+update public.orders set status='ready' where id in (select order_id from qa_wa_delivery_orders);
+select public.apply_sellertray_order_fulfillment(f.tenant_id,q.order_id,f.owner_user_id,'start_delivery','merchant_delivery',null,null,null)
+from qa_wa_delivery_orders q cross join sellertray_whatsapp_branch_fixture f;
+
+create temp table qa_wa_delivery_messages(label text primary key,message_id uuid not null);
+insert into qa_wa_delivery_messages select label,gen_random_uuid() from unnest(array['ambiguous','unknown','payment','success','restricted']) label;
+insert into public.inbound_messages(id,tenant_id,customer_id,provider_message_id,message_type,text_body,raw_payload,received_at)
+select m.message_id,f.tenant_id,f.customer_id,'wamid.delivery.'||m.message_id::text,'text','Received','{}'::jsonb,now()
+from qa_wa_delivery_messages m cross join sellertray_whatsapp_branch_fixture f;
+
+select extensions.is((select public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,null)->>'outcome'
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m where m.label='ambiguous'),
+ 'ambiguous','Unreferenced confirmation cannot pick one of two deliveries');
+select extensions.is((select public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,'WBT/999999999')->>'outcome'
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m where m.label='unknown'),
+ 'not_found','Unknown explicit reference cannot fall back to another delivery');
+update public.merchant_operational_policies set payment_gate='before_fulfillment'
+where tenant_id=(select tenant_id from sellertray_whatsapp_branch_fixture);
+select extensions.is((select public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,o.public_order_id)->>'outcome'
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m cross join qa_wa_delivery_orders q
+ join public.orders o on o.id=q.order_id where q.label='one' and m.label='payment'),
+ 'payment_required','Actual customer completion cannot bypass required payment');
+update public.merchant_operational_policies set payment_gate='none'
+where tenant_id=(select tenant_id from sellertray_whatsapp_branch_fixture);
+select extensions.is((select public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,o.public_order_id)->>'outcome'
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m cross join qa_wa_delivery_orders q
+ join public.orders o on o.id=q.order_id where q.label='one' and m.label='success'),
+ 'applied','Explicit reference completes exactly the authorized delivery');
+select extensions.ok((select o.status='completed' and o.fulfillment_status='delivered'
+ and o.fulfillment_confirmed_by='customer_whatsapp' and o.customer_confirmation_message_id=m.message_id
+ and o.branch_id=q.branch_id and o.payment_status='unpaid'
+ from qa_wa_delivery_orders q join public.orders o on o.id=q.order_id cross join qa_wa_delivery_messages m
+ where q.label='one' and m.label='success'),
+ 'Original fulfilling Branch, confirmation provenance and actual unpaid state are preserved');
+select extensions.ok((select (public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,o.public_order_id)->>'replayed')::boolean
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m cross join qa_wa_delivery_orders q
+ join public.orders o on o.id=q.order_id where q.label='one' and m.label='success'),
+ 'Same completed confirmation message replays rather than changing another delivery');
+select extensions.ok((select count(*)=1 from public.commercial_action_ledger l join qa_wa_delivery_messages m on m.message_id=l.source_inbound_message_id
+ where m.label='success' and l.action_type='delivery_confirmation' and l.action_status='applied'),
+ 'Applied delivery and single audit evidence survive replay');
+select extensions.is((select public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,null)->>'outcome'
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m where m.label='ambiguous'),
+ 'ambiguous','Previously ambiguous message cannot retarget the one remaining delivery on retry');
+
+update public.tenant_subscriptions s set status='suspended' from sellertray_whatsapp_branch_fixture f where s.tenant_id=f.tenant_id;
+select extensions.is((select public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,o.public_order_id)->>'outcome'
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m cross join qa_wa_delivery_orders q
+ join public.orders o on o.id=q.order_id where q.label='two' and m.label='restricted'),
+ 'access_restricted','Restricted Branch retains confirmation request without completing the remaining delivery');
+select extensions.ok((select x->>'accessMode'='read_only' and x->>'reasonCode'='business_access_restricted'
+ from sellertray_whatsapp_branch_fixture f cross join lateral
+ (select public.get_sellertray_whatsapp_order_access_internal(f.tenant_id,f.customer_id,f.second_message_id) x) q),
+ 'Restricted Business cannot create new WhatsApp orders');
+select extensions.throws_ok((select format('select public.create_sellertray_whatsapp_order_atomic(%L,%L,%L,null,1,%L,%L,%L::text[],%L,%L::jsonb)',
+ tenant_id,customer_id,second_message_id,'native_catalog','branch-routing-test','{}','NGN','[]') from sellertray_whatsapp_branch_fixture),
+ '42501','WhatsApp receiving Branch is restricted','Atomic native order independently rejects new order after subscription restriction');
+select extensions.is((select public.create_sellertray_whatsapp_order_atomic(tenant_id,customer_id,first_message_id,null,1,'fallback','branch-routing-test','{}','NGN','[]')
+ from sellertray_whatsapp_branch_fixture),(select whatsapp_order_id from sellertray_whatsapp_branch_fixture),'Existing exact message replay preserves original order after restriction');
 
 select * from extensions.finish();
 rollback;

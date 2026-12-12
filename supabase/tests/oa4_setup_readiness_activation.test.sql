@@ -176,8 +176,16 @@ select set_config('request.jwt.claim.sub',owner_user_id::text,true) from sellert
 select extensions.lives_ok($test$select public.save_sellertray_branch(tenant_id,null,'PREP','Prepared Branch',false,true) from sellertray_c1b_fixture$test$,'Owner can prepare an additional Branch without selling entitlement');
 select extensions.lives_ok($test$select public.save_sellertray_business_profile(tenant_id,'Prepared Business',null,null,null,null,'NGN','Africa/Lagos') from sellertray_c1b_fixture$test$,'Owner can finish Business profile in preparation mode');
 select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok((select x->>'unresolvedPurchaseCount'='1' and x->>'prerequisitesSatisfied'='false'
+ from (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(tenant_id,branch_id) x from sellertray_c1b_fixture) q),
+ 'Outstanding subscription/setup purchase must not be bypassed by complimentary access');
 select public.platform_admin_record_commercial_adjustment(f.admin_user_id,f.tenant_id,f.commercial_order_id,gen_random_uuid(),1200,'Approved full discount','{}') from sellertray_c1b_fixture f;
 select public.accept_sellertray_master_agreement(f.tenant_id,f.agreement_id,'OA4 Owner','{}',f.checkout_1_command,f.owner_user_id) from sellertray_c1b_fixture f;
+
+select extensions.ok((select x->>'masterAgreementAccepted'='true' and x->>'unresolvedPurchaseCount'='0'
+ and x->>'settledSetupEvidenceFound'='false' and x->>'prerequisitesSatisfied'='false'
+ from (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(tenant_id,branch_id) x from sellertray_c1b_fixture) q),
+ 'Agreement acceptance and governed zero balance do not substitute for actual setup evidence');
 
 update sellertray_c1b_fixture set area_id=public.platform_admin_upsert_setup_service_area(admin_user_id,tenant_id,null,'OA4','Lagos',true,'Test coverage');
 update sellertray_c1b_fixture set worker_id=public.platform_admin_upsert_setup_worker(admin_user_id,tenant_id,null,'OA4-W','Installer One',true,1,0,array[area_id],'Test installer');
@@ -392,6 +400,10 @@ select extensions.throws_ok($test$select public.platform_admin_transition_branch
 select extensions.lives_ok($test$select public.platform_admin_transition_branch_setup(admin_user_id,tenant_id,appointment_1_id,'completed',completion_command,'Setup complete',e) from sellertray_c1b_fixture,oa4_evidence$test$,'exact completion replay succeeds');
 select extensions.throws_ok($test$select public.platform_admin_transition_branch_setup(admin_user_id,tenant_id,appointment_1_id,'completed',completion_command,'Changed reason',e) from sellertray_c1b_fixture,oa4_evidence$test$,'23505',null,'changed replay facts are rejected');
 select extensions.is(public.get_sellertray_onboarding_state_core(tenant_id)#>>'{branchSetup,readyCount}','1','only exact completed Branch becomes ready') from sellertray_c1b_fixture;
+select extensions.ok((select x->>'settledSetupEvidenceFound'='true' and x->>'prerequisitesSatisfied'='true'
+ and x->>'grantAuthorized'='false' from (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(tenant_id,branch_id) x from sellertray_c1b_fixture) q),
+ 'Completed same-Branch setup with governed settlement and accepted agreement satisfies preliminary evidence only');
+
 select extensions.ok(exists(select 1 from jsonb_array_elements(public.get_sellertray_onboarding_state_core(tenant_id)->'blockers') b where b->>'branchId'=branch_2_id::text and b->>'message' like 'Lekki%Setup scheduled%'),'blocking Branch is named with appointment status') from sellertray_c1b_fixture;
 select extensions.is(public.get_sellertray_onboarding_state_core(tenant_id)#>>'{activation,entitlementState}','not_active','one ready Branch cannot activate a multi-Branch purchase') from sellertray_c1b_fixture;
 select extensions.ok(exists(select 1 from public.sellertray_commercial_setup_appointment_events a where a.command_id=completion_command and a.details->>'workerId'=worker_id::text and a.details->>'actorUserId'=admin_user_id::text and a.details->>'completedAt' is not null),'installer actor and server completion time are immutable evidence') from sellertray_c1b_fixture;
@@ -418,6 +430,238 @@ select extensions.is((public.get_sellertray_onboarding_state_core(tenant_id)#>>'
 select extensions.ok(not has_function_privilege('authenticated','public.platform_admin_retry_setup_activation(uuid,uuid,uuid,text)','execute'),'recovery has no direct client grant');
 select extensions.is((select count(*)::integer from public.sellertray_commercial_branch_setup_readiness r join sellertray_c1b_fixture f on f.tenant_id=r.tenant_id),2,'replay never duplicates Branch readiness');
 
+select extensions.ok((select x->>'prerequisitesSatisfied'='true'
+ and x->>'setupReadinessId'=(select r.id::text from public.sellertray_commercial_branch_setup_readiness r
+ where r.tenant_id=f.tenant_id and r.branch_id=f.branch_id)
+ and x->>'grantAuthorized'='false'
+ from sellertray_c1b_fixture f cross join lateral (select sellertray_private.assess_sellertray_complimentary_prerequisites_internal(f.tenant_id,f.branch_id) x) q),
+ 'Previously prepared Branch keeps exact readiness identity and no grant authorization');
+
+-- Synthetic complimentary lifecycle uses the real OA4 evidence above, not
+-- fabricated subscription payment or readiness. No runtime cutover.
+alter table sellertray_c1b_fixture add column comp_plan_id uuid default gen_random_uuid(), add column comp_version_id uuid default gen_random_uuid(),
+ add column comp_command uuid default gen_random_uuid(), add column comp_id uuid, add column comp_revoke uuid default gen_random_uuid();
+insert into public.sellertray_plan_profiles(id,code,default_display_name,status,sort_order,created_by_user_id)
+select comp_plan_id,'oa4_complimentary_fixture','OA4 Complimentary Fixture','active',918,admin_user_id from sellertray_c1b_fixture;
+insert into public.sellertray_plan_profile_versions(id,plan_profile_id,version,status,display_name,description,merchant_summary,allowed_billing_cycles,change_reason,created_by_user_id)
+select comp_version_id,comp_plan_id,1,'draft','OA4 Complimentary','Synthetic lifecycle plan','Synthetic lifecycle plan',array['monthly','yearly']::text[],'Prepare synthetic plan',admin_user_id from sellertray_c1b_fixture;
+update public.sellertray_plan_profile_versions v set status='published',effective_from=now(),published_at=now(),
+ published_by_user_id=f.admin_user_id,change_reason='Publish synthetic lifecycle plan'
+ from sellertray_c1b_fixture f where v.id=f.comp_version_id;
+insert into public.platform_admin_capability_grant_versions(grantee_user_id,capability_code,scope_kind,tenant_id,enabled,created_by_user_id,reason)
+select admin_user_id,c,'tenant',tenant_id,true,admin_user_id,'Synthetic complimentary lifecycle capability'
+from sellertray_c1b_fixture cross join (values ('admin.complimentary.grant'),('admin.complimentary.revoke')) a(c);
+select set_config('request.jwt.claim.role','authenticated',true);
+select set_config('request.jwt.claim.sub',admin_user_id::text,true),set_config('request.jwt.claims',jsonb_build_object('sub',admin_user_id,'role','authenticated','aal','aal2')::text,true) from sellertray_c1b_fixture;
+select extensions.ok(not has_function_privilege('authenticated','sellertray_private.grant_sellertray_complimentary_internal(uuid,uuid,uuid,text,text,text,uuid,integer)','EXECUTE')
+ and not has_function_privilege('service_role','sellertray_private.grant_sellertray_complimentary_internal(uuid,uuid,uuid,text,text,text,uuid,integer)','EXECUTE'),
+ 'Immediate complimentary grant remains owner-only pending transport and cutover acceptance');
+select extensions.throws_ok($test$select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30) from sellertray_c1b_fixture$test$,
+ '23514','Existing or suspended legacy Business access requires resolution','Existing legacy paid access cannot be superseded');
+select extensions.ok((select x->>'blockerCode'='legacy_access_review' and x->>'grantAuthorized'='false' and x->>'termValidationRequired'='true'
+ from sellertray_c1b_fixture f cross join lateral (select public.assess_sellertray_admin_complimentary_readiness_internal(f.admin_user_id,f.tenant_id,f.branch_id) x) q),
+ 'Admin assessment reports legacy access blocker, not authorization');
+select extensions.throws_ok($test$select public.assess_sellertray_admin_complimentary_readiness_internal(owner_user_id,tenant_id,branch_id) from sellertray_c1b_fixture$test$,
+ '42501','Scoped complimentary assessment capability required','Merchant cannot use Admin complimentary readiness');
+select extensions.throws_ok($test$select public.assess_sellertray_admin_complimentary_readiness_internal(admin_user_id,tenant_id,gen_random_uuid()) from sellertray_c1b_fixture$test$,
+ '42501','Scoped complimentary assessment capability required','Unrelated Branch cannot be inspected');
+select extensions.ok(not has_function_privilege('authenticated','public.assess_sellertray_admin_complimentary_readiness_internal(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.assess_sellertray_admin_complimentary_readiness_internal(uuid,uuid,uuid)','EXECUTE')
+ and has_function_privilege('service_role','public.assess_sellertray_admin_complimentary_readiness_internal(uuid,uuid,uuid)','EXECUTE'),
+ 'Readiness RPC is exposed solely to verified service transport');
+update public.tenant_subscriptions s set status='suspended' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
+select extensions.throws_ok($test$select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30) from sellertray_c1b_fixture$test$,
+ '23514','Existing or suspended legacy Business access requires resolution','Ambiguous suspended legacy access cannot be bypassed');
+update public.tenant_subscriptions s set status='past_due' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
+select extensions.ok((select x->>'serviceDeliveryReady'='true' and x->>'grantAuthorized'='false'
+ and x->>'runtimeCutoverActive'='false' and x->>'termValidationRequired'='true'
+ from sellertray_c1b_fixture f cross join lateral (select public.assess_sellertray_admin_complimentary_readiness_internal(f.admin_user_id,f.tenant_id,f.branch_id) x) q),
+ 'Prepared Branch readiness is advisory only');
+update sellertray_c1b_fixture f set comp_id=(sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30)->>'branchSubscriptionId')::uuid;
+select extensions.ok((select s.lifecycle_status='active' and s.entitlement_period_end-s.entitlement_period_start=interval '720 hours'
+ and s.settlement_qualified_at is null and s.fully_settled_at is null and s.commercial_order_id is null
+ and s.master_agreement_acceptance_id is not null and s.setup_readiness_id is not null
+ from public.sellertray_branch_subscriptions s join sellertray_c1b_fixture f on s.id=f.comp_id),
+ 'Atomic complimentary grant activates exact bounded term with genuine legal and setup evidence and no payment');
+select extensions.ok((select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30)->>'alreadyApplied'='true' from sellertray_c1b_fixture),
+ 'Exact grant replay creates no second term');
+select extensions.throws_ok($test$select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,31) from sellertray_c1b_fixture$test$,
+ '23505','Complimentary grant command is already used for different facts','Changed duration cannot reuse grant command');
+select extensions.ok((select count(*)=1 from public.platform_admin_audit a join sellertray_c1b_fixture f on a.tenant_id=f.tenant_id
+ where a.action='complimentary_access_activated' and a.detail->>'branchSubscriptionId'=f.comp_id::text),
+ 'Grant replay preserves single immutable activation audit');
+select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok((select x->>'accessMode'='full' and x->>'complimentary'='true' and x->>'runtimeCutoverActive'='false'
+ and x->'nextRenewalAt'='null'::jsonb and not public.orderdesk_subscription_can_write(f.tenant_id)
+ from sellertray_c1b_fixture f cross join lateral (select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,now()) x) q),
+ 'Canonical target resolves complimentary entitlement without changing current Business access');
+
+select extensions.ok((select x->>'complimentaryEntitledBranchCount'='1'
+ and x->>'nonComplimentaryEntitledBranchCount'='0' and x->>'entitledBranchCount'='1'
+ and x->'nearestRenewalAt'='null'::jsonb
+ from sellertray_c1b_fixture f cross join lateral
+ (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,now()) x) q),
+ 'Business summary counts complimentary coverage separately without inventing a paid renewal');
+select extensions.ok((select exists(select 1 from jsonb_array_elements(x->'items') b
+ where b->>'branchId'=f.branch_id::text and b->>'complimentary'='true'
+ and b->>'provenanceKind'='complimentary' and b->>'settlementQualified'='false'
+ and b->>'currentAvailable'='false' and b->>'accessMode'='full')
+ from sellertray_c1b_fixture f cross join lateral
+ (select public.list_sellertray_admin_branch_access_internal(f.admin_user_id,f.tenant_id,null,50) x) q),
+ 'Scoped Admin inspection distinguishes complimentary target from paid settlement and current availability');
+
+select extensions.ok((select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,s.entitlement_period_end)->>'effectiveStatus'='expired'
+ and public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,s.entitlement_period_end)->>'accessMode'='read_only'
+ from sellertray_c1b_fixture f join public.sellertray_branch_subscriptions s on s.id=f.comp_id),
+ 'Access expires automatically at exact term end without scheduler reliance');
+-- Rollback-only historical snapshots. The grant API intentionally cannot
+-- backdate a term. Keep all constraints and audit triggers enabled.
+select extensions.ok(not exists(
+ select 1 from (values ('anon'),('authenticated'),('service_role')) roles(name)
+ where has_function_privilege(name,'sellertray_private.expire_due_sellertray_complimentary_internal(uuid,integer)','EXECUTE')),
+ 'No client or service role can run the private expiry worker');
+select extensions.throws_ok($test$select sellertray_private.expire_due_sellertray_complimentary_internal(null,1)$test$,
+ '22023',null,'Expiry cannot run across all Businesses');
+select extensions.throws_ok($test$select sellertray_private.expire_due_sellertray_complimentary_internal(gen_random_uuid(),101)$test$,
+ '22023',null,'Expiry batch is bounded');
+
+create temp table comp_history as
+ select gen_random_uuid() as id, s.tenant_id, s.id as source_id,
+   now()-n*interval '24 hours' as starts_at, now()-(n-1)*interval '24 hours' as ends_at
+ from public.sellertray_branch_subscriptions s join sellertray_c1b_fixture f on f.comp_id=s.id
+ cross join generate_series(1,2) g(n);
+
+insert into public.sellertray_branch_subscriptions(
+ id,tenant_id,branch_id,plan_profile_version_id,billing_cycle,committed_at,
+ setup_required,setup_readiness_id,required_master_agreement_version_id,master_agreement_acceptance_id,
+ provenance_kind,provenance,creation_command_id,created_actor_kind,created_by_user_id,
+ complimentary_requested_start,complimentary_requested_end)
+select h.id,s.tenant_id,s.branch_id,s.plan_profile_version_id,s.billing_cycle,h.starts_at,
+ s.setup_required,s.setup_readiness_id,s.required_master_agreement_version_id,s.master_agreement_acceptance_id,
+ s.provenance_kind,s.provenance,gen_random_uuid(),s.created_actor_kind,s.created_by_user_id,h.starts_at,h.ends_at
+from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.source_id;
+
+insert into public.sellertray_branch_subscription_events(
+ tenant_id,branch_subscription_id,branch_id,command_id,event_type,effective_at,actor_kind,actor_user_id,reason)
+select s.tenant_id,s.id,s.branch_id,s.creation_command_id,'created',h.starts_at,'platform_admin',
+ s.created_by_user_id,'Historical synthetic commitment'
+from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.id;
+
+update public.sellertray_branch_subscriptions s set lifecycle_status='active',
+ activated_at=h.starts_at,entitlement_period_start=h.starts_at,
+ entitlement_period_end=h.ends_at,expected_full_term_end=h.ends_at
+from comp_history h where s.id=h.id;
+insert into public.sellertray_branch_subscription_events(
+ tenant_id,branch_subscription_id,branch_id,command_id,event_type,effective_at,actor_kind,actor_user_id,reason,details)
+select s.tenant_id,s.id,s.branch_id,gen_random_uuid(),'activated',h.starts_at,'platform_admin',
+ s.created_by_user_id,'Historical synthetic activation',
+ jsonb_build_object('targetStatus','active','entitlementPeriodEnd',h.ends_at)
+from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.id;
+
+select extensions.ok((select bool_and(public.sellertray_branch_subscription_effective_status(id,ends_at)='expired')
+ from comp_history),'Both deadlines restrict access before any expiry event is posted');
+select extensions.ok(sellertray_private.expire_due_sellertray_complimentary_internal(gen_random_uuid())->>'expiredCount'='0',
+ 'Unrelated Business cannot consume pending expiry work');
+select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id,1)
+ = '{"expiredCount":1,"skippedCount":0,"runtimeCutoverActive":false}'::jsonb from sellertray_c1b_fixture),
+ 'Batch of one posts only one overdue event without cutover');
+select extensions.ok((select bool_and(s.lifecycle_status=case when h.ends_at<now() then 'expired' else 'active' end)
+ from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.id),
+ 'Oldest deadline is processed first');
+select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id)->>'expiredCount'='1'
+ from sellertray_c1b_fixture),'Term ending exactly at transaction time is due');
+select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id)->>'expiredCount'='0'
+ from sellertray_c1b_fixture),'Repeated scan is a no-op');
+select extensions.ok((select count(*)=2 and count(distinct e.branch_subscription_id)=2
+ and bool_and(e.actor_kind='system' and e.actor_user_id is null and e.effective_at=h.ends_at
+ and e.details->>'previousStatus'='active' and e.details->>'targetStatus'='expired'
+ and e.command_id=md5('sellertray-complimentary-expire|'||h.tenant_id::text||'|'||h.id::text)::uuid)
+ from comp_history h join public.sellertray_branch_subscription_events e on e.branch_subscription_id=h.id
+ where e.event_type='expired'),'Exactly one system event per term retains its original deadline and command');
+select extensions.ok((select bool_and(public.sellertray_branch_subscription_effective_status(id,ends_at-interval '1 microsecond')='active'
+ and public.sellertray_branch_subscription_effective_status(id,ends_at)='expired') from comp_history),
+ 'Delayed posting preserves historical entitlement up to the exclusive boundary');
+select extensions.ok((select s.lifecycle_status='active' from sellertray_c1b_fixture f
+ join public.sellertray_branch_subscriptions s on s.id=f.comp_id),'Current complimentary term remains active');
+
+select extensions.throws_ok($test$select public.transition_sellertray_branch_subscription(tenant_id,comp_id,'expired',now(),null,null,gen_random_uuid(),'Synthetic premature expiry','system',null) from sellertray_c1b_fixture$test$,
+ '23514','Complimentary expiry must occur at its governed boundary','System cannot expire complimentary term early');
+select set_config('request.jwt.claim.role','authenticated',true);
+select extensions.ok((select sellertray_private.cancel_sellertray_pending_complimentary_internal(tenant_id,comp_id,comp_revoke,'Synthetic active revocation')->>'status'='cancelled' from sellertray_c1b_fixture),
+ 'Scoped MFA revocation uses the canonical cancellation transition for active terms');
+select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_id,statement_timestamp())->>'accessMode'='read_only' from sellertray_c1b_fixture),
+ 'Revoked complimentary access immediately resolves read-only');
+
+select extensions.ok((select x->>'complimentaryEntitledBranchCount'='0' and x->>'entitledBranchCount'='0'
+ from sellertray_c1b_fixture f cross join lateral
+ (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,statement_timestamp()) x) q),
+ 'Revoked complimentary term no longer counts as entitled');
+select extensions.ok((select count(*)=1 from public.sellertray_branch_subscription_events e
+ join sellertray_c1b_fixture f on e.branch_subscription_id=f.comp_id
+ where e.event_type='cancelled' and e.effective_at>(select s.activated_at from public.sellertray_branch_subscriptions s where s.id=f.comp_id)),
+ 'Revocation is strictly later than activation without weakening chronological guard');
+
+select extensions.ok((select count(*)=3 from public.sellertray_branch_subscription_events e join sellertray_c1b_fixture f on e.branch_subscription_id=f.comp_id),
+ 'Grant and revoke preserve exact created activated and cancelled history');
+select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id)->>'expiredCount'='0'
+ from sellertray_c1b_fixture),'Revoked term is not processed by expiry');
+-- Test classifier inputs in memory only. Never insert a paid subscription,
+-- payment, order or settlement to simulate the separately staged authority.
+create temp table conversion_cases as
+with inputs as (
+ select c as old_term, jsonb_populate_record(null::public.sellertray_branch_subscriptions,
+   jsonb_build_object('tenant_id',c.tenant_id,'branch_id',c.branch_id,'supersedes_branch_subscription_id',c.id,
+     'provenance_kind','commercial_order','committed_at',h.ends_at,'activated_at',h.ends_at,
+     'settlement_qualified_at',h.ends_at,'fully_settled_at',now(),
+     'commercial_order_id',gen_random_uuid(),'commercial_order_line_id',gen_random_uuid(),
+     'installment_obligation_id',gen_random_uuid(),'billing_cycle',c.billing_cycle,
+     'plan_profile_version_id',c.plan_profile_version_id)) as paid
+ from comp_history h join public.sellertray_branch_subscriptions c on c.id=h.id where h.ends_at<now()
+)
+select old_term,paid,jsonb_build_object('tenantId',(paid).tenant_id,'branchId',(paid).branch_id,
+ 'commercialOrderId',(paid).commercial_order_id,'commercialOrderLineId',(paid).commercial_order_line_id,
+ 'installmentObligationId',(paid).installment_obligation_id,'planProfileVersionId',(paid).plan_profile_version_id,
+ 'billingCycle',(paid).billing_cycle,'obligationScope','branch_subscription','currency','NGN',
+ 'grossAmount',1200,'netAmountDue',1200,'totalConfirmedPaymentAmount',1200,
+ 'settlementStatus','settled','outstandingAmount',0) as evidence from inputs;
+
+select extensions.ok((select sellertray_private.complimentary_conversion_at(old_term,paid,1000,'NGN',evidence,now())=now()
+ from conversion_cases),'Conversion dates from the later of full settlement and activation');
+select extensions.ok((select bool_and(sellertray_private.complimentary_conversion_at(
+ old_term,paid,1000,'NGN',evidence||patch,now()) is null)
+ from conversion_cases cross join (values
+ ('{"totalConfirmedPaymentAmount":0,"netAmountDue":0}'::jsonb),
+ ('{"totalConfirmedPaymentAmount":200,"netAmountDue":200}'::jsonb),
+ ('{"outstandingAmount":1}'::jsonb),('{"settlementStatus":"partially_settled"}'::jsonb),
+ ('{"currency":"USD"}'::jsonb),('{"obligationScope":"business"}'::jsonb),
+ (jsonb_build_object('branchId',gen_random_uuid())),(jsonb_build_object('tenantId',gen_random_uuid())),
+ (jsonb_build_object('installmentObligationId',gen_random_uuid())),
+ (jsonb_build_object('commercialOrderLineId',gen_random_uuid()))) changes(patch)),
+ 'Setup-only, discounted-to-zero, partial and unrelated payments cannot establish conversion');
+select extensions.ok((select bool_and(sellertray_private.complimentary_conversion_at(
+ old_term,jsonb_populate_record(paid,patch),1000,'NGN',evidence,now()) is null)
+ from conversion_cases cross join (values
+ ('{"provenance_kind":"legacy_compatibility"}'::jsonb),
+ ('{"supersedes_branch_subscription_id":null}'::jsonb),
+ ('{"activated_at":null}'::jsonb),('{"fully_settled_at":null}'::jsonb),
+ (jsonb_build_object('fully_settled_at',now()+interval '1 day'))) changes(patch)),
+ 'Legacy coverage, unlinked terms, pending activation and future settlement are excluded');
+select extensions.ok((select exists(select 1 from jsonb_array_elements(
+ public.list_sellertray_admin_branch_access_internal(f.admin_user_id,f.tenant_id,null,50)->'items') b
+ where b->>'branchId'=f.branch_id::text and b#>>'{firstPaidConversion,status}'=
+ case when to_regprocedure('public.get_sellertray_commercial_obligation_settlement_state(uuid,uuid)') is null
+ then 'unavailable' else 'unverified' end and b#>'{firstPaidConversion,convertedAt}'='null'::jsonb)
+ from sellertray_c1b_fixture f),'Admin never sees the existing Business setup payment as a paid Branch conversion');
+select extensions.ok(not exists(select 1 from (values ('authenticated'),('anon'),('service_role')) roles(name)
+ where has_function_privilege(name,'sellertray_private.first_complimentary_conversion(uuid,uuid)','execute')),
+ 'Direct conversion inspection is unavailable outside the governed Admin projection');
+
+-- Restore only the disposable fixture's legacy state for prior OA4 support tests.
+update public.tenant_subscriptions s set status='active' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
+select set_config('request.jwt.claim.sub',owner_user_id::text,true) from sellertray_c1b_fixture;
+select set_config('request.jwt.claims','{}',true);
+
 create temp table oa4_support(id uuid default gen_random_uuid()); insert into oa4_support default values;
 insert into auth.users(id,email) select id,'oa4-support@example.com' from oa4_support;
 insert into public.platform_admins(user_id,role) select id,'support' from oa4_support;
@@ -426,4 +670,8 @@ insert into public.platform_admin_capability_grant_versions(grantee_user_id,capa
 select s.id,'admin.branch_setup.manage','tenant',f.tenant_id,true,f.admin_user_id,'Scoped setup recovery delegation' from sellertray_c1b_fixture f,oa4_support s;
 select extensions.lives_ok($test$select public.platform_admin_retry_setup_activation(s.id,f.tenant_id,f.installment_obligation_id,'Scoped support recovery') from sellertray_c1b_fixture f,oa4_support s$test$,'Support with explicit scoped setup capability can recover');
 select extensions.throws_ok($test$select public.platform_admin_retry_setup_activation(s.id,gen_random_uuid(),f.installment_obligation_id,'Wrong Business recovery') from sellertray_c1b_fixture f,oa4_support s$test$,'42501',null,'scoped setup capability cannot recover a different Business');
+
+select extensions.ok((select public.sellertray_branch_requires_commercial_setup(
+ tenant_id,branch_id,null) from sellertray_c1b_fixture),
+ 'A full discount without a confirmed payment does not establish paid setup history');
 select * from extensions.finish(); rollback;

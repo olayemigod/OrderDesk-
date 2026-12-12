@@ -163,6 +163,17 @@ async function findOrder(tenantId: string, customerIds: string[], orderRef: stri
   return rows[0] || null;
 }
 
+async function paymentAvailable(input: HandlerInput, order: OrderRow, eventKey: 'payment_options' | 'payment_instructions'): Promise<boolean> {
+  const allowed = await rpc<boolean>('sellertray_whatsapp_order_payment_available_internal', {
+    p_tenant_id: input.tenantId, p_order_id: order.id,
+  });
+  if (allowed === true) return true;
+  await queueReply(input, order, eventKey,
+    'New payment instructions are currently unavailable for this order. Please contact ' + input.businessName +
+    '. If you have already paid, you can still report your payment or request its status.');
+  return false;
+}
+
 async function sendOptions(input: HandlerInput, order: OrderRow): Promise<void> {
   const financial = await financialSnapshot(input.tenantId, order.id);
   if (!financial.invoice) {
@@ -183,6 +194,7 @@ async function sendOptions(input: HandlerInput, order: OrderRow): Promise<void> 
     return;
   }
 
+  if (!await paymentAvailable(input, order, 'payment_options')) return;
   const methods = await loadMethods(input.tenantId, order.branch_id);
   if (methods.length === 0) {
     await queueReply(input, order, 'payment_options',
@@ -219,6 +231,7 @@ async function selectMethod(input: HandlerInput, order: OrderRow, token: string)
     return;
   }
 
+  if (!await paymentAvailable(input, order, 'payment_instructions')) return;
   const methods = await loadMethods(input.tenantId, order.branch_id);
   const method = resolveMethod(methods, token);
   if (!method) {
@@ -290,6 +303,10 @@ async function selectMethod(input: HandlerInput, order: OrderRow, token: string)
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Gateway checkout initialization failed';
+    if (message === 'WhatsApp order Branch payment access is restricted') {
+      await queueReply(input, order, 'payment_instructions', 'New checkout is currently unavailable. Please contact ' + input.businessName + '. Existing payment claims and status remain available.');
+      return;
+    }
     try {
       await rpc('transition_sellertray_order_payment', {
         p_payment_id: paymentId,
