@@ -50,6 +50,21 @@ Deno.serve(async (request) => {
       return json({ error: 'Unable to load Branch access' }, 400);
     }
   }
+  if (body.action === 'complimentary_readiness') {
+    const tenantId = cleanUuid(body.tenantId);
+    const branchId = cleanUuid(body.branchId);
+    if (!tenantId || !branchId) return json({ error: 'Choose a Business and Branch' }, 400);
+    try {
+      const assessment = await rpc<JsonRecord>('assess_sellertray_admin_complimentary_readiness_internal', {
+        p_actor_user_id: identity.userId, p_tenant_id: tenantId, p_branch_id: branchId,
+      });
+      return json({ ok: true, assessment });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message === 'Scoped complimentary assessment capability required') return json({ error: message }, 403);
+      return json({ error: 'Unable to check complimentary readiness' }, 400);
+    }
+  }
   // Existing verified identity and AAL2 gate above applies to both recovery actions.
   if (body.action === 'recovery_status' || body.action === 'review_recovery') {
     const tenantId = cleanUuid(body.tenantId);

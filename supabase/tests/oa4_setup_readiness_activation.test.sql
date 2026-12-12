@@ -458,10 +458,25 @@ select extensions.ok(not has_function_privilege('authenticated','sellertray_priv
  'Immediate complimentary grant remains owner-only pending transport and cutover acceptance');
 select extensions.throws_ok($test$select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30) from sellertray_c1b_fixture$test$,
  '23514','Existing or suspended legacy Business access requires resolution','Existing legacy paid access cannot be superseded');
+select extensions.ok((select x->>'blockerCode'='legacy_access_review' and x->>'grantAuthorized'='false' and x->>'termValidationRequired'='true'
+ from sellertray_c1b_fixture f cross join lateral (select public.assess_sellertray_admin_complimentary_readiness_internal(f.admin_user_id,f.tenant_id,f.branch_id) x) q),
+ 'Admin assessment reports legacy access blocker, not authorization');
+select extensions.throws_ok($test$select public.assess_sellertray_admin_complimentary_readiness_internal(owner_user_id,tenant_id,branch_id) from sellertray_c1b_fixture$test$,
+ '42501','Scoped complimentary assessment capability required','Merchant cannot use Admin complimentary readiness');
+select extensions.throws_ok($test$select public.assess_sellertray_admin_complimentary_readiness_internal(admin_user_id,tenant_id,gen_random_uuid()) from sellertray_c1b_fixture$test$,
+ '42501','Scoped complimentary assessment capability required','Unrelated Branch cannot be inspected');
+select extensions.ok(not has_function_privilege('authenticated','public.assess_sellertray_admin_complimentary_readiness_internal(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.assess_sellertray_admin_complimentary_readiness_internal(uuid,uuid,uuid)','EXECUTE')
+ and has_function_privilege('service_role','public.assess_sellertray_admin_complimentary_readiness_internal(uuid,uuid,uuid)','EXECUTE'),
+ 'Readiness RPC is exposed solely to verified service transport');
 update public.tenant_subscriptions s set status='suspended' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
 select extensions.throws_ok($test$select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30) from sellertray_c1b_fixture$test$,
  '23514','Existing or suspended legacy Business access requires resolution','Ambiguous suspended legacy access cannot be bypassed');
 update public.tenant_subscriptions s set status='past_due' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
+select extensions.ok((select x->>'serviceDeliveryReady'='true' and x->>'grantAuthorized'='false'
+ and x->>'runtimeCutoverActive'='false' and x->>'termValidationRequired'='true'
+ from sellertray_c1b_fixture f cross join lateral (select public.assess_sellertray_admin_complimentary_readiness_internal(f.admin_user_id,f.tenant_id,f.branch_id) x) q),
+ 'Prepared Branch readiness is advisory only');
 update sellertray_c1b_fixture f set comp_id=(sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30)->>'branchSubscriptionId')::uuid;
 select extensions.ok((select s.lifecycle_status='active' and s.entitlement_period_end-s.entitlement_period_start=interval '720 hours'
  and s.settlement_qualified_at is null and s.fully_settled_at is null and s.commercial_order_id is null

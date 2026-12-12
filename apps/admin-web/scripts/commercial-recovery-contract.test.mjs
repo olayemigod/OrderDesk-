@@ -38,3 +38,13 @@ test('provider verification delegates both preflight and persistence authorizati
  assert.ok(route.includes('p_request_id: requestId')&&route.includes("reservation.state === 'completed'"));
  assert.ok(!route.includes("rpc<boolean>('platform_admin_has_capability'"));
 });
+
+test('Complimentary readiness is read-only, scoped and explicitly distinguished from grant authorization',()=>{
+ const access=read('../src/AdminBranchAccess.tsx');
+ assert.ok(edge.indexOf("identity.aal !== 'aal2'")<edge.indexOf("body.action === 'complimentary_readiness'"));
+ assert.ok(edge.includes("rpc<JsonRecord>('assess_sellertray_admin_complimentary_readiness_internal'"));
+ assert.ok(access.includes("x.tenantId!==tenantId||x.branchId!==branchId||x.grantAuthorized!==false"));
+ assert.ok(access.includes("row.complimentaryAssessmentAvailable?<ComplimentaryReadiness"));
+ assert.ok(access.includes('Plan, duration and overlapping terms still require validation. No access granted.'));
+ assert.ok(!edge.includes("rpc<JsonRecord>('grant_sellertray_complimentary_internal'"));
+});
