@@ -393,7 +393,7 @@ where m.code='bank_transfer';
 
 -- Exercise the actual appointment writer in a nested rollback so both
 -- event orders can reuse the same signed setup-bearing purchase.
-create function pg_temp.c2_setup_proof(pay_first boolean) returns boolean language plpgsql as $proof$
+create function pg_temp.c2_setup_proof(pay_first boolean, late_acceptance boolean default false) returns boolean language plpgsql as $proof$
 declare
  f c2_legal_proof_fixture%rowtype;
  area uuid;
@@ -413,6 +413,10 @@ begin
  purchase:=(f.order_result->>'commercialOrderId')::uuid;
  obligation:=(f.order_result->'subjects'->0->>'installmentObligationId')::uuid;
  begin
+   if not late_acceptance then
+     perform public.accept_sellertray_master_agreement(f.tenant_id,f.later_master_id,'Business Owner',
+       jsonb_build_object('authority_confirmed',true,'channel','merchant_web'),gen_random_uuid(),f.owner_id);
+   end if;
    select v.id into strict method from public.sellertray_commercial_payment_method_versions v
    join public.sellertray_commercial_payment_methods m on m.id=v.payment_method_id
    where m.code='bank_transfer' and v.created_by_user_id=f.admin_id order by v.created_at desc,v.id desc limit 1;
@@ -448,19 +452,21 @@ begin
        from public.sellertray_branch_subscriptions s where s.installment_obligation_id=obligation;
      end if;
    end loop;
+   if late_acceptance then
+     seen:=seen and (select count(*)=2 and bool_and(outcome='agreement_required')
+       from sellertray_private.branch_settlement_receipts where obligation_id=obligation)
+       and exists(select from public.sellertray_branch_subscriptions where installment_obligation_id=obligation and lifecycle_status='pending');
+     perform public.accept_sellertray_master_agreement(f.tenant_id,f.later_master_id,'Business Owner',
+       jsonb_build_object('authority_confirmed',true,'channel','merchant_web'),gen_random_uuid(),f.owner_id);
+     seen:=seen and public.platform_admin_retry_setup_activation(f.admin_id,f.tenant_id,obligation,
+       'Recheck after current agreement acceptance')->>'outcome'='transitioned';
+   end if;
    seen:=seen and completion->'reconciliation' @> jsonb_build_object('obligationId',obligation,'branchId',f.branch_id)
      and exists(select from public.sellertray_branch_subscriptions s where s.installment_obligation_id=obligation
        and s.lifecycle_status='active' and s.setup_readiness_id=(completion->>'readinessId')::uuid)
-     and (select count(*)=2 and count(*) filter(where outcome='transitioned')=1
+     and (select count(*)=2 and count(*) filter(where outcome='transitioned')=case when late_acceptance then 0 else 1 end
           from sellertray_private.branch_settlement_receipts where obligation_id=obligation)
      and f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id);
-   if seen is not true then
-     raise warning 'Setup proof pay_first=%, completion=%, status=%, receipts=%, legacy_same=%',
-       pay_first,completion,(select lifecycle_status from public.sellertray_branch_subscriptions where installment_obligation_id=obligation),
-       (select jsonb_agg(jsonb_build_array(outcome,failure_code)) from sellertray_private.branch_settlement_receipts where obligation_id=obligation),
-       f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id);
-     perform sellertray_private.reconcile_paid_branch_internal(f.tenant_id,obligation);
-   end if;
    raise exception 'Rollback setup alternative' using errcode='ZX904';
  exception when sqlstate 'ZX904' then return seen;
  end;
@@ -468,6 +474,8 @@ end;
 $proof$;
 select extensions.ok(pg_temp.c2_setup_proof(true),'Payment before completed setup activates only the signed Branch once');
 select extensions.ok(pg_temp.c2_setup_proof(false),'Completed setup before delayed payment waits for settlement then activates once');
+
+select extensions.ok(pg_temp.c2_setup_proof(true,true),'Payment and readiness preserve the agreement gate until acceptance and scoped recovery');
 
 -- Isolate the charge-waiver predicate using governed-shaped immutable
 -- readiness/payment facts. Full OA4 tests separately cover the authorised
