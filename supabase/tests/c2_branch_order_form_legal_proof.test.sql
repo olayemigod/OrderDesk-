@@ -1308,7 +1308,7 @@ select extensions.ok(proof @> '{"isolated":true,"receipt":true,"replay":{"activa
 -- have activated. Use different pricing and an independent Order Form.
 create temp table later as select x.tenant_id,gen_random_uuid() branch_id,gen_random_uuid() profile,
  gen_random_uuid() version_id,null::uuid purchase,null::uuid form_id,null::uuid package_id,
- a.activated_at+interval '6 months' launch,to_jsonb(a) first_term,
+ a.activated_at+interval '6 months' launch,to_jsonb(a.*) first_term,
  (select count(*) from public.sellertray_master_agreement_acceptances where tenant_id=x.tenant_id) acceptances
  from expansion x join expansion_terms a on a.branch_id=x.a;
 insert into public.branches(id,tenant_id,code,name,is_default,is_active)

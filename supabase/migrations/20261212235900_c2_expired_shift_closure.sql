@@ -22,7 +22,7 @@ begin
     perform 1 from public.tenant_subscriptions sub
     join public.sellertray_cash_shifts sh on sh.tenant_id=sub.tenant_id and sh.id=p_shift_id
     where sub.tenant_id=p_tenant_id and sh.status in ('open','closed','reviewed')
-      and public.sellertray_user_can_read_branch(p_tenant_id,sh.branch_id,p_actor_user_id)
+      and public.sellertray_user_can_operate_branch(p_tenant_id,sh.branch_id,p_actor_user_id)
       and (
         (sub.status='trial' and sh.opened_at<=sub.trial_ends_at and sub.trial_ends_at<=now())
         or (sub.status='grace' and sh.opened_at<=sub.grace_ends_at and sub.grace_ends_at<=now())
