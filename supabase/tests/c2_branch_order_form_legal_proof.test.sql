@@ -374,6 +374,94 @@ select extensions.is(
  '[]'::jsonb,
  'Legacy Admin billing reader ignores a native Branch installment obligation');
 
+-- Configure a versioned ProcessEdge payment method in the rollback-only
+-- fixture, then select and confirm payment through the native governed RPCs.
+insert into public.sellertray_commercial_payment_method_versions(
+ payment_method_id,version,display_name,method_type,confirmation_mode,
+ configuration,effective_from,change_reason,created_by_user_id,command_id
+)
+select m.id,coalesce((
+  select max(v.version)+1
+  from public.sellertray_commercial_payment_method_versions v
+  where v.payment_method_id=m.id
+ ),1),'C2 Branch bank transfer','bank_transfer','manual_confirmation',
+ '{}'::jsonb,now()-interval '1 day',
+ 'C2 completed-setup settlement regression',f.admin_id,gen_random_uuid()
+from public.sellertray_commercial_payment_methods m
+cross join c2_legal_proof_fixture f
+where m.code='bank_transfer';
+
+-- Exercise the actual appointment writer in a nested rollback so both
+-- event orders can reuse the same signed setup-bearing purchase.
+create function pg_temp.c2_setup_proof(pay_first boolean) returns boolean language plpgsql as $proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ area uuid;
+ worker uuid;
+ appt uuid;
+ reg uuid;
+ printer uuid;
+ method uuid;
+ obligation uuid;
+ purchase uuid;
+ cmd uuid:=gen_random_uuid();
+ evidence jsonb:='{"schemaVersion":1,"checklist":{"branchConfigured":true,"merchantWalkthrough":true},"equipment":[{"kind":"bluetooth_printer","provisioning":"supplied","identifier":"BT-123456","pairingTestResult":"passed","testReceiptPrinted":true,"handoverCondition":"New and undamaged"}],"receivedBy":"Merchant Owner","acknowledgement":"Signed handover receipt H123"}';
+ completion jsonb;
+ seen boolean;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ purchase:=(f.order_result->>'commercialOrderId')::uuid;
+ obligation:=(f.order_result->'subjects'->0->>'installmentObligationId')::uuid;
+ begin
+   select v.id into strict method from public.sellertray_commercial_payment_method_versions v
+   join public.sellertray_commercial_payment_methods m on m.id=v.payment_method_id
+   where m.code='bank_transfer' and v.created_by_user_id=f.admin_id order by v.created_at desc,v.id desc limit 1;
+   perform public.select_sellertray_commercial_payment_method(f.tenant_id,obligation,method,gen_random_uuid(),f.admin_id);
+   area:=public.platform_admin_upsert_setup_service_area(f.admin_id,f.tenant_id,null,'C2TEST','Lagos',true,'Test coverage');
+   worker:=public.platform_admin_upsert_setup_worker(f.admin_id,f.tenant_id,null,'C2-W','Installer One',true,1,0,array[area],'Test installer');
+   perform public.platform_admin_assign_branch_setup_service_area(f.admin_id,f.tenant_id,f.branch_id,area,'Assign coverage');
+   appt:=public.platform_admin_schedule_branch_setup(f.admin_id,f.tenant_id,purchase,f.branch_id,worker,area,
+      now()+interval '1 day',now()+interval '1 day 1 hour',null,null,gen_random_uuid(),'Schedule Branch setup');
+   insert into public.sellertray_registers(tenant_id,branch_id,code,name,is_default,is_active)
+   values(f.tenant_id,f.branch_id,'C2MAIN','C2 main register',false,true) returning id into reg;
+   insert into public.sellertray_printers(tenant_id,branch_id,register_id,display_name,transport,hardware_identifier,
+     paper_width_mm,is_default,is_active,created_by_user_id)
+   values(f.tenant_id,f.branch_id,reg,'C2 printer','bluetooth','BT-123456',58,true,true,f.owner_id) returning id into printer;
+   insert into public.sellertray_print_jobs(tenant_id,branch_id,register_id,printer_id,job_type,
+     request_key,status,transport,printer_name,hardware_identifier,paper_width_mm,
+     content_snapshot,requested_by_user_id,requested_at,started_at,completed_at)
+   values(f.tenant_id,f.branch_id,reg,printer,'test','c2-proof-'||printer,'printed','bluetooth','C2 printer','BT-123456',
+     58,'{"formatVersion":1,"documentType":"test","title":"C2 receipt test"}',f.owner_id,now(),now(),now());
+   evidence:=evidence||'{"earlyCompletionApproval":{"reason":"Merchant requested and approved early handover"}}'::jsonb;
+   for step in 1..2 loop
+     if (step=1)=pay_first then
+       perform public.record_sellertray_c2_direct_payment_confirmation(f.tenant_id,obligation,method,
+         'full-'||cmd,15000,now(),'Synthetic full purchase settlement','{}',gen_random_uuid(),f.admin_id);
+     else
+       completion:=public.platform_admin_transition_branch_setup(f.admin_id,f.tenant_id,appt,'completed',cmd,'Setup complete',evidence);
+       perform public.platform_admin_transition_branch_setup(f.admin_id,f.tenant_id,appt,'completed',cmd,'Setup complete',evidence);
+     end if;
+     set constraints public.c2_after_direct_confirmation,public.c2_after_branch_readiness immediate;
+     set constraints public.c2_after_direct_confirmation,public.c2_after_branch_readiness deferred;
+     if step=1 then
+       select s.lifecycle_status='pending' and s.activated_at is null into strict seen
+       from public.sellertray_branch_subscriptions s where s.installment_obligation_id=obligation;
+     end if;
+   end loop;
+   seen:=seen and completion->'reconciliation' @> jsonb_build_object('obligationId',obligation,'branchId',f.branch_id)
+     and exists(select from public.sellertray_branch_subscriptions s where s.installment_obligation_id=obligation
+       and s.lifecycle_status='active' and s.setup_readiness_id=(completion->>'readinessId')::uuid)
+     and (select count(*)=2 and count(*) filter(where outcome='transitioned')=1
+          from sellertray_private.branch_settlement_receipts where obligation_id=obligation)
+     and f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id);
+   raise exception 'Rollback setup alternative' using errcode='ZX904';
+ exception when sqlstate 'ZX904' then return seen;
+ end;
+end;
+$proof$;
+select extensions.ok(pg_temp.c2_setup_proof(true),'Payment before completed setup activates only the signed Branch once');
+select extensions.ok(pg_temp.c2_setup_proof(false),'Completed setup before delayed payment waits for settlement then activates once');
+
 -- Isolate the charge-waiver predicate using governed-shaped immutable
 -- readiness/payment facts. Full OA4 tests separately cover the authorised
 -- appointment -> structured completion -> readiness writer.
@@ -395,23 +483,6 @@ select extensions.ok(
  (select public.sellertray_branch_requires_commercial_setup(f.tenant_id,f.branch_id,null)
   from c2_legal_proof_fixture f),
  'Completed setup without any confirmed payment cannot waive a later setup fee');
-
--- Configure a versioned ProcessEdge payment method in the rollback-only
--- fixture, then select and confirm payment through the native governed RPCs.
-insert into public.sellertray_commercial_payment_method_versions(
- payment_method_id,version,display_name,method_type,confirmation_mode,
- configuration,effective_from,change_reason,created_by_user_id,command_id
-)
-select m.id,coalesce((
-  select max(v.version)+1
-  from public.sellertray_commercial_payment_method_versions v
-  where v.payment_method_id=m.id
- ),1),'C2 Branch bank transfer','bank_transfer','manual_confirmation',
- '{}'::jsonb,now()-interval '1 day',
- 'C2 completed-setup settlement regression',f.admin_id,gen_random_uuid()
-from public.sellertray_commercial_payment_methods m
-cross join c2_legal_proof_fixture f
-where m.code='bank_transfer';
 
 do $test$
 declare
@@ -869,17 +940,17 @@ select extensions.ok(not has_function_privilege('service_role','sellertray_priva
 set constraints public.c2_after_direct_confirmation deferred;
 -- Rollback-only fault injection at the final entitlement write. Payment and
 -- the processing receipt survive, then the existing scoped command repairs it.
-create function pg_temp.c2_block_activation() returns trigger language plpgsql as $
+create function pg_temp.c2_block_activation() returns trigger language plpgsql as $retry$
 begin
  if new.lifecycle_status='active' and current_setting('test.c2_block',true)=new.id::text then
    raise exception 'Synthetic unavailable activation writer' using errcode='ZX902';
  end if;
  return new;
 end;
-$;
+$retry$;
 create trigger c2_test_writer before update on public.sellertray_branch_subscriptions
  for each row execute function pg_temp.c2_block_activation();
-create function pg_temp.c2_retry_proof() returns boolean language plpgsql as $
+create function pg_temp.c2_retry_proof() returns boolean language plpgsql as $retry$
 declare
  f earned%rowtype;
  term uuid;
@@ -912,7 +983,7 @@ begin
  exception when sqlstate 'ZX903' then return seen;
  end;
 end;
-$;
+$retry$;
 select extensions.ok(pg_temp.c2_retry_proof(),'Failed activation preserves payment and retries audit three attempts with exactly one activation');
 select extensions.is((select public.platform_admin_retry_setup_activation(admin_id,tenant_id,original,'Check incomplete setup')->>'outcome' from earned),
  'setup_required','Recovery cannot substitute for completed appointment evidence');
