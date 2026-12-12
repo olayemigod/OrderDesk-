@@ -1,7 +1,7 @@
 begin;
 
--- A small first instalment must not release a setup-bearing term before
--- the same Branch has covered its snapshotted setup fee.
+-- Verify the setup line belongs to the signed Branch. Payment qualification
+-- stays with the signed schedule, including its provisional access terms.
 do $patch$
 declare
  body text:=pg_get_functiondef('sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure);
@@ -18,8 +18,8 @@ begin
        and l.branch_id=b.branch_id and l.id=b.branch_setup_line_id and l.line_type='branch_setup'
      where b.tenant_id=p_tenant_id and b.commercial_order_id=term.commercial_order_id
        and b.branch_id=term.branch_id and b.installment_obligation_id=p_obligation_id
-       and l.currency=settlement->>'currency' and l.gross_amount<=(settlement->>'totalConfirmedPaymentAmount')::numeric
-   ) then return summary||jsonb_build_object('outcome','setup_payment_required'); end if;
+       and l.currency=settlement->>'currency'
+   ) then return summary||jsonb_build_object('outcome','setup_line_review'); end if;
 $gate$);
 end
 $patch$;

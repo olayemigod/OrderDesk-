@@ -491,15 +491,33 @@ select extensions.ok(
  ) from c2_legal_proof_fixture f),
  'Rejected supersession leaves the existing confirmed Form current');
 
+-- Backdate this synthetic template because order creation uses transaction
+-- time and the production editor deliberately publishes at wall clock time.
+insert into public.sellertray_installment_schedule_templates(
+ template_code,version,display_name,provisional_entitlement_months,qualifying_settlement_sequence,
+ effective_from,created_by_user_id,change_reason)
+ select 'custom_c2_payment_proof',1,'Three flexible payments',4,2,now()-interval '2 days',
+ admin_id,'Exercise non-preset payment qualification' from c2_legal_proof_fixture;
+insert into public.sellertray_installment_schedule_template_lines(template_id,sequence_no,percentage,due_offset_days)
+ select t.id,l.seq,l.pct,l.due from public.sellertray_installment_schedule_templates t
+ cross join (values(1,40,0),(2,30,14),(3,30,28)) l(seq,pct,due)
+ where t.template_code='custom_c2_payment_proof';
+select public.publish_sellertray_installment_policy_v2_admin(
+ 'tenant',f.tenant_id,null,null,'yearly',true,
+ (select id from public.sellertray_installment_schedule_templates where template_code='full_payment_100' and version=1),
+ array[(select id from public.sellertray_installment_schedule_templates where template_code='custom_c2_payment_proof')],
+ now()-interval '1 day',null,'Test custom Branch schedule qualification',f.admin_id,gen_random_uuid()
+) from c2_legal_proof_fixture f;
+
 -- A separate unconfirmed C2 order deliberately selects a policy-approved
--- 70/30 version. ProcessEdge subsequently removes that alternative.
+-- 40/30/30 version. ProcessEdge subsequently removes that alternative.
 update c2_legal_proof_fixture f set policy_order_result=
  public.create_sellertray_c2_branch_commercial_order(
    f.tenant_id,'NGN',jsonb_build_array(jsonb_build_object(
     'branchId',f.branch_id,'planProfileVersionId',f.plan_version_id,
     'billingCycle','yearly','setupRequired',false,
     'installmentTemplateId',(select id from public.sellertray_installment_schedule_templates
-       where template_code='two_installment_70_30' and version=1))),
+       where template_code='custom_c2_payment_proof' and version=1))),
    'c2-revoked-schedule-'||substr(f.tenant_id::text,1,8),
    gen_random_uuid(),'system',f.admin_id);
 
@@ -523,7 +541,7 @@ select extensions.is(
   f.tenant_id,(f.policy_order_result->'subjects'->0->>'installmentObligationId')::uuid,now()
  )->>'draftEligible')::boolean from c2_legal_proof_fixture f),
  true,
- 'A 70/30 purchase is eligible while its alternative policy is published');
+ 'A 40/30/30 purchase is eligible while its alternative policy is published');
 
 select public.publish_sellertray_installment_policy_v2_admin(
  'commercial_order',f.tenant_id,(f.policy_order_result->>'commercialOrderId')::uuid,
@@ -540,7 +558,7 @@ select extensions.is(
   f.tenant_id,(f.policy_order_result->'subjects'->0->>'installmentObligationId')::uuid,now()
  )->>'draftEligible')::boolean from c2_legal_proof_fixture f),
  false,
- 'A policy change withdraws the unconfirmed 70/30 schedule');
+ 'A policy change withdraws the unconfirmed 40/30/30 schedule');
 
 do $test$
 declare f c2_legal_proof_fixture%rowtype; v_message text;
@@ -593,7 +611,7 @@ select public.publish_sellertray_installment_policy_v2_admin(
  (select t.id from public.sellertray_installment_schedule_templates t
   where t.template_code='full_payment_100' and t.version=1),
  array[(select t.id from public.sellertray_installment_schedule_templates t
-  where t.template_code='two_installment_70_30' and t.version=1)],
+  where t.template_code='custom_c2_payment_proof' and t.version=1)],
  now()-interval '10 seconds',null,
  'Reauthorise scheduled alternative to confirm reviewed replacement',
  f.admin_id,gen_random_uuid()
@@ -877,7 +895,7 @@ set constraints public.c2_after_direct_confirmation immediate;
 set constraints public.c2_after_direct_confirmation deferred;
 select extensions.is((select s.lifecycle_status from public.sellertray_branch_subscriptions s join earned e
  on s.tenant_id=e.tenant_id and s.installment_obligation_id=e.obligation),
- 'pending','Confirmed total 6999 yields pending under signed 70/30 terms');
+ 'pending','Confirmed total 6999 yields pending under signed 40/30/30 terms');
 select public.record_sellertray_c2_direct_payment_confirmation(tenant_id,obligation,method,
  'earned-2-'||left(tenant_id::text,8),1,now(),'Synthetic governed installment payment',
  '{"fixture":"branch-reconciliation"}'::jsonb,gen_random_uuid(),admin_id) from earned;
@@ -885,8 +903,8 @@ set constraints public.c2_after_direct_confirmation immediate;
 set constraints public.c2_after_direct_confirmation deferred;
 select extensions.is((select s.lifecycle_status from public.sellertray_branch_subscriptions s join earned e
  on s.tenant_id=e.tenant_id and s.installment_obligation_id=e.obligation),
- 'provisional','Confirmed total 7000 yields provisional under signed 70/30 terms');
-select extensions.ok((select s.entitlement_period_end=s.activated_at+interval '2 months'
+ 'provisional','Confirmed total 7000 yields provisional under signed 40/30/30 terms');
+select extensions.ok((select s.entitlement_period_end=s.activated_at+interval '4 months'
  and s.expected_full_term_end=s.activated_at+interval '1 year' and s.fully_settled_at is null
  and s.settlement_qualified_at is not null from public.sellertray_branch_subscriptions s
  join earned e on s.installment_obligation_id=e.obligation),
@@ -910,7 +928,7 @@ set constraints public.c2_after_direct_confirmation immediate;
 set constraints public.c2_after_direct_confirmation deferred;
 select extensions.is((select s.lifecycle_status from public.sellertray_branch_subscriptions s join earned e
  on s.tenant_id=e.tenant_id and s.installment_obligation_id=e.obligation),
- 'active','Confirmed total 10000 yields active under signed 70/30 terms');
+ 'active','Confirmed total 10000 yields active under signed 40/30/30 terms');
 select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'outcome' from earned),
  'unchanged','Full payment replay is a no-op');
 select extensions.ok((select s.entitlement_period_end=s.activated_at+interval '1 year'
