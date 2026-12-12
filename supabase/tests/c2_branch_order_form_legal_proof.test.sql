@@ -818,5 +818,67 @@ select extensions.ok((select f.legacy_before is not distinct from
  (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id)
  from c2_legal_proof_fixture f),'Gateway and direct payment leave legacy Business authority intact');
 
+-- The worker remains owner-only while C2 is a candidate.
+select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.reconcile_paid_branch_internal(uuid,uuid)','EXECUTE')),
+ 'No runtime client may activate a paid Branch through the candidate');
+create temp table earned as
+ select f.tenant_id,f.other_tenant_id,f.admin_id,f.branch_id,
+ (f.policy_order_result->'subjects'->0->>'installmentObligationId')::uuid obligation,
+ (f.order_result->'subjects'->0->>'installmentObligationId')::uuid original,
+ (select v.id from public.sellertray_commercial_payment_method_versions v
+  join public.sellertray_commercial_payment_methods m on m.id=v.payment_method_id
+  where m.code='bank_transfer' and v.created_by_user_id=f.admin_id
+  order by v.created_at desc,v.id desc limit 1) method
+ from c2_legal_proof_fixture f;
+select extensions.throws_ok($test$
+ select sellertray_private.reconcile_paid_branch_internal(other_tenant_id,obligation) from earned
+$test$,'42501','Branch obligation not found','Another Business cannot release the term');
+select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,original)->>'outcome' from earned),
+ 'setup_required','Bare readiness without completed appointment evidence cannot release a paid Branch');
+select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'outcome' from earned),
+ 'payment_required','Unpaid signed Branch term stays pending');
+select public.select_sellertray_commercial_payment_method(tenant_id,obligation,method,gen_random_uuid(),admin_id) from earned;
+select public.record_sellertray_c2_direct_payment_confirmation(tenant_id,obligation,method,
+ 'earned-1-'||left(tenant_id::text,8),6999,now(),'Synthetic governed installment payment',
+ '{"fixture":"branch-reconciliation"}'::jsonb,gen_random_uuid(),admin_id) from earned;
+select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'subscriptionStatus' from earned),
+ 'pending','Confirmed total 6999 yields pending under signed 70/30 terms');
+select public.record_sellertray_c2_direct_payment_confirmation(tenant_id,obligation,method,
+ 'earned-2-'||left(tenant_id::text,8),1,now(),'Synthetic governed installment payment',
+ '{"fixture":"branch-reconciliation"}'::jsonb,gen_random_uuid(),admin_id) from earned;
+select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'subscriptionStatus' from earned),
+ 'provisional','Confirmed total 7000 yields provisional under signed 70/30 terms');
+select extensions.ok((select s.entitlement_period_end=s.activated_at+interval '2 months'
+ and s.expected_full_term_end=s.activated_at+interval '1 year' and s.fully_settled_at is null
+ and s.settlement_qualified_at is not null from public.sellertray_branch_subscriptions s
+ join earned e on s.installment_obligation_id=e.obligation),
+ 'Provisional duration comes from the signed template even after policy withdrawal');
+select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'outcome' from earned),
+ 'unchanged','Provisional retry cannot extend the period');
+select public.record_sellertray_c2_direct_payment_confirmation(tenant_id,obligation,method,
+ 'earned-3-'||left(tenant_id::text,8),3000,now(),'Synthetic governed installment payment',
+ '{"fixture":"branch-reconciliation"}'::jsonb,gen_random_uuid(),admin_id) from earned;
+select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'subscriptionStatus' from earned),
+ 'active','Confirmed total 10000 yields active under signed 70/30 terms');
+select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'outcome' from earned),
+ 'unchanged','Full payment replay is a no-op');
+select extensions.ok((select s.entitlement_period_end=s.activated_at+interval '1 year'
+ and s.expected_full_term_end=s.entitlement_period_end and s.fully_settled_at>=s.settlement_qualified_at
+ and s.activated_at=s.settlement_qualified_at from public.sellertray_branch_subscriptions s
+ join earned e on s.installment_obligation_id=e.obligation),
+ 'Full settlement preserves the original anniversary and qualification evidence');
+select extensions.ok((select count(*)=2 and count(distinct ev.event_type)=2
+ from public.sellertray_branch_subscription_events ev join public.sellertray_branch_subscriptions s
+ on s.id=ev.branch_subscription_id join earned e on e.obligation=s.installment_obligation_id
+ where ev.event_type in ('provisional_activated','activated') and ev.actor_kind='system'),
+ 'Exactly one provisional and one final event survive retries');
+select extensions.ok((select s.lifecycle_status='pending' and s.activated_at is null
+ from public.sellertray_branch_subscriptions s join earned e on e.original=s.installment_obligation_id),
+ 'A different commitment in the same Branch is untouched');
+select extensions.ok((select f.legacy_before is not distinct from
+ (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id)
+ from c2_legal_proof_fixture f),'Candidate reconciliation preserves compatibility access');
+
 select * from extensions.finish();
 rollback;
