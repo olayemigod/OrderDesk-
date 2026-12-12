@@ -839,6 +839,29 @@ select extensions.is((select sellertray_private.reconcile_paid_branch_internal(t
 select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'outcome' from earned),
  'payment_required','Unpaid signed Branch term stays pending');
 select public.select_sellertray_commercial_payment_method(tenant_id,obligation,method,gen_random_uuid(),admin_id) from earned;
+-- Use a nested rollback to exercise the alternative pay-in-full path with
+-- exactly the same signed commitment, without changing its installment test.
+create function pg_temp.upfront_branch_proof() returns boolean language plpgsql as $test$
+declare f earned%rowtype; seen boolean:=false;
+begin
+ select * into strict f from earned;
+ begin
+   perform public.record_sellertray_c2_direct_payment_confirmation(
+     f.tenant_id,f.obligation,f.method,'upfront-'||left(f.tenant_id::text,8),10000,now(),
+     'Synthetic upfront settlement','{}',gen_random_uuid(),f.admin_id);
+   perform sellertray_private.reconcile_paid_branch_internal(f.tenant_id,f.obligation);
+   select s.lifecycle_status='active' and s.settlement_qualified_at=s.fully_settled_at
+     and s.activated_at=s.fully_settled_at and s.entitlement_period_end=s.activated_at+interval '1 year'
+     and not exists(select 1 from public.sellertray_branch_subscription_events ev
+       where ev.branch_subscription_id=s.id and ev.event_type='provisional_activated')
+   into strict seen from public.sellertray_branch_subscriptions s where s.installment_obligation_id=f.obligation;
+   raise exception 'rollback alternative payment path' using errcode='ZX901';
+ exception when sqlstate 'ZX901' then return seen;
+ end;
+end;
+$test$;
+select extensions.ok(pg_temp.upfront_branch_proof(),
+ 'Upfront full settlement grants one annual candidate term without a provisional event');
 select public.record_sellertray_c2_direct_payment_confirmation(tenant_id,obligation,method,
  'earned-1-'||left(tenant_id::text,8),6999,now(),'Synthetic governed installment payment',
  '{"fixture":"branch-reconciliation"}'::jsonb,gen_random_uuid(),admin_id) from earned;
@@ -856,6 +879,16 @@ select extensions.ok((select s.entitlement_period_end=s.activated_at+interval '2
  'Provisional duration comes from the signed template even after policy withdrawal');
 select extensions.is((select sellertray_private.reconcile_paid_branch_internal(tenant_id,obligation)->>'outcome' from earned),
  'unchanged','Provisional retry cannot extend the period');
+select extensions.throws_ok($sql$
+ select public.transition_sellertray_branch_subscription(s.tenant_id,s.id,'active',statement_timestamp(),
+   s.expected_full_term_end,s.expected_full_term_end,gen_random_uuid(),'Unpaid upgrade regression','system',null)
+ from public.sellertray_branch_subscriptions s join earned e on e.obligation=s.installment_obligation_id
+$sql$,'23514','Full Branch activation requires full settlement evidence',
+ 'Generic transition cannot promote an unpaid provisional term');
+select extensions.ok((select s.lifecycle_status='provisional' and s.fully_settled_at is null
+ and public.sellertray_branch_subscription_effective_status(s.id,s.entitlement_period_end)='expired'
+ from public.sellertray_branch_subscriptions s join earned e on e.obligation=s.installment_obligation_id),
+ 'Denied upgrade preserves expiry at the exact unpaid boundary');
 select public.record_sellertray_c2_direct_payment_confirmation(tenant_id,obligation,method,
  'earned-3-'||left(tenant_id::text,8),3000,now(),'Synthetic governed installment payment',
  '{"fixture":"branch-reconciliation"}'::jsonb,gen_random_uuid(),admin_id) from earned;
