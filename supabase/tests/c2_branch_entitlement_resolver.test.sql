@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(85);
+select extensions.plan(93);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -509,6 +509,53 @@ select extensions.throws_ok((select format('select public.start_sellertray_stock
 select extensions.throws_ok((select format('select public.create_sellertray_stock_transfer(%L,%L,%L,%L,%L,%L::jsonb,%L)',
  tenant_id,branch_b_id,branch_d_id,'C2 restricted transfer','Test current access','[{}]',actor_user_id) from c2_branch_resolver_fixture),
  '42501','SellerTray subscription is read-only','Stock transfer creation is blocked by current commercial restriction');
+
+-- Synthetic canonical complimentary commitment. No active grant or
+-- provider/payment record is created; the whole fixture rolls back.
+alter table c2_branch_resolver_fixture add column complimentary_id uuid default gen_random_uuid();
+insert into public.sellertray_branch_subscriptions(
+  id,tenant_id,branch_id,plan_profile_version_id,billing_cycle,committed_at,
+  provenance_kind,provenance,creation_command_id,created_actor_kind,created_by_user_id,
+  complimentary_requested_start,complimentary_requested_end
+)
+select complimentary_id,tenant_id,branch_d_id,plan_b_version_id,'monthly',now(),
+ 'complimentary',jsonb_build_object('purpose','testing','reason','Synthetic pending complimentary commitment'),
+ gen_random_uuid(),'platform_admin',actor_user_id,now(),now()+interval '720 hours'
+from c2_branch_resolver_fixture;
+insert into public.sellertray_branch_subscription_events(
+  tenant_id,branch_subscription_id,branch_id,command_id,event_type,effective_at,actor_kind,actor_user_id,reason,details
+)
+select s.tenant_id,s.id,s.branch_id,s.creation_command_id,'created',s.committed_at,'platform_admin',s.created_by_user_id,
+ 'Synthetic pending complimentary commitment',jsonb_build_object('provenanceKind','complimentary')
+from public.sellertray_branch_subscriptions s join c2_branch_resolver_fixture f on s.id=f.complimentary_id;
+
+select extensions.ok((select x->>'provenanceKind'='complimentary' and x->>'complimentary'='true'
+  and x->>'accessMode'='preparation' and x->'nextRenewalAt'='null'::jsonb
+  and x->>'settlementQualified'='false' and x->>'fullySettled'='false'
+  and x->>'runtimeCutoverActive'='false'
+  from c2_branch_resolver_fixture f cross join lateral
+  (select public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_d_id,now()) x) q),
+  'Canonical complimentary commitment is explicitly non-paid and remains in preparation');
+select extensions.ok((select a_oct15->>'provenanceKind'='legacy_compatibility' and a_oct15->>'complimentary'='false'
+  and a_oct15->>'nextRenewalAt'='2027-03-15T00:00:00+00:00' from c2_branch_resolver_fixture),
+  'Existing legacy term provenance and renewal remain unchanged');
+select extensions.throws_ok((select format('update public.sellertray_branch_subscriptions set complimentary_requested_end=complimentary_requested_end+interval ''24 hours'' where id=%L',complimentary_id) from c2_branch_resolver_fixture),
+ '55000','Complimentary subscription requested period is immutable','Existing complimentary commitment cannot be extended by editing its dates');
+select extensions.throws_ok((select format('select public.transition_sellertray_branch_subscription(%L,%L,%L,now(),now()+interval ''720 hours'',now()+interval ''720 hours'',gen_random_uuid(),%L,%L,%L)',
+ tenant_id,complimentary_id,'active','Synthetic prohibited activation','platform_admin',actor_user_id) from c2_branch_resolver_fixture),
+ '23514',null,'Generic lifecycle cannot activate complimentary commitment before authorized command is ready');
+select extensions.throws_ok((select format('update public.sellertray_branch_subscriptions set settlement_qualified_at=now(),fully_settled_at=now() where id=%L',complimentary_id) from c2_branch_resolver_fixture),
+ '23514',null,'Complimentary commitment cannot be represented as paid settlement');
+select extensions.ok((select s.lifecycle_status='pending' and s.entitlement_period_start is null and s.commercial_order_id is null
+ and s.settlement_qualified_at is null and s.fully_settled_at is null
+ from public.sellertray_branch_subscriptions s join c2_branch_resolver_fixture f on s.id=f.complimentary_id),
+ 'Denied activation and payment edits preserve the pending non-paid commitment');
+select extensions.throws_ok((select format('insert into public.sellertray_branch_subscriptions(tenant_id,branch_id,plan_profile_version_id,billing_cycle,committed_at,provenance_kind,provenance,creation_command_id,created_actor_kind,created_by_user_id,complimentary_requested_start,complimentary_requested_end) values (%L,%L,%L,%L,now(),%L,%L::jsonb,gen_random_uuid(),%L,%L,now(),now()+interval ''2184 hours'')',
+ tenant_id,branch_d_id,plan_b_version_id,'monthly','complimentary','{"purpose":"testing","reason":"Synthetic invalid duration"}','platform_admin',actor_user_id) from c2_branch_resolver_fixture),
+ '23514',null,'Canonical database constraint independently denies a 91-day commitment');
+select extensions.throws_ok((select format('select public.register_sellertray_branch_subscription_term(%L,%L,%L,%L,now(),null,null,null,false,null,null,null,%L,%L::jsonb,gen_random_uuid(),%L,%L)',
+ tenant_id,branch_d_id,plan_b_version_id,'monthly','complimentary','{"purpose":"testing","reason":"Synthetic prohibited registration"}','platform_admin',actor_user_id) from c2_branch_resolver_fixture),
+ '22023','Valid Branch Subscription provenance, command and actor kind are required','Existing generic term registration cannot create complimentary access');
 
 select * from extensions.finish();
 rollback;
