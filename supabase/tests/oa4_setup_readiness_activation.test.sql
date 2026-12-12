@@ -514,6 +514,76 @@ select extensions.ok((select public.resolve_sellertray_branch_entitlement(f.tena
  and public.resolve_sellertray_branch_entitlement(f.tenant_id,f.branch_id,s.entitlement_period_end)->>'accessMode'='read_only'
  from sellertray_c1b_fixture f join public.sellertray_branch_subscriptions s on s.id=f.comp_id),
  'Access expires automatically at exact term end without scheduler reliance');
+-- Rollback-only historical snapshots. The grant API intentionally cannot
+-- backdate a term. Keep all constraints and audit triggers enabled.
+select extensions.ok(not exists(
+ select 1 from (values ('anon'),('authenticated'),('service_role')) roles(name)
+ where has_function_privilege(name,'sellertray_private.expire_due_sellertray_complimentary_internal(uuid,integer)','EXECUTE')),
+ 'No client or service role can run the private expiry worker');
+select extensions.throws_ok($test$select sellertray_private.expire_due_sellertray_complimentary_internal(null,1)$test$,
+ '22023',null,'Expiry cannot run across all Businesses');
+select extensions.throws_ok($test$select sellertray_private.expire_due_sellertray_complimentary_internal(gen_random_uuid(),101)$test$,
+ '22023',null,'Expiry batch is bounded');
+
+create temp table comp_history as
+ select gen_random_uuid() as id, s.tenant_id, s.id as source_id,
+   now()-n*interval '24 hours' as starts_at, now()-(n-1)*interval '24 hours' as ends_at
+ from public.sellertray_branch_subscriptions s join sellertray_c1b_fixture f on f.comp_id=s.id
+ cross join generate_series(1,2) g(n);
+
+insert into public.sellertray_branch_subscriptions(
+ id,tenant_id,branch_id,plan_profile_version_id,billing_cycle,committed_at,
+ setup_required,setup_readiness_id,required_master_agreement_version_id,master_agreement_acceptance_id,
+ provenance_kind,provenance,creation_command_id,created_actor_kind,created_by_user_id,
+ complimentary_requested_start,complimentary_requested_end)
+select h.id,s.tenant_id,s.branch_id,s.plan_profile_version_id,s.billing_cycle,h.starts_at,
+ s.setup_required,s.setup_readiness_id,s.required_master_agreement_version_id,s.master_agreement_acceptance_id,
+ s.provenance_kind,s.provenance,gen_random_uuid(),s.created_actor_kind,s.created_by_user_id,h.starts_at,h.ends_at
+from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.source_id;
+
+insert into public.sellertray_branch_subscription_events(
+ tenant_id,branch_subscription_id,branch_id,command_id,event_type,effective_at,actor_kind,actor_user_id,reason)
+select s.tenant_id,s.id,s.branch_id,s.creation_command_id,'created',h.starts_at,'platform_admin',
+ s.created_by_user_id,'Historical synthetic commitment'
+from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.id;
+
+update public.sellertray_branch_subscriptions s set lifecycle_status='active',
+ activated_at=h.starts_at,entitlement_period_start=h.starts_at,
+ entitlement_period_end=h.ends_at,expected_full_term_end=h.ends_at
+from comp_history h where s.id=h.id;
+insert into public.sellertray_branch_subscription_events(
+ tenant_id,branch_subscription_id,branch_id,command_id,event_type,effective_at,actor_kind,actor_user_id,reason,details)
+select s.tenant_id,s.id,s.branch_id,gen_random_uuid(),'activated',h.starts_at,'platform_admin',
+ s.created_by_user_id,'Historical synthetic activation',
+ jsonb_build_object('targetStatus','active','entitlementPeriodEnd',h.ends_at)
+from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.id;
+
+select extensions.ok((select bool_and(public.sellertray_branch_subscription_effective_status(id,ends_at)='expired')
+ from comp_history),'Both deadlines restrict access before any expiry event is posted');
+select extensions.ok(sellertray_private.expire_due_sellertray_complimentary_internal(gen_random_uuid())->>'expiredCount'='0',
+ 'Unrelated Business cannot consume pending expiry work');
+select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id,1)
+ = '{"expiredCount":1,"skippedCount":0,"runtimeCutoverActive":false}'::jsonb from sellertray_c1b_fixture),
+ 'Batch of one posts only one overdue event without cutover');
+select extensions.ok((select bool_and(s.lifecycle_status=case when h.ends_at<now() then 'expired' else 'active' end)
+ from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.id),
+ 'Oldest deadline is processed first');
+select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id)->>'expiredCount'='1'
+ from sellertray_c1b_fixture),'Term ending exactly at transaction time is due');
+select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id)->>'expiredCount'='0'
+ from sellertray_c1b_fixture),'Repeated scan is a no-op');
+select extensions.ok((select count(*)=2 and count(distinct e.branch_subscription_id)=2
+ and bool_and(e.actor_kind='system' and e.actor_user_id is null and e.effective_at=h.ends_at
+ and e.details->>'previousStatus'='active' and e.details->>'targetStatus'='expired'
+ and e.command_id=md5('sellertray-complimentary-expire|'||h.tenant_id::text||'|'||h.id::text)::uuid)
+ from comp_history h join public.sellertray_branch_subscription_events e on e.branch_subscription_id=h.id
+ where e.event_type='expired'),'Exactly one system event per term retains its original deadline and command');
+select extensions.ok((select bool_and(public.sellertray_branch_subscription_effective_status(id,ends_at-interval '1 microsecond')='active'
+ and public.sellertray_branch_subscription_effective_status(id,ends_at)='expired') from comp_history),
+ 'Delayed posting preserves historical entitlement up to the exclusive boundary');
+select extensions.ok((select s.lifecycle_status='active' from sellertray_c1b_fixture f
+ join public.sellertray_branch_subscriptions s on s.id=f.comp_id),'Current complimentary term remains active');
+
 select extensions.throws_ok($test$select public.transition_sellertray_branch_subscription(tenant_id,comp_id,'expired',now(),null,null,gen_random_uuid(),'Synthetic premature expiry','system',null) from sellertray_c1b_fixture$test$,
  '23514','Complimentary expiry must occur at its governed boundary','System cannot expire complimentary term early');
 select set_config('request.jwt.claim.role','authenticated',true);
@@ -534,6 +604,8 @@ select extensions.ok((select count(*)=1 from public.sellertray_branch_subscripti
 
 select extensions.ok((select count(*)=3 from public.sellertray_branch_subscription_events e join sellertray_c1b_fixture f on e.branch_subscription_id=f.comp_id),
  'Grant and revoke preserve exact created activated and cancelled history');
+select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id)->>'expiredCount'='0'
+ from sellertray_c1b_fixture),'Revoked term is not processed by expiry');
 -- Restore only the disposable fixture's legacy state for prior OA4 support tests.
 update public.tenant_subscriptions s set status='active' from sellertray_c1b_fixture f where s.tenant_id=f.tenant_id;
 select set_config('request.jwt.claim.sub',owner_user_id::text,true) from sellertray_c1b_fixture;
