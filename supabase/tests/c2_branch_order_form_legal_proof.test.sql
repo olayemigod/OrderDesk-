@@ -1197,5 +1197,56 @@ select extensions.ok((select public.sellertray_branch_subscription_effective_sta
 select extensions.ok((select f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t
  where t.tenant_id=f.tenant_id) from c2_legal_proof_fixture f),'Expansion does not rewrite legacy Business access');
 
+-- A second signed purchase renews only A. Its receipt cannot grant early access.
+create temp table renewal as select x.tenant_id,sa.id prior_id,sa.branch_id,sa.entitlement_period_end deadline,
+ to_jsonb(sa) old_a,to_jsonb(sb) old_b,null::uuid purchase,null::uuid form_id,null::uuid package_id
+ from expansion x join expansion_terms sa on sa.branch_id=x.a join expansion_terms sb on sb.branch_id=x.b;
+update renewal r set purchase=(public.create_sellertray_c2_branch_commercial_order(
+ r.tenant_id,'NGN',jsonb_build_array(jsonb_build_object('branchId',r.branch_id,
+ 'planProfileVersionId',f.plan_version_id,'billingCycle','yearly','setupRequired',false,
+ 'supersedesBranchSubscriptionId',r.prior_id)),
+ 'renew-'||left(r.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)->>'commercialOrderId')::uuid
+ from c2_legal_proof_fixture f;
+update renewal x set form_id=public.issue_sellertray_commercial_order_form_admin(
+ x.tenant_id,x.purchase,null,f.template_id,'renewal-form-'||left(x.tenant_id::text,8),null,
+ 'Expansion Branch purchase',f.admin_id) from c2_legal_proof_fixture f;
+update renewal x set package_id=public.create_sellertray_agreement_package(x.tenant_id,x.form_id,f.later_master_id)
+ from c2_legal_proof_fixture f;
+select set_config('request.jwt.claim.role','authenticated',true);
+select set_config('request.jwt.claim.sub',owner_id::text,true) from c2_legal_proof_fixture;
+select public.confirm_sellertray_agreement_package_reviewed(x.tenant_id,x.form_id,x.package_id,
+ (select package_fingerprint from public.sellertray_agreement_packages where id=x.package_id),
+ 'Business Owner','{"authority_confirmed":true}',gen_random_uuid(),f.owner_id)
+ from renewal x cross join c2_legal_proof_fixture f;
+select set_config('request.jwt.claim.role','service_role',true);
+select set_config('request.jwt.claim.sub','',true);
+
+create temp view renewal_term as select s.* from public.sellertray_branch_subscriptions s
+ join renewal r on s.commercial_order_id=r.purchase and s.tenant_id=r.tenant_id;
+select public.select_sellertray_commercial_payment_method(s.tenant_id,s.installment_obligation_id,e.method,gen_random_uuid(),e.admin_id)
+ from renewal_term s cross join earned e;
+select public.record_sellertray_c2_direct_payment_confirmation(s.tenant_id,s.installment_obligation_id,e.method,
+ 'renew-'||left(s.tenant_id::text,8),10000,now(),'Prepaid annual renewal proof','{}',gen_random_uuid(),e.admin_id)
+ from renewal_term s cross join earned e;
+set constraints public.c2_after_direct_confirmation immediate;
+select extensions.ok((select s.lifecycle_status='pending' and s.activated_at is null and q.due_at=r.deadline
+ and q.predecessor_id=r.prior_id and receipt.outcome='renewal_pending'
+ from renewal_term s join renewal r on s.branch_id=r.branch_id
+ join sellertray_private.prepaid_branch_renewals q on q.successor_id=s.id
+ join sellertray_private.branch_settlement_receipts receipt on receipt.obligation_id=s.installment_obligation_id),
+ 'Prepaid same-plan successor waits for A expiry without granting overlapping access');
+select extensions.ok((select sellertray_private.reconcile_paid_branch_internal(tenant_id,installment_obligation_id)->>'outcome'='renewal_pending'
+ from renewal_term),'Repeated reconciliation preserves the queued renewal');
+select extensions.ok((select sellertray_private.process_due_branch_renewals_internal(tenant_id,10)
+ @> '{"processed":0,"activated":0}' from renewal),'A future renewal cannot be consumed early');
+select extensions.ok((select count(*)=1 from sellertray_private.prepaid_branch_renewals q join renewal r
+ on q.predecessor_id=r.prior_id),'Renewal replay creates no duplicate work');
+select extensions.ok((select r.old_a=to_jsonb(sa) and r.old_b=to_jsonb(sb)
+ from renewal r join expansion_terms sa on sa.id=r.prior_id join expansion_terms sb on sb.branch_id<>r.branch_id),
+ 'The renewal leaves A historical facts and B subscription unchanged');
+select extensions.ok(not has_function_privilege('service_role','sellertray_private.process_due_branch_renewals_internal(uuid,integer)','EXECUTE')
+ and not has_table_privilege('authenticated','sellertray_private.prepaid_branch_renewals','SELECT'),
+ 'Renewal worker and payment timing are private');
+
 select * from extensions.finish();
 rollback;
