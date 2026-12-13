@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(32);
+select extensions.plan(37);
 
 select extensions.ok(
   (select p.prosecdef and p.provolatile='s' from pg_proc p where p.oid=to_regprocedure('public.get_sellertray_cash_shift_management_list(uuid,uuid,uuid,text,text,date,date,integer,integer)'))
@@ -241,5 +241,20 @@ select extensions.is(
   true,'Closed shift detail exposes manager review authority'
 );
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.ok((select not (public.get_sellertray_cash_shift_management_detail(tenant_id,open_shift_id)->>'canCorrect')::boolean
+ from cash_mgmt_fixture),'Uncovered Branch cannot offer new drawer corrections');
+update public.branches set is_active=false where id=(select branch_two_id from cash_mgmt_fixture);
+select extensions.ok((select (public.get_sellertray_cash_shift_management_detail(tenant_id,closed_shift_id)->>'canReview')::boolean
+ from cash_mgmt_fixture),'Historical review remains visible on an inactive Branch');
+select extensions.throws_ok($q$select public.review_sellertray_cash_shift(tenant_id,closed_shift_id,'accepted','Audit',gen_random_uuid())
+ from cash_mgmt_fixture$q$,'42501',null,'Former or unrelated operator cannot review historical shifts');
+update public.tenant_subscriptions set status='suspended' where tenant_id=(select tenant_id from cash_mgmt_fixture);
+select extensions.throws_ok($q$select public.review_sellertray_cash_shift(tenant_id,closed_shift_id,'accepted','Audit',owner_id)
+ from cash_mgmt_fixture$q$,'42501','Historical shift review is restricted','Suspension blocks candidate review');
+update public.tenant_subscriptions set status='active' where tenant_id=(select tenant_id from cash_mgmt_fixture);
+select extensions.is((select public.review_sellertray_cash_shift(tenant_id,closed_shift_id,'accepted','Audit',owner_id)->>'status'
+ from cash_mgmt_fixture),'reviewed','Authorised Owner can review closed drawer on inactive Branch');
 select * from extensions.finish();
 rollback;

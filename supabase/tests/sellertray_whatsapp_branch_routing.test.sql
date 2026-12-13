@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(45);
+select extensions.plan(52);
 
 create temp table sellertray_whatsapp_branch_fixture (
   tenant_id uuid not null,
@@ -503,6 +503,30 @@ select extensions.throws_ok($q$select public.create_sellertray_enquiry_order_ato
  '42501','Active Branch access required for manual orders','Missing source Branch coverage prevents conversion');
 select extensions.ok((select status='open' and converted_order_id is null from public.customer_enquiries
  where id=(select enquiry_id from enquiry_scope)),'Denied conversion leaves the enquiry recoverable');
+
+select extensions.throws_ok($q$select public.upsert_sellertray_whatsapp_catalog_settings(tenant_id,owner_user_id,'C2-TEST')
+ from sellertray_whatsapp_branch_fixture$q$,'42501','An entitled Branch is required for shared Business changes','Catalogue setup requires coverage');
+select extensions.throws_ok($q$select public.set_sellertray_whatsapp_catalog_item_mapping(f.tenant_id,f.owner_user_id,e.product_id,'C2-TEST','ITEM-1','meta_import')
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e$q$,'42501',null,'Imported catalogue mapping needs coverage');
+select extensions.throws_ok($q$select public.clear_sellertray_whatsapp_catalog_item_mapping(f.tenant_id,f.owner_user_id,e.product_id)
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e$q$,'42501',null,'Clearing a mapping requires the same coverage');
+create temp table qa_capture as select gen_random_uuid() media_id,gen_random_uuid() candidate_id;
+insert into public.inbound_message_media(id,tenant_id,inbound_message_id,customer_id,media_type,provider_media_id)
+ select c.media_id,f.tenant_id,e.message_id,f.customer_id,'image',c.media_id::text
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e cross join qa_capture c;
+insert into public.catalogue_capture_candidates(id,tenant_id,inbound_message_id,source_media_id,customer_id,created_by)
+ select c.candidate_id,f.tenant_id,e.message_id,c.media_id,f.customer_id,f.owner_user_id
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e cross join qa_capture c;
+select extensions.throws_ok($q$select public.finalize_sellertray_catalogue_candidate_conversion(tenant_id,candidate_id,owner_user_id,
+ 'Candidate product','C-01',null,100,null,null,null) from sellertray_whatsapp_branch_fixture cross join qa_capture$q$,
+ '42501',null,'Chat capture cannot create a product without an entitled Branch');
+select extensions.throws_ok($q$select public.reject_sellertray_catalogue_candidate(tenant_id,candidate_id,owner_user_id,'Review')
+ from sellertray_whatsapp_branch_fixture cross join qa_capture$q$,'42501',null,'Catalogue rejection is also a management write');
+select extensions.is((select status from public.catalogue_capture_candidates where id=(select candidate_id from qa_capture)),
+ 'pending','Restricted review leaves the captured item pending');
+select extensions.ok(not has_function_privilege('authenticated','public.check_sellertray_catalogue_service_internal(uuid,uuid,boolean)','execute')
+ and not has_function_privilege('anon','public.check_sellertray_catalogue_service_internal(uuid,uuid,boolean)','execute'),
+ 'Catalogue service check is unavailable to public client roles');
 
 -- Isolate routing from entitlement resolution. Only the original receiving
 -- Branch is eligible, while the new default route remains restricted.

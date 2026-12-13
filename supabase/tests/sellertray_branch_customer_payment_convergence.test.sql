@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(24);
+select extensions.plan(28);
 
 create temp table sellertray_branch_customer_payment_fixture (
   tenant_id uuid not null,
@@ -234,6 +234,17 @@ select extensions.throws_ok((select format('select public.create_sellertray_orde
  '42501','Active Branch access required for new payments','Uncovered Branch cannot initiate a new bank payment');
 select extensions.is((select public.create_sellertray_order_payment_for_method(tenant_id,order_id,assigned_bank_id,'initiated',null,'wa:branch-test',null)
  from sellertray_branch_customer_payment_fixture),(select id from qa_remote_payment),'Exact retry survives loss of Branch coverage');
+select extensions.throws_ok($q$select public.create_sellertray_order_payment(
+ tenant_id,order_id,'cash','pos_cash','initiated',null,'legacy-blocked',null)
+ from sellertray_branch_customer_payment_fixture$q$,'42501','Active Branch access required for new payments',
+ 'Legacy invoice initiation must also check the persisted Branch');
+select extensions.is((select public.create_sellertray_order_payment(p.tenant_id,p.order_id,p.method_type,p.provider,
+ 'initiated',null,p.idempotency_key,null) from public.order_payments p join qa_remote_payment q on q.id=p.id),
+ (select id from qa_remote_payment),'Legacy payment lookup acknowledges the original payment under restriction');
+select extensions.lives_ok($q$select public.apply_sellertray_payment_exception(id,'duplicate_payment','event-test','Existing evidence')
+ from qa_remote_payment$q$,'Existing payment exception remains recordable without new selling');
+select extensions.ok((select exception_state='duplicate_payment' and exception_provider_ref='event-test'
+ from public.order_payments p join qa_remote_payment q using(id)),'Provider event reference remains on the same payment');
 create or replace function sellertray_private.management_candidate_enforced()
  returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 update public.tenant_subscriptions s set status='suspended'
