@@ -566,6 +566,43 @@ select extensions.ok((select bool_and(public.sellertray_branch_subscription_effe
  from comp_history),'Complimentary coverage includes the exact start instant');
 select extensions.ok(sellertray_private.expire_due_sellertray_complimentary_internal(gen_random_uuid())->>'expiredCount'='0',
  'Unrelated Business cannot consume pending expiry work');
+select extensions.ok(not exists(select from (values ('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.dispatch_due_complimentary_expiry(integer)','EXECUTE')),
+ 'Only internal scheduling authority may dispatch due terms');
+select extensions.throws_ok('select sellertray_private.dispatch_due_complimentary_expiry(101)','22023',null,'Reject an oversized global quota');
+select extensions.throws_ok('select sellertray_private.dispatch_due_complimentary_expiry(null)','22023',null,'NULL cannot disable the global quota');
+-- Rehearse on the synthetic history only, then undo to retain the
+-- independent single-Business worker assertions and event audit below.
+create function pg_temp.dispatch_proof() returns jsonb language plpgsql as $proof$
+declare
+ result jsonb;
+begin
+ if exists(select from public.sellertray_branch_subscriptions s
+    where s.provenance_kind='complimentary' and s.lifecycle_status='active' and s.entitlement_period_end<=now()
+      and not exists(select from comp_history h where h.id=s.id)) then
+    raise exception 'Unexpected due term outside disposable fixtures';
+ end if;
+ begin
+   result:=jsonb_build_object('first',sellertray_private.dispatch_due_complimentary_expiry(1));
+   result:=result||jsonb_build_object('oldest',(select bool_and(s.lifecycle_status=case when h.ends_at<now() then 'expired' else 'active' end)
+      from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.id));
+   result:=result||jsonb_build_object('second',sellertray_private.dispatch_due_complimentary_expiry());
+   result:=result||jsonb_build_object('retry',sellertray_private.dispatch_due_complimentary_expiry());
+   result:=result||jsonb_build_object('events',(select count(*) from comp_history h
+     join public.sellertray_branch_subscription_events e on e.branch_subscription_id=h.id
+       and e.tenant_id=h.tenant_id and e.event_type='expired' and e.effective_at=h.ends_at));
+   raise exception 'Restore pending terms' using errcode='ZX920';
+ exception when sqlstate 'ZX920' then return result;
+ end;
+end
+$proof$;
+create temp table expiry_dispatch_result as select pg_temp.dispatch_proof() proof;
+select extensions.ok(proof @> '{"first":{"businessCount":1,"expiredCount":1,"skippedCount":0},"oldest":true}',
+ 'One global slot processes the oldest deadline only') from expiry_dispatch_result;
+select extensions.ok(proof @> '{"second":{"businessCount":1,"expiredCount":1},"events":2}',
+ 'Dispatch drains the remaining term with the original Business and event time') from expiry_dispatch_result;
+select extensions.ok(proof @> '{"retry":{"businessCount":0,"expiredCount":0,"skippedCount":0}}',
+ 'An empty retry performs no Business work') from expiry_dispatch_result;
 select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id,1)
  = '{"expiredCount":1,"skippedCount":0,"runtimeCutoverActive":false}'::jsonb from sellertray_c1b_fixture),
  'Batch of one posts only one overdue event without cutover');
