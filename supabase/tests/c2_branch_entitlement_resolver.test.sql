@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(135);
+select extensions.plan(143);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -405,6 +405,9 @@ declare
  unit_id uuid;
  lines jsonb;
  session_id uuid;
+ sale_lines jsonb;
+ sale_id uuid;
+ client_id uuid:=gen_random_uuid();
 begin
  select * into strict f from c2_branch_resolver_fixture;
  baseline:=pg_get_functiondef('public.sellertray_branch_runtime_cutover_candidate_internal(uuid,uuid,uuid)'::regprocedure);
@@ -426,10 +429,39 @@ begin
    exception when insufficient_privilege then
      result:=result||jsonb_build_object('source',sqlerrm='Active Branch access required for stock changes');
    end;
+   sale_lines:=jsonb_build_array(jsonb_build_object('catalog_item_id',product,'uom_id',unit_id,'quantity',1));
+   begin
+     perform public.create_sellertray_merchant_order_atomic(f.tenant_id,f.actor_user_id,'Test','08000000000',null,sale_lines,f.branch_d_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('manual',sqlerrm='Active Branch access required for this operation');
+   end;
+   begin
+     perform public.create_sellertray_pos_order_atomic(f.tenant_id,f.branch_d_id,f.actor_user_id,null,null,null,'Denied',sale_lines);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('atomic',sqlerrm='Active Branch access required for this operation');
+   end;
+   begin
+     perform public.create_sellertray_pos_order_idempotent(f.tenant_id,f.branch_d_id,f.actor_user_id,null,null,null,'Denied',sale_lines,gen_random_uuid());
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('offline',sqlerrm='Active Branch access required for this operation');
+   end;
+   sale_id:=public.create_sellertray_pos_order_idempotent(f.tenant_id,f.branch_b_id,f.actor_user_id,null,null,null,'Valid',sale_lines,client_id);
    session_id:=(public.start_sellertray_stock_count(f.tenant_id,f.branch_b_id,'B-COUNT','Check variance',f.actor_user_id)->>'countId')::uuid;
    perform public.capture_sellertray_stock_count_item(f.tenant_id,session_id,product,unit_id,3,f.actor_user_id);
    result:=result||jsonb_build_object('review',public.submit_sellertray_stock_count(f.tenant_id,session_id,f.actor_user_id)->>'status');
    execute replace(baseline,'now()','''2027-03-16T00:00:00Z''::timestamptz');
+   begin
+     perform public.update_sellertray_pos_draft_items(f.tenant_id,sale_id,sale_lines);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('edit',sqlerrm='Active Branch access required for this operation');
+   end;
+   begin
+     perform public.checkout_sellertray_pos_sale(f.tenant_id,sale_id,'[]'::jsonb,true,f.actor_user_id,gen_random_uuid());
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('checkout',sqlerrm='Active Branch access required for this operation');
+   end;
+   result:=result||jsonb_build_object('replay',sale_id=public.create_sellertray_pos_order_idempotent(f.tenant_id,f.branch_b_id,f.actor_user_id,null,null,null,'Valid',sale_lines,client_id),
+     'draft',exists(select from public.orders where id=sale_id and status='draft' and pos_checkout_command_id is null));
    begin
      perform public.apply_sellertray_stock_count(f.tenant_id,session_id,f.actor_user_id);
    exception when insufficient_privilege then
@@ -444,6 +476,11 @@ begin
 end;
 $proof$;
 create temp table stock_scope_result as select pg_temp.stock_scope_proof() proof;
+select extensions.ok(proof @> '{"manual":true}', 'Uncovered Branch cannot create manual orders') from stock_scope_result;
+select extensions.ok(proof @> '{"atomic":true,"offline":true}', 'Both POS entry points deny uncovered Branches') from stock_scope_result;
+select extensions.ok(proof @> '{"edit":true}', 'Resume uses the persisted sale Branch at expiry') from stock_scope_result;
+select extensions.ok(proof @> '{"checkout":true,"draft":true}', 'Expiry blocks pay-later checkout without posting') from stock_scope_result;
+select extensions.ok(proof @> '{"replay":true}', 'An existing POS reference acknowledges the same sale after Branch expiry') from stock_scope_result;
 select extensions.ok(proof @> '{"source":true}', 'An entitled destination cannot cover a missing source term') from stock_scope_result;
 select extensions.ok(proof @> '{"destination":true}', 'An entitled source cannot cover a missing destination term') from stock_scope_result;
 select extensions.ok(proof @> '{"review":"review","apply":true}', 'Expiry between count submission and application prevents posting') from stock_scope_result;
@@ -541,6 +578,8 @@ declare
  cashier uuid:=gen_random_uuid();
  category uuid;
  home uuid;
+ product uuid:=gen_random_uuid();
+ unit_id uuid;
 begin
  select * into strict f from c2_branch_resolver_fixture;
  baseline:=pg_get_functiondef('sellertray_private.check_shared_management(uuid,uuid,boolean)'::regprocedure);
@@ -548,6 +587,11 @@ begin
    execute 'create or replace function sellertray_private.management_candidate_enforced()
      returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
    execute replace(baseline,'statement_timestamp()','''2026-10-17T00:00:00Z''::timestamptz');
+   insert into public.catalog_items(id,tenant_id,name,sku,price_ngn,is_active,stock_uom,allow_fractional_stock)
+     values(product,f.tenant_id,'Shared product','C2-SHARED',100,false,'Each',false);
+   perform public.set_sellertray_product_active(f.tenant_id,product,true);
+   insert into public.catalog_item_uoms(tenant_id,catalog_item_id,uom_name,conversion_factor,selling_price,allow_fractional,is_default_selling)
+     values(f.tenant_id,product,'Pack',5,500,false,false) returning id into unit_id;
    supplier:=(public.save_sellertray_supplier(f.tenant_id,null,'Candidate supplier',null,null,null,null,null,true)->>'supplierId')::uuid;
    insert into auth.users(id,email,aud,role,created_at,updated_at)
     values(cashier,cashier::text||'@example.test','authenticated','authenticated',now(),now());
@@ -557,6 +601,29 @@ begin
    result:=jsonb_build_object('oneActive',supplier is not null,'configured',
      category is not null and public.save_sellertray_tax_settings(f.tenant_id,true,7.5,true)->>'configurationId' is not null);
    execute replace(baseline,'statement_timestamp()','''2027-03-16T00:00:00Z''::timestamptz');
+   begin
+     perform public.set_sellertray_product_active(f.tenant_id,product,false);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('product',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.delete_sellertray_product_uom(f.tenant_id,product,unit_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('unit',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.set_sellertray_payment_method_branches(f.tenant_id,gen_random_uuid(),array[f.branch_b_id],f.actor_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('assignment',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.create_sellertray_product_from_barcode(f.tenant_id,'Forbidden product','TESTBC',null,'Each',100,'1234567890123',false);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('barcode',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   result:=result||jsonb_build_object('preserved',exists(select from public.catalog_items ci
+     join public.catalog_item_uoms u on u.catalog_item_id=ci.id and u.tenant_id=ci.tenant_id
+     where ci.id=product and ci.is_active and u.id=unit_id and u.conversion_factor=5));
    begin
      perform public.save_sellertray_supplier(f.tenant_id,supplier,'Forbidden edit',null,null,null,null,null,true);
    exception when insufficient_privilege then
@@ -664,6 +731,9 @@ select extensions.ok(proof @> '{"reset":true,"revoked":true}', 'Explicit Cashier
 select extensions.ok(proof @> '{"route":true,"connection":true}', 'Restricted Business cannot change WhatsApp setup or routing') from management_result;
 select extensions.ok(proof @> '{"method":true,"gateway":true}', 'Restricted Business cannot change payment methods or connect gateways') from management_result;
 select extensions.ok(proof @> '{"noGateway":true,"noWhatsapp":true,"disconnect":true}', 'Only a current Owner can disconnect credentials without commercial access') from management_result;
+select extensions.ok(proof @> '{"product":true,"unit":true,"preserved":true}', 'All-expired settings preserve active product and pack conversion') from management_result;
+select extensions.ok(proof @> '{"barcode":true}', 'Barcode creation cannot bypass product management') from management_result;
+select extensions.ok(proof @> '{"assignment":true}', 'Payment assignment checks Business entitlement before updating mappings') from management_result;
 select extensions.ok(proof @> '{"posPolicy":true}', 'Restricted Business cannot change POS policy') from management_result;
 select extensions.ok(proof @> '{"operationsPolicy":true}', 'Restricted Business cannot change fulfilment policy') from management_result;
 select extensions.ok(not sellertray_private.management_candidate_enforced()
