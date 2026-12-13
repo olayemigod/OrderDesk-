@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(19);
+select extensions.plan(24);
 
 create temp table sellertray_branch_customer_payment_fixture (
   tenant_id uuid not null,
@@ -219,6 +219,21 @@ select public.create_sellertray_order_payment_for_method(tenant_id,order_id,assi
 from sellertray_branch_customer_payment_fixture;
 select extensions.ok((select public.sellertray_remote_checkout_initialization_allowed_internal(id) from qa_remote_payment),
  'Existing enabled remote method passes the shared initiation gate');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.ok((select not public.sellertray_whatsapp_order_payment_available_internal(tenant_id,order_id)
+ from sellertray_branch_customer_payment_fixture),'Uncovered order Branch blocks WhatsApp offers under active Business');
+select extensions.ok((select not public.sellertray_remote_checkout_initialization_allowed_internal(id) from qa_remote_payment),
+ 'Uncovered Branch blocks new WhatsApp gateway initialization');
+select extensions.ok((select not public.sellertray_remote_checkout_initialization_allowed_internal(payment_id)
+ from sellertray_branch_customer_payment_fixture),'Non-WhatsApp checkout rechecks the persisted Branch');
+select extensions.throws_ok((select format('select public.create_sellertray_order_payment_for_method(%L,%L,%L,%L,null,%L,null)',
+ tenant_id,order_id,assigned_bank_id,'initiated','restricted-new') from sellertray_branch_customer_payment_fixture),
+ '42501','Active Branch access required for new payments','Uncovered Branch cannot initiate a new bank payment');
+select extensions.is((select public.create_sellertray_order_payment_for_method(tenant_id,order_id,assigned_bank_id,'initiated',null,'wa:branch-test',null)
+ from sellertray_branch_customer_payment_fixture),(select id from qa_remote_payment),'Exact retry survives loss of Branch coverage');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 update public.tenant_subscriptions s set status='suspended'
 from sellertray_branch_customer_payment_fixture f where s.tenant_id=f.tenant_id;
 select extensions.ok((select not public.sellertray_whatsapp_order_payment_available_internal(tenant_id,order_id)
