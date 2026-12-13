@@ -219,6 +219,8 @@ select public.create_sellertray_order_payment_for_method(tenant_id,order_id,assi
 from sellertray_branch_customer_payment_fixture;
 select extensions.ok((select public.sellertray_remote_checkout_initialization_allowed_internal(id) from qa_remote_payment),
  'Existing enabled remote method passes the shared initiation gate');
+-- Mirror the service-only checkout caller for the entitlement resolver.
+select set_config('request.jwt.claim.role','service_role',true);
 create or replace function sellertray_private.management_candidate_enforced()
  returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
 select extensions.ok((select not public.sellertray_whatsapp_order_payment_available_internal(tenant_id,order_id)
