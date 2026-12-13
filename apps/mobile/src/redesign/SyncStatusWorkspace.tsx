@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type { OfflinePosSale } from '../data/offlineSalesRepository';
+import { offlineIntentLabel, canDiscardOfflineSale } from '../data/offlineSyncPresentation';
 import { sellerTrayTheme as theme } from '../theme/sellerTrayTheme';
 import { useSellerTrayAppearance } from '../theme/AppearanceContext';
 
@@ -14,25 +15,28 @@ export function SyncStatusWorkspace({ sales, syncing, onSync, onDiscard, onClose
   const failed = sales.filter((sale) => sale.status === 'failed').length;
   const synced = sales.filter((sale) => sale.status === 'synced').length;
 
-  function confirmDiscard(sale: OfflinePosSale) {
-    if (sale.completionIntent === 'cash') {
-      Alert.alert('Sale must be reconciled', 'This cash sale was recorded offline and cannot be discarded. Sync it or review the conflict so cash and stock history remain complete.');
+  function reviewOrDiscard(sale: OfflinePosSale) {
+    if (!canDiscardOfflineSale(sale)) {
+      Alert.alert('Sale must be reconciled', 'This sale has payment intent or an earlier sync attempt. Keep its record and review the conflict or sync again when access and connectivity allow. Payment and stock history must remain complete.');
       return;
     }
-    Alert.alert('Discard held sale?', 'This removes the device copy of an uncompleted held draft.', [
+    Alert.alert('Discard held sale?', 'This removes the device copy of an unattempted held draft.', [
       { text: 'Keep sale', style: 'cancel' },
-      { text: 'Discard', style: 'destructive', onPress: () => void onDiscard(sale.clientReference) },
+      { text: 'Discard', style: 'destructive', onPress: () => {
+        void onDiscard(sale.clientReference).catch(error => Alert.alert('Sale kept', error instanceof Error ? error.message : 'Review this sale before discarding.'));
+      } },
     ]);
   }
 
   return <View style={styles.stack}>
     <View style={styles.topRow}><Pressable onPress={onClose} style={[styles.backButton, dark && darkStyles.card]}><Ionicons name="arrow-back" size={19} color={dark ? theme.colors.cloud : theme.colors.navy} /></Pressable><View><Text style={[styles.eyebrow, dark && darkStyles.body]}>SYNC STATUS</Text><Text style={[styles.title, dark && darkStyles.title]}>Offline sales</Text></View></View>
-    <View style={styles.safetyCard}><Ionicons name="shield-checkmark-outline" size={22} color={theme.colors.greenDark} /><Text style={styles.safetyText}>Offline cash sales keep their customer, Branch, unit, configured price, selling price and stock snapshots. Reconnect to reconcile them through the same governed sale, payment and inventory commands. Conflicts stop for review instead of rewriting history.</Text></View>
+    <View style={styles.safetyCard}><Ionicons name="shield-checkmark-outline" size={22} color={theme.colors.greenDark} /><Text style={styles.safetyText}>Offline sales keep their original customer, Branch, unit, prices and payment evidence. Reconnect to reconcile through SellerTray. Synced means the record reached SellerTray, not that every payment is verified. Conflicts stop for review.</Text></View>
     <View style={styles.metrics}><Metric label="Waiting" value={pending} dark={dark} /><Metric label="Needs review" value={needsReview} dark={dark} /><Metric label="Failed" value={failed} dark={dark} /><Metric label="Synced" value={synced} dark={dark} /></View>
     <Pressable disabled={syncing || pending + failed === 0} onPress={() => void onSync()} style={[styles.syncButton, (syncing || pending + failed === 0) && styles.disabled]}>{syncing ? <ActivityIndicator color={theme.colors.white} /> : <Ionicons name="sync-outline" size={19} color={theme.colors.white} />}<Text style={styles.syncText}>{syncing ? 'Syncing sales…' : 'Sync now'}</Text></Pressable>
-    {!sales.length ? <View style={[styles.empty, dark && darkStyles.card]}><Ionicons name="cloud-done-outline" size={30} color={theme.colors.greenDark} /><Text style={[styles.saleTitle, dark && darkStyles.title]}>Nothing waiting to sync</Text><Text style={[styles.body, dark && darkStyles.body]}>Offline sales will appear here when SellerTray cannot reach the server.</Text></View> : <View style={styles.list}>{sales.map((sale) => <View key={sale.clientReference} style={[styles.saleCard, dark && darkStyles.card]}><View style={styles.saleHead}><View style={styles.flex}><Text style={[styles.saleTitle, dark && darkStyles.title]}>{formatMoney(sale.total, sale.currency)}</Text><Text style={[styles.meta, dark && darkStyles.body]}>{sale.branchName} · {formatDate(sale.createdAt)}</Text></View><Status status={sale.status} /></View><Text style={[styles.customer, dark && darkStyles.title]}>{sale.customerName || sale.customerPhone || 'Walk-in Customer'}</Text><Text style={[styles.lines, dark && darkStyles.body]}>{sale.lines.map((line) => `${formatQty(line.quantity)} ${line.uomName} ${line.productName} @ ${formatMoney(line.sellingPrice, sale.currency)}`).join(' · ')}</Text><Text style={[styles.mode, dark && darkStyles.body]}>{sale.completionIntent === 'cash' ? 'Cash recorded offline · reconciliation required' : 'Held draft · not completed'}</Text>{sale.lastError ? <Text style={styles.error}>{sale.lastError}</Text> : null}<View style={styles.foot}><Text style={[styles.meta, dark && darkStyles.body]}>Ref {sale.clientReference.slice(0, 8)} · {sale.attempts} attempt{sale.attempts === 1 ? '' : 's'}</Text>{sale.status !== 'synced' ? <Pressable onPress={() => confirmDiscard(sale)}><Text style={sale.completionIntent === 'cash' ? styles.reviewText : styles.discard}> {sale.completionIntent === 'cash' ? 'Review' : 'Discard'} </Text></Pressable> : null}</View></View>)}</View>}
+    {!sales.length ? <View style={[styles.empty, dark && darkStyles.card]}><Ionicons name="cloud-done-outline" size={30} color={theme.colors.greenDark} /><Text style={[styles.saleTitle, dark && darkStyles.title]}>Nothing waiting to sync</Text><Text style={[styles.body, dark && darkStyles.body]}>Offline sales will appear here when SellerTray cannot reach the server.</Text></View> : <View style={styles.list}>{sales.map((sale) => <View key={sale.clientReference} style={[styles.saleCard, dark && darkStyles.card]}><View style={styles.saleHead}><View style={styles.flex}><Text style={[styles.saleTitle, dark && darkStyles.title]}>{formatMoney(sale.total, sale.currency)}</Text><Text style={[styles.meta, dark && darkStyles.body]}>{sale.branchName} · {formatDate(sale.createdAt)}</Text></View><Status status={sale.status} /></View><Text style={[styles.customer, dark && darkStyles.title]}>{sale.customerName || sale.customerPhone || 'Walk-in Customer'}</Text><Text style={[styles.lines, dark && darkStyles.body]}>{sale.lines.map((line) => `${formatQty(line.quantity)} ${line.uomName} ${line.productName} @ ${formatMoney(line.sellingPrice, sale.currency)}`).join(' · ')}</Text><Text style={[styles.mode, dark && darkStyles.body]}>{offlineIntentLabel(sale)}</Text>{sale.lastError ? <Text style={styles.error}>{sale.lastError}</Text> : null}<View style={styles.foot}><Text style={[styles.meta, dark && darkStyles.body]}>Ref {sale.clientReference.slice(0, 8)} · {sale.attempts} attempt{sale.attempts === 1 ? '' : 's'}</Text>{sale.status !== 'synced' ? <Pressable onPress={() => reviewOrDiscard(sale)}><Text style={canDiscardOfflineSale(sale) ? styles.discard : styles.reviewText}> {canDiscardOfflineSale(sale) ? 'Discard' : 'Review'} </Text></Pressable> : null}</View></View>)}</View>}
   </View>;
 }
+
 
 function Metric({ label, value, dark }: { label: string; value: number; dark: boolean }) { return <View style={[styles.metric, dark && darkStyles.card]}><Text style={[styles.metricValue, dark && darkStyles.title]}>{value}</Text><Text style={[styles.meta, dark && darkStyles.body]}>{label}</Text></View>; }
 function Status({ status }: { status: OfflinePosSale['status'] }) { const label = status === 'pending' ? 'Waiting' : status === 'syncing' ? 'Syncing' : status === 'needs_review' ? 'Needs review' : status === 'failed' ? 'Failed' : 'Synced'; return <View style={[styles.status, status === 'synced' ? styles.good : status === 'needs_review' || status === 'failed' ? styles.bad : styles.waiting]}><Text style={styles.statusText}>{label}</Text></View>; }
