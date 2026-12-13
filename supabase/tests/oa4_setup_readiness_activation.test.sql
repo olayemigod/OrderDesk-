@@ -674,6 +674,22 @@ begin
    perform public.platform_admin_assign_branch_setup_service_area(f.admin_user_id,t,b,area,'Fixture coverage');
    appointment:=public.platform_admin_schedule_branch_setup(f.admin_user_id,t,purchase,b,worker,area,
      now()+interval '3 days',now()+interval '3 days 1 hour',null,null,gen_random_uuid(),'Fixture schedule');
+   -- A claimed test receipt is insufficient. Supply independent synthetic
+   -- register, printer and completed job rows for this exact Branch.
+   insert into public.sellertray_registers(tenant_id,branch_id,code,name,is_default,is_active)
+   values(t,b,'EXPM','Expiry register',false,true);
+   insert into public.sellertray_printers(tenant_id,branch_id,register_id,display_name,transport,
+     hardware_identifier,paper_width_mm,is_default,is_active,created_by_user_id)
+   select t,b,r.id,'Expiry printer','bluetooth','EXP-BT-2',58,true,true,f.owner_user_id
+   from public.sellertray_registers r where r.tenant_id=t and r.branch_id=b and r.code='EXPM';
+   insert into public.sellertray_print_jobs(tenant_id,branch_id,register_id,printer_id,job_type,
+     request_key,status,transport,printer_name,hardware_identifier,paper_width_mm,
+     content_snapshot,requested_by_user_id,requested_at,started_at,completed_at)
+   select t,b,p.register_id,p.id,'test','expiry-proof-'||p.id::text,'printed','bluetooth',
+     p.display_name,p.hardware_identifier,p.paper_width_mm,
+     jsonb_build_object('formatVersion',1,'documentType','test','title','Expiry receipt test'),
+     f.owner_user_id,now(),now(),now()
+   from public.sellertray_printers p where p.tenant_id=t and p.branch_id=b and p.hardware_identifier='EXP-BT-2';
    perform public.platform_admin_transition_branch_setup(f.admin_user_id,t,appointment,'completed',gen_random_uuid(),
      'Fixture completed',jsonb_set(e,'{equipment,0,identifier}','"EXP-BT-2"')) from oa4_evidence;
    evidence:=sellertray_private.assess_sellertray_complimentary_prerequisites_internal(t,b);
