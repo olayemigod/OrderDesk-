@@ -31,7 +31,7 @@ begin
  body:=pg_get_functiondef('public.get_sellertray_cash_shift_management_detail(uuid,uuid)'::regprocedure);
  anchor:='return jsonb_build_object(';
  if length(body)-length(replace(body,anchor,''))<>length(anchor)
-    or strpos(body,'v_can_correct:=')=0 or strpos(body,'v_can_review:=')=0 then
+    or body !~ 'v_can_correct\s*:=' or body !~ 'v_can_review\s*:=' then
    raise exception 'Unexpected shift detail projection';
  end if;
  execute replace(body,anchor,$new$if sellertray_private.management_candidate_enforced() then

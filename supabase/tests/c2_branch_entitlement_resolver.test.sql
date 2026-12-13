@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(152);
+select extensions.plan(156);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -650,6 +650,7 @@ declare
  baseline text;
  result jsonb;
  supplier uuid;
+ customer uuid;
  cashier uuid:=gen_random_uuid();
  category uuid;
  home uuid;
@@ -675,7 +676,37 @@ begin
    category:=(public.manage_sellertray_expense_category(f.tenant_id,'create',null,'Recovery test category')->>'id')::uuid;
    result:=jsonb_build_object('oneActive',supplier is not null,'configured',
      category is not null and public.save_sellertray_tax_settings(f.tenant_id,true,7.5,true)->>'configurationId' is not null);
+   customer:=public.create_sellertray_customer(f.tenant_id,'Identity proof','+2348000012345',null);
+   perform public.upsert_sellertray_whatsapp_catalog_settings(f.tenant_id,f.actor_user_id,'C2-CATALOG');
+   perform public.set_sellertray_whatsapp_catalog_item_mapping(f.tenant_id,f.actor_user_id,product,'C2-CATALOG','MIXED-1','manual');
+   result:=result||jsonb_build_object('mapped',exists(select from public.catalog_items
+      where tenant_id=f.tenant_id and id=product and whatsapp_product_retailer_id='MIXED-1'));
+   begin
+     perform public.clear_sellertray_whatsapp_catalog_item_mapping(f.tenant_id,cashier,product);
+   exception when raise_exception then
+     if sqlerrm not like 'Only the business Owner or Manager%' then raise; end if;
+     result:=result||'{"staffDenied":true}'::jsonb;
+   end;
    execute replace(baseline,'statement_timestamp()','''2027-03-16T00:00:00Z''::timestamptz');
+   begin
+     perform public.create_sellertray_customer(f.tenant_id,'Denied customer','+2348000012346',null);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('createDenied',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.update_sellertray_customer_profile(f.tenant_id,customer,'Denied edit',null);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('editDenied',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   result:=result||jsonb_build_object('sameIdentity',
+     public.resolve_sellertray_pos_customer(f.tenant_id,customer,null,null)=customer and
+     exists(select from public.customers where id=customer and tenant_id=f.tenant_id and display_name='Identity proof'));
+   begin
+     perform public.clear_sellertray_whatsapp_catalog_item_mapping(f.tenant_id,f.actor_user_id,product);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('mappingPreserved',exists(select from public.catalog_items
+       where tenant_id=f.tenant_id and id=product and whatsapp_product_retailer_id='MIXED-1'));
+   end;
    begin
      perform public.set_sellertray_product_active(f.tenant_id,product,false);
    exception when insufficient_privilege then
@@ -807,6 +838,10 @@ select extensions.ok(proof @> '{"route":true,"connection":true}', 'Restricted Bu
 select extensions.ok(proof @> '{"method":true,"gateway":true}', 'Restricted Business cannot change payment methods or connect gateways') from management_result;
 select extensions.ok(proof @> '{"noGateway":true,"noWhatsapp":true,"disconnect":true}', 'Only a current Owner can disconnect credentials without commercial access') from management_result;
 select extensions.ok(proof @> '{"product":true,"unit":true,"preserved":true}', 'All-expired settings preserve active product and pack conversion') from management_result;
+select extensions.ok(proof @> '{"mapped":true,"staffDenied":true}', 'One entitled Branch permits catalogue management without granting Staff access') from management_result;
+select extensions.ok(proof @> '{"mappingPreserved":true}', 'Losing all terms preserves existing WhatsApp mappings') from management_result;
+select extensions.ok(proof @> '{"createDenied":true,"editDenied":true}', 'Expired Business cannot create or edit shared customer records') from management_result;
+select extensions.ok(proof @> '{"sameIdentity":true}', 'Existing customer lookup keeps the original identity and name') from management_result;
 select extensions.ok(proof @> '{"barcode":true}', 'Barcode creation cannot bypass product management') from management_result;
 select extensions.ok(proof @> '{"assignment":true}', 'Payment assignment checks Business entitlement before updating mappings') from management_result;
 select extensions.ok(proof @> '{"posPolicy":true}', 'Restricted Business cannot change POS policy') from management_result;
