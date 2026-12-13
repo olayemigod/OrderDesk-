@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(8);
+select extensions.plan(11);
 
 -- The reviewed direct-write set is deliberately small. Fail on new grant
 -- surfaces (including independent column grants), not just changed RLS text.
@@ -86,6 +86,22 @@ select extensions.is(
   false,'Denied Staff write preserves existing setting'
 );
 reset role;
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+set local role authenticated;
+select set_config('request.jwt.claim.sub',(select owner_id::text from c2_notify_fixture),true);
+select extensions.throws_ok(
+ 'update public.tenant_notification_settings set notify_received=true where tenant_id=(select tenant_id from c2_notify_fixture)',
+ '42501','An entitled Branch is required for shared Business changes',
+ 'An active legacy subscription alone cannot unlock Mobile preference edits');
+select extensions.is((select notify_received from public.tenant_notification_settings
+ where tenant_id=(select tenant_id from c2_notify_fixture)),false,'Restricted update preserves notification delivery settings');
+reset role;
+select extensions.ok(not exists(select from unnest(array['anon','authenticated','service_role']) r(name)
+ where has_function_privilege(name,'sellertray_private.guard_shared_notification_preferences()','execute')),
+ 'The preference guard cannot be called as a public command');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 update public.tenant_subscriptions set status='suspended' where tenant_id=(select tenant_id from c2_notify_fixture);
 set local role authenticated;
 select set_config('request.jwt.claim.sub',(select owner_id::text from c2_notify_fixture),true);

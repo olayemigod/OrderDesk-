@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(164);
+select extensions.plan(166);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -707,6 +707,9 @@ begin
    result:=result||jsonb_build_object('accepted',exists(select from public.tenant_members
      where tenant_id=f.tenant_id and user_id=invitee and role='manager'));
    perform public.change_orderdesk_team_member(f.tenant_id,f.actor_user_id,invitee,'remove',null);
+   update public.tenant_notification_settings set notify_ready=false where tenant_id=f.tenant_id;
+   result:=result||jsonb_build_object('preferences',exists(select from public.tenant_notification_settings
+     where tenant_id=f.tenant_id and not notify_ready));
    customer:=public.create_sellertray_customer(f.tenant_id,'Identity proof','+2348000012345',null);
    perform public.upsert_sellertray_whatsapp_catalog_settings(f.tenant_id,f.actor_user_id,'C2-CATALOG');
    perform public.set_sellertray_whatsapp_catalog_item_mapping(f.tenant_id,f.actor_user_id,product,'C2-CATALOG','MIXED-1','manual');
@@ -742,6 +745,12 @@ begin
    end;
    perform public.cancel_orderdesk_team_invitation(f.tenant_id,f.actor_user_id,pending_id);
    result:=result||jsonb_build_object('cancelled',exists(select from public.tenant_invitations where id=pending_id and status='cancelled'));
+   begin
+     update public.tenant_notification_settings set notify_ready=true where tenant_id=f.tenant_id;
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('preferenceDenied',sqlerrm='An entitled Branch is required for shared Business changes'
+       and exists(select from public.tenant_notification_settings where tenant_id=f.tenant_id and not notify_ready));
+   end;
    begin
      perform public.create_sellertray_customer(f.tenant_id,'Denied customer','+2348000012346',null);
    exception when insufficient_privilege then
@@ -881,6 +890,8 @@ begin
 end;
 $proof$;
 create temp table management_result as select pg_temp.management_proof() proof;
+select extensions.ok(proof @> '{"preferences":true}', 'An Owner with an entitled Branch can update Business notifications') from management_result;
+select extensions.ok(proof @> '{"preferenceDenied":true}', 'Expiry of the last term freezes the existing preferences') from management_result;
 select extensions.ok(proof @> '{"wrongIdentity":true}', 'Acceptance still requires the invited identity') from management_result;
 select extensions.ok(proof @> '{"demoted":true}', 'A former Owner cannot grant Manager access after demotion') from management_result;
 select extensions.ok(proof @> '{"accepted":true}', 'One entitled Branch permits authorised acceptance') from management_result;
