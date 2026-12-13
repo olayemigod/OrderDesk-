@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(10);
+select extensions.plan(26);
 
 select extensions.ok(
   strpos(pg_get_functiondef('public.save_sellertray_purchase_order(uuid,uuid,uuid,uuid,text,date,text,jsonb)'::regprocedure),'sellertray_current_branch_operational_access_internal(p_tenant_id,p_branch_id,v_user_id)')>0
@@ -64,5 +64,57 @@ select set_config('request.jwt.claim.sub',actor_id::text,true) from c2_purchase_
 select extensions.is((select public.place_sellertray_purchase_order(tenant_id,po_id)->>'status' from c2_purchase_fixture),'ordered','Owner places purchase after Branch becomes active');
 select extensions.is((select public.place_sellertray_purchase_order(tenant_id,po_id)->>'idempotentReplay' from c2_purchase_fixture),'true','Repeated placement reuses existing order');
 select extensions.is((select count(*)::int from public.inventory_movements m join c2_purchase_fixture f on m.tenant_id=f.tenant_id and m.catalog_item_id=f.product_id),0,'Purchase draft and placement do not post stock before receipt');
+-- Recovery uses only the persisted obligation. No new procurement or stock.
+create temp table pending_purchase as select tenant_id,
+ (public.save_sellertray_purchase_order(tenant_id,null,branch_id,supplier_id,'RECOVERY-DRAFT',null,null,items)->>'purchaseOrderId')::uuid draft
+ from c2_purchase_fixture;
+update public.tenant_subscriptions set status='grace',grace_ends_at=now()-interval '1 day'
+ where tenant_id=(select tenant_id from c2_purchase_fixture);
+select extensions.throws_ok($q$select public.record_sellertray_supplier_payment(tenant_id,po_id,'late','bank_transfer',10,now()-interval '2 days',null)
+ from c2_purchase_fixture$q$,'42501',null,'Backdating a payment cannot qualify an order created after expiry');
+update public.tenant_subscriptions set status='suspended' where tenant_id=(select tenant_id from c2_purchase_fixture);
+select extensions.throws_ok($q$select public.record_sellertray_supplier_payment(tenant_id,po_id,'blocked','bank_transfer',10,null,null)
+ from c2_purchase_fixture$q$,'42501',null,'Suspension cannot use the expiry exception');
+update public.tenant_subscriptions set status='grace',grace_ends_at=now() where tenant_id=(select tenant_id from c2_purchase_fixture);
+select set_config('request.jwt.claim.sub',staff_id::text,true) from c2_purchase_fixture;
+select extensions.throws_ok($q$select public.record_sellertray_supplier_payment(tenant_id,po_id,'staff','bank_transfer',10,null,null)
+ from c2_purchase_fixture$q$,'42501',null,'Staff cannot use commercial expiry to gain management authority');
+select set_config('request.jwt.claim.sub',actor_id::text,true) from c2_purchase_fixture;
+select extensions.throws_ok($q$select public.place_sellertray_purchase_order(tenant_id,draft) from pending_purchase$q$,
+ '42501',null,'Existing drafts cannot become new obligations after expiry');
+select extensions.throws_ok($q$select public.receive_sellertray_purchase_order(f.tenant_id,f.po_id,'blocked-receipt',null,
+ jsonb_build_array(jsonb_build_object('purchaseOrderItemId',i.id,'quantity',1)))
+ from c2_purchase_fixture f join public.sellertray_purchase_order_items i on i.purchase_order_id=f.po_id$q$,
+ '42501',null,'Recovery cannot post a stock receipt');
+select extensions.throws_ok($q$select public.record_sellertray_supplier_payment(tenant_id,draft,'draft','bank_transfer',10,null,null)
+ from pending_purchase$q$,'42501',null,'A draft is not a payable obligation');
+select extensions.is((select public.cancel_sellertray_purchase_order(tenant_id,draft,'Discard unused draft')->>'status'
+ from pending_purchase),'cancelled','Unposted draft can be cancelled after expiry');
+
+create temp table payment_proof as select tenant_id,po_id,
+ public.record_sellertray_supplier_payment(tenant_id,po_id,'REC-001','bank_transfer',60,now(),'Transfer evidence') result
+ from c2_purchase_fixture;
+select extensions.ok((select result @> '{"outstandingAmount":40,"paidAmount":60,"idempotentReplay":false}'
+ from payment_proof),'Partial settlement reduces only the existing payable');
+select extensions.ok((select public.record_sellertray_supplier_payment(tenant_id,po_id,'REC-001','bank_transfer',60,now(),'Transfer evidence')
+ @> jsonb_build_object('idempotentReplay',true,'paymentId',result->>'paymentId') from payment_proof),'Exact retry reuses payment');
+select extensions.throws_ok($q$select public.record_sellertray_supplier_payment(tenant_id,po_id,'REC-001','bank_transfer',30,now(),'Transfer evidence')
+ from payment_proof$q$,'23505',null,'Changed evidence cannot reuse the same reference');
+select extensions.throws_ok($q$select public.record_sellertray_supplier_payment(tenant_id,po_id,'REC-002','bank_transfer',41,null,null)
+ from payment_proof$q$,'23514',null,'Overpayment remains forbidden');
+select extensions.throws_ok($q$select public.cancel_sellertray_purchase_order(tenant_id,po_id,'Cancel paid order') from payment_proof$q$,
+ '23514',null,'Effective payments prevent cancellation');
+select extensions.ok((select public.reverse_sellertray_supplier_payment(tenant_id,(result->>'paymentId')::uuid,'Bank transfer returned')
+ @> '{"outstandingAmount":100,"paidAmount":0,"idempotentReplay":false}' from payment_proof),'Reversal restores the exact balance');
+select extensions.ok((select public.reverse_sellertray_supplier_payment(tenant_id,(result->>'paymentId')::uuid,'Bank transfer returned')
+ @> '{"idempotentReplay":true}' from payment_proof),'Reversal replay creates no second adjustment');
+select extensions.is((select public.cancel_sellertray_purchase_order(tenant_id,po_id,'Unposted order withdrawn')->>'status'
+ from payment_proof),'cancelled','Reversed unposted order can be cancelled');
+select extensions.ok((select (select count(*) from public.sellertray_supplier_payments where purchase_order_id=f.po_id)=1
+ and (select count(*) from public.sellertray_supplier_payment_reversals where purchase_order_id=f.po_id
+ and reversed_by=f.actor_id and reason='Bank transfer returned')=1
+ and not exists(select from public.inventory_movements where tenant_id=f.tenant_id)
+ from c2_purchase_fixture f),'One payment, one attributed reversal and no stock movement');
+
 select * from extensions.finish();
 rollback;
