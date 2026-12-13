@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(24);
+select extensions.plan(26);
 
 create temp table sellertray_cash_lifecycle_fixture (
   tenant_id uuid not null,
@@ -96,6 +96,41 @@ from sellertray_cash_lifecycle_fixture;
 
 -- Exercise the exact grace boundary in a nested rollback, preserving the
 -- original open shift for the separate suspension and retirement regressions.
+-- Exercise the persisted commercial event, including an active legacy row.
+-- Each rehearsal restores the original open shift and subscription.
+create function pg_temp.term_close_proof(kind text,cutoff timestamptz) returns text
+language plpgsql as $test$
+declare
+ f sellertray_cash_lifecycle_fixture%rowtype;
+ outcome text;
+begin
+ select * into strict f from sellertray_cash_lifecycle_fixture;
+ begin
+   perform set_config('request.jwt.claim.role','service_role',true);
+   update public.tenant_subscriptions set plan_code='business',status='active',
+     current_period_start=cutoff-interval '1 month',current_period_end=cutoff,
+     trial_ends_at=null,grace_ends_at=null where tenant_id=f.tenant_id;
+   insert into public.sellertray_commercial_entitlement_events(
+     tenant_id,plan_code,event_type,idempotency_key,effective_from,effective_until,payload,reason)
+   values(f.tenant_id,'business',kind,'shift-cutoff:'||f.tenant_id::text,
+     cutoff-interval '1 month',cutoff,'{"test":"shift_cutoff"}','Shift cutoff contract');
+   if public.orderdesk_subscription_can_write(f.tenant_id) is not false then
+     raise exception 'Fixture must be commercially expired';
+   end if;
+   begin
+     outcome:=public.close_sellertray_cash_shift(f.tenant_id,f.shift_id,115,null,f.owner_user_id)->>'status';
+   exception when insufficient_privilege then outcome:=sqlerrm;
+   end;
+   raise exception 'Restore shift and entitlement' using errcode='ZX905';
+ exception when sqlstate 'ZX905' then return outcome;
+ end;
+end;
+$test$;
+select extensions.is(pg_temp.term_close_proof('installment.provisional_activated',now()-interval '1 day'),
+ 'SellerTray subscription is read-only','An expired installment cannot cover a shift opened after its cutoff');
+select extensions.is(pg_temp.term_close_proof('installment.full_entitlement_released',now()),
+ 'closed','An expired full term permits closure of an existing shift at the cutoff');
+
 create function pg_temp.expired_close_proof() returns jsonb language plpgsql as $proof$
 declare
  f sellertray_cash_lifecycle_fixture%rowtype;
