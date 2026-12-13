@@ -170,5 +170,11 @@ select extensions.ok((select o.amount_paid=200 and o.fulfilled_at=b.fulfilled_at
  from expired_bank b join public.orders o on o.id=b.order_id join public.order_financial_documents d
  on d.order_id=b.order_id and d.document_type='invoice'),'Verification preserves fulfilment, invoice and single stock posting');
 
+select extensions.ok(not exists(select from sellertray_private.receivable_projection_proof)
+ and not has_table_privilege('authenticated','sellertray_private.receivable_projection_proof','INSERT')
+ and not has_table_privilege('service_role','sellertray_private.receivable_projection_proof','INSERT'),
+ 'Projection proof is consumed once and cannot be supplied by clients or gateway');
+select extensions.throws_ok($q$update public.orders set updated_at=clock_timestamp()
+ where id=(select order_id from expired_bank)$q$,'42501',null,'Direct order edits remain blocked after confirmation');
 select * from extensions.finish();
 rollback;
