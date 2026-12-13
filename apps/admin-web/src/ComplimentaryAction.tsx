@@ -81,7 +81,7 @@ export default function ComplimentaryAction({ session, tenantId, target, close, 
     {busy && <p role="status">{commandId ? 'Saving…' : 'Checking access…'}</p>}
     {error && <div className="workspace-banner error" role="alert">{error}</div>}
     {(plans.length > 0 || term) && <>
-      {granting && !commandId && <div className="workspace-form-grid">
+      {granting && !commandId && <div className="workspace-field-grid two">
         <label>Published plan<select value={planId} onChange={e => { setPlan(e.target.value); setCycle(''); }}>
           <option value="">Choose a plan</option>{plans.map(p => <option key={p.id} value={p.id}>{p.name} · v{p.version}</option>)}
         </select></label>
@@ -95,7 +95,7 @@ export default function ComplimentaryAction({ session, tenantId, target, close, 
       </div>}
       {term && <p>{term.name} · Scheduled end {new Date(term.endsAt).toLocaleString()}. Revoking ends this term immediately.</p>}
       {granting && <p>Starts on confirmation. No payment or automatic renewal. Existing obligations remain due.</p>}
-      {commandId ? <div className="workspace-banner info">
+      {commandId ? <div className="workspace-banner info" style={{ overflowWrap: 'anywhere' }}>
         {granting && <p>{plan?.name} · v{plan?.version} · {cycle} · {days} days · {purposes.find(p => p[0] === purpose)?.[1]}</p>}
         <p>Reason for {operation} — {reason}</p>
         <p>This records a Branch term change and keeps the current Business access rules in place.</p>
@@ -105,6 +105,9 @@ export default function ComplimentaryAction({ session, tenantId, target, close, 
         onClick={() => void submit()}>{error ? 'Retry same request' : 'Confirm ' + operation}</button>
         : <button type="button" className="workspace-button primary" disabled={busy || !valid}
           onClick={() => setCommand(crypto.randomUUID())}>Review {operation}</button>}
+      {/* After submission the outcome may be uncertain. Only replay the reviewed command. */}
+      {commandId && !busy && !error && <button type="button" className="workspace-button secondary"
+        onClick={() => setCommand('')}>Edit details</button>}
     </>}
     <button type="button" className="workspace-button secondary" disabled={busy && !!commandId} onClick={close}>Close</button>
   </section>;

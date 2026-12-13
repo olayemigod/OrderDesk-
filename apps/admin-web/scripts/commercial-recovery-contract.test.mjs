@@ -74,3 +74,12 @@ test('Complimentary changes retain the authenticated JWT and a stable command on
   assert.ok(panel.includes('result.commandId !== commandId') && panel.includes('result.branchId !== branchId'));
   assert.ok(panel.includes('result.branchSubscriptionId !== term?.id'));
 });
+
+test('Complimentary drafts can be corrected before submission and stay scoped to the administrator and Business', () => {
+  const panel = read('../src/ComplimentaryAction.tsx');
+  const workspace = read('../src/CommercialAdminWorkspaces.tsx');
+  assert.ok(workspace.includes('<AdminBranchAccess key={JSON.stringify([tenantId,session.user.id])}'));
+  assert.ok(panel.includes('workspace-field-grid two'));
+  assert.match(panel, /commandId && !busy && !error && <button[^>]*onClick=\{\(\) => setCommand\(''\)\}>Edit details/);
+  assert.equal(panel.split("setCommand('')").length, 2);
+});
