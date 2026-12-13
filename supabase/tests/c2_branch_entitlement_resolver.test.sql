@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(166);
+select extensions.plan(170);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -647,6 +647,65 @@ select extensions.ok(not sellertray_private.management_candidate_enforced()
  and not has_function_privilege('authenticated','sellertray_private.check_branch_configuration(uuid,uuid,uuid,boolean,boolean)','EXECUTE')
  and not has_function_privilege('service_role','sellertray_private.check_branch_configuration(uuid,uuid,uuid,boolean,boolean)','EXECUTE'),
  'No external Branch configuration switch or helper access');
+
+-- Exercise both Mobile save routes as the authenticated Owner. The default
+-- Branch is suspended, D has no term and B is the last eligible Branch.
+-- Roll back the clock, switch, role and writes before the other proofs.
+create function pg_temp.settings_expiry_proof() returns jsonb language plpgsql as $proof$
+declare
+ f c2_branch_resolver_fixture%rowtype;
+ baseline text:=pg_get_functiondef('sellertray_private.check_shared_management(uuid,uuid,boolean)'::regprocedure);
+ deadline timestamptz;
+ result jsonb:='{}';
+ saved jsonb;
+begin
+ select * into strict f from c2_branch_resolver_fixture;
+ select entitlement_period_end into strict deadline from public.sellertray_branch_subscriptions
+ where tenant_id=f.tenant_id and id=f.subscription_b_id;
+ begin
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   execute replace(baseline,'statement_timestamp()',format('%L::timestamptz',deadline-interval '1 microsecond'));
+   set local role authenticated;
+   saved:=public.save_sellertray_business_profile(
+     p_tenant_id=>f.tenant_id,p_name=>'Last eligible edit',p_business_email=>'fixture@example.test',
+     p_business_phone=>null,p_business_type=>'Retail',p_logo_url=>null,p_currency=>'NGN',p_timezone=>'Africa/Lagos');
+   update public.tenant_notification_settings set notify_ready=false where tenant_id=f.tenant_id;
+   result:=jsonb_build_object('saved',saved->>'name'='Last eligible edit','preferenceSaved',found);
+   reset role;
+
+   execute replace(baseline,'statement_timestamp()',format('%L::timestamptz',deadline));
+   result:=result||jsonb_build_object('legacyWritable',public.orderdesk_subscription_can_write(f.tenant_id));
+   set local role authenticated;
+   begin
+     perform public.save_sellertray_business_profile(f.tenant_id,'Late edit',null,null,null,null,'NGN','Africa/Lagos');
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('profileDenied',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     update public.tenant_notification_settings set notify_ready=true where tenant_id=f.tenant_id;
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('preferenceDenied',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   reset role;
+   result:=result||jsonb_build_object('preserved',exists(
+     select from public.tenants t join public.tenant_notification_settings n on n.tenant_id=t.id
+     where t.id=f.tenant_id and t.name='Last eligible edit' and t.business_email='fixture@example.test' and not n.notify_ready));
+   raise exception 'Restore settings fixture' using errcode='ZX917';
+ exception when sqlstate 'ZX917' then return result;
+ end;
+end;
+$proof$;
+create temp table settings_expiry_result as select pg_temp.settings_expiry_proof() proof;
+select extensions.ok(proof @> '{"saved":true,"preferenceSaved":true}',
+ 'Owner saves profile and preferences one microsecond before final Branch expiry') from settings_expiry_result;
+select extensions.ok(proof @> '{"legacyWritable":true,"profileDenied":true}',
+ 'Exact Branch expiry blocks the profile RPC despite writable compatibility access') from settings_expiry_result;
+select extensions.ok(proof @> '{"preferenceDenied":true,"preserved":true}',
+ 'Exact expiry blocks the direct preference update and preserves both last valid settings') from settings_expiry_result;
+select extensions.ok(not sellertray_private.management_candidate_enforced() and exists(
+ select from public.tenants t join c2_branch_resolver_fixture f on f.tenant_id=t.id where t.name='C2 Branch Resolver Test'),
+ 'Settings rehearsal restores the original Business and compatibility authority');
 
 create function pg_temp.management_proof() returns jsonb language plpgsql as $proof$
 declare

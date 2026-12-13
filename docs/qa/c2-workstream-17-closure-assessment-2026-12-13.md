@@ -8,7 +8,7 @@ Keep Workstream 17 open. The [baseline database job](https://github.com/olayemig
 
 | Area | Evidence in this change | Remaining verification |
 | --- | --- | --- |
-| Shared management | Product activation, unit deletion and payment assignment join the shared prerequisite. Barcode creation delegates to product save. | Verify merchant-facing settings with one entitled Branch and with none. |
+| Shared management | Product activation, unit deletion and payment assignment join the shared prerequisite. Barcode creation delegates to product save. | The resolver suite exercises authenticated profile and notification writes immediately before and at the last eligible Branch deadline. Verify the corresponding client screens and persisted values in isolation. |
 | New orders | Manual orders use the selected or resolved default Branch. POS drafts use the explicit Branch, edits use the locked order. Existing request fingerprints still govern retries. | Exercise Mobile offline queue, sign-out and Branch switching against isolated Test. |
 | Money | First checkout, payment allocation and new shift opening use the Branch candidate. Void retries require current access. Existing documented or paid drafts cannot be voided. | Exercise provider evidence and outstanding collections across expiry. Compare purchase, cash movement and Business expense paths against independently expired Branches. |
 | Access display | Merchant Web and Mobile validate actor scope and deduct elapsed request time. The server remains authoritative. | Verify refresh, resume, delayed responses, recovery links and exact expiry on a browser and supported devices. |
@@ -31,4 +31,4 @@ Keep the candidate separate from hosted acceptance. The original census predates
 
 The private expiry dispatcher batches at most 100 due terms per invocation. It delegates each Business quota to the existing event worker. No cron entry is installed. Verify competing workers, multiple Businesses, backlog monitoring and retry after lock contention in isolation before scheduling. Expiry of access must never depend on job timing.
 
-The grant and revoke workflow still needs a reviewed Admin transport and browser proof. The readiness action alone does not authorise changes. Keep AAL2 and scoped capabilities, use disposable identities and preserve the server-side command history. Reconcile the remaining compatibility triggers and client paths against the exact proposed cutover commit.
+The grant and revoke workflow now has an authenticated Admin transport in commit 07432a5. Browser acceptance and independent review remain pending. The readiness action alone does not authorise changes. Keep AAL2 and scoped capabilities, use disposable identities and preserve the server-side command history. Reconcile the remaining compatibility triggers and client paths against the exact proposed cutover commit.
