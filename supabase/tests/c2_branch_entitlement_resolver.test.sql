@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(114);
+select extensions.plan(115);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -425,6 +425,17 @@ begin
    exception when insufficient_privilege then
      result:=result||jsonb_build_object('profileBlocked',sqlerrm='An entitled Branch is required for shared Business changes');
    end;
+   begin
+     perform public.set_sellertray_member_branch_access(f.tenant_id,gen_random_uuid(),f.branch_b_id,true);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('branchGrantBlocked',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.set_sellertray_member_capability(f.tenant_id,gen_random_uuid(),'can_adjust_stock',true,f.actor_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('capabilityBlocked',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+
    result:=result||jsonb_build_object('unchanged',exists(select from public.sellertray_suppliers
      where tenant_id=f.tenant_id and id=supplier and name='Candidate supplier'));
    raise exception 'Restore compatibility authority' using errcode='ZX908';
@@ -436,6 +447,7 @@ create temp table management_result as select pg_temp.management_proof() proof;
 select extensions.ok(proof @> '{"oneActive":true}', 'An authorised Owner may manage suppliers with one eligible Branch') from management_result;
 select extensions.ok(proof @> '{"blocked":true,"unchanged":true}', 'No eligible Branch prevents supplier edits and preserves history') from management_result;
 select extensions.ok(proof @> '{"uomBlocked":true,"profileBlocked":true}', 'Shared UOM and Business settings deny all-expired candidate changes') from management_result;
+select extensions.ok(proof @> '{"branchGrantBlocked":true,"capabilityBlocked":true}', 'No eligible Branch blocks Staff Branch and capability grants') from management_result;
 select extensions.ok(not sellertray_private.management_candidate_enforced()
  and not has_function_privilege('authenticated','sellertray_private.check_shared_management(uuid,uuid,boolean)','EXECUTE')
  and not has_function_privilege('service_role','sellertray_private.management_candidate_enforced()','EXECUTE'),

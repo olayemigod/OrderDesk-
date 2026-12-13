@@ -76,4 +76,34 @@ begin
  end loop;
 end
 $patch$;
+-- Granting a permission is management. Explicit revocation, resetting
+-- assignments and removing a user retain the separate security path.
+do $patch$
+declare
+ spec record;
+ body text;
+ anchor text;
+ injection text;
+begin
+ for spec in select * from (values
+   ('set_sellertray_member_branch_access(uuid,uuid,uuid,boolean)','p_can_operate','auth.uid()'),
+   ('set_sellertray_member_capability(uuid,uuid,text,boolean,uuid)','p_allowed','p_actor_user_id')
+ ) as targets(signature,decision,actor)
+ loop
+   body:=pg_get_functiondef(('public.'||spec.signature)::regprocedure);
+   anchor:=substr(body,strpos(lower(body),'begin')+5);
+   if strpos(lower(body),'begin')=0 or strpos(body,spec.decision)=0 or strpos(lower(body),'tenant_members')=0 then
+     raise exception 'Unexpected staff authority %',spec.signature;
+   end if;
+   injection:=format($guard$
+  if %s is true then
+    perform sellertray_private.check_shared_management(p_tenant_id,%s,false);
+  end if;
+$guard$,spec.decision,spec.actor);
+   body:=replace(body,'if v_actor_role not in','if v_actor_role is null or v_actor_role not in');
+   execute left(body,strpos(lower(body),'begin')+4)||injection||anchor;
+ end loop;
+end
+$patch$;
+
 commit;

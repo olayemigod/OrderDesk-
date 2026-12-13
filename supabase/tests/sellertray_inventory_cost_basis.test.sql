@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(23);
+select extensions.plan(24);
 
 select extensions.ok(
   to_regclass('public.sellertray_inventory_cost_basis_evidence') is not null,
@@ -93,18 +93,28 @@ insert into public.catalog_items(id,tenant_id,name,sku,price_ngn,is_active,stock
 select product_id,tenant_id,'Historical Cost Product','COST-BASIS',150,true,'Each',false
 from sellertray_cost_basis_fixture;
 
+-- Reproduce an earlier recording within this rollback-only transaction.
+create function pg_temp.fixture_recording_time() returns trigger language plpgsql as $fixture$
+begin
+ new.created_at:=now()-interval '1 hour';
+ return new;
+end
+$fixture$;
+create trigger fixture_recording_time before insert on public.inventory_movements
+ for each row execute function pg_temp.fixture_recording_time();
 update sellertray_cost_basis_fixture set opening_id=public.record_sellertray_inventory_movement(
   tenant_id,branch_id,location_id,product_id,'opening',10,'Each',10,1,
-  'opening_stock','COST-OPEN-001','cost-basis:opening:1','2026-10-17 08:00:00+00'::timestamptz,
+  'opening_stock','COST-OPEN-001','cost-basis:opening:1',now()-interval '2 days',
   user_id,'Verified opening stock','{}'::jsonb,null
 );
 
 update sellertray_cost_basis_fixture set sale_id=public.record_sellertray_inventory_movement(
   tenant_id,branch_id,location_id,product_id,'sale',-4,'Each',4,1,
-  'order','COST-SALE-001','cost-basis:sale:1','2026-10-17 09:00:00+00'::timestamptz,
+  'order','COST-SALE-001','cost-basis:sale:1',now()-interval '47 hours',
   user_id,null,jsonb_build_object('order_id','00000000-0000-0000-0000-000000000201','order_item_id','00000000-0000-0000-0000-000000000202'),null
 );
 
+drop trigger fixture_recording_time on public.inventory_movements;
 select extensions.ok(
   exists(select 1 from public.sellertray_inventory_valuation_entries ve
     where ve.movement_id=(select sale_id from sellertray_cost_basis_fixture)
@@ -236,8 +246,14 @@ update public.tenant_subscriptions set status='suspended' where tenant_id=(selec
 select extensions.throws_ok($q$select public.record_sellertray_inventory_cost_basis(
  tenant_id,opening_id,65,'BLOCK','Suspended Business',gen_random_uuid(),evidence2_id)
  from sellertray_cost_basis_fixture$q$,'42501',null,'Suspension cannot use expiry recovery');
-update public.tenant_subscriptions set status='grace',grace_ends_at=now()
+update public.tenant_subscriptions set status='grace',grace_ends_at=now()-interval '5 minutes'
  where tenant_id=(select tenant_id from sellertray_cost_basis_fixture);
+select extensions.ok(exists(select from sellertray_cost_basis_fixture f
+ join public.inventory_movements m on m.id=f.opening_id
+ join public.tenant_subscriptions s on s.tenant_id=f.tenant_id
+ where s.status='grace' and s.grace_ends_at between greatest(m.created_at,m.business_at) and now()
+ and not public.orderdesk_subscription_can_write(f.tenant_id)),
+ 'Opening predates expired grace and ordinary subscription writes remain blocked');
 select extensions.throws_ok($q$select public.record_sellertray_inventory_cost_basis(
  tenant_id,opening_id,'NaN'::numeric,'INVALID','Nonfinite cost',gen_random_uuid(),evidence2_id)
  from sellertray_cost_basis_fixture$q$,'22023',null,'Recovery rejects nonfinite cost');
