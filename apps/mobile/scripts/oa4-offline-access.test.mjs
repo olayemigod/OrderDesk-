@@ -246,3 +246,35 @@ test('cache denial and storage failure cannot authorize new offline capture', as
     await assert.rejects(accessCache.assertCachedOperationalAccess('a','storage','cashier'),/Connect to SellerTray/);
   } finally {Date.now=original;mockAccess.failWrite=false;}
 });
+
+
+import { offlineIntentLabel, canDiscardOfflineSale } from '../src/data/offlineSyncPresentation.ts';
+const captured = (methodType, amount, confirmNow=true) => ({methodSnapshot:{methodType},amount,confirmNow});
+const presentation = (allocations, overrides={}) => ({completionIntent:'payment',total:100,paymentPlan:{payLater:false,allocations},...overrides});
+test('offline sync labels distinguish captured payment intent from authoritative settlement', () => {
+  assert.equal(offlineIntentLabel({completionIntent:'draft'}),'Held draft · not completed');
+  assert.equal(offlineIntentLabel({completionIntent:'cash'}),'Cash recorded offline');
+  assert.match(offlineIntentLabel({completionIntent:'bank'}),/Bank transfer evidence recorded/);
+  assert.equal(offlineIntentLabel(presentation([captured('cash',100)])),'Payment · Cash');
+  assert.equal(offlineIntentLabel(presentation([captured('card_terminal',100,false)])),'Payment · Card / terminal · check payment verification');
+  assert.equal(offlineIntentLabel(presentation([captured('bank_transfer',100,false)])),'Payment · Bank transfer · check payment verification');
+  assert.equal(offlineIntentLabel(presentation([captured('cash',60),captured('bank_transfer',40,false)])),'Split payment · Cash + Bank transfer · check payment verification');
+  assert.equal(offlineIntentLabel(presentation([captured('cash',50)])),'Partial payment · Cash');
+  assert.equal(offlineIntentLabel(presentation([captured('cash',20),captured('bank_transfer',30,false)])),'Partial split payment · Cash + Bank transfer · check payment verification');
+  assert.equal(offlineIntentLabel(presentation([],{paymentPlan:{payLater:true,allocations:[]}})),'Pay later · full balance recorded as outstanding');
+  assert.equal(offlineIntentLabel(presentation([],{paymentPlan:null})),'Payment details need review');
+  assert.equal(offlineIntentLabel(presentation([captured('cash',10000000)],{total:10000000})),'Payment · Cash');
+});
+test('sync screen discard policy protects payment intent and all attempted sales', () => {
+  for(const completionIntent of ['cash','bank','payment']) {
+    for(const status of ['pending','syncing','failed','needs_review','synced']) {
+      assert.equal(canDiscardOfflineSale({completionIntent,status,attempts:0}),false);
+    }
+  }
+  assert.equal(canDiscardOfflineSale({completionIntent:'draft',status:'pending',attempts:0}),true);
+  for(const status of ['pending','syncing','failed','needs_review','synced']) {
+    assert.equal(canDiscardOfflineSale({completionIntent:'draft',status,attempts:1}),false);
+  }
+  assert.equal(canDiscardOfflineSale({completionIntent:'draft',status:'syncing',attempts:0}),false);
+  assert.equal(canDiscardOfflineSale({completionIntent:'draft',status:'synced',attempts:0}),false);
+});
