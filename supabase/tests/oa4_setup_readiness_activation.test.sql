@@ -560,6 +560,10 @@ from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.id;
 
 select extensions.ok((select bool_and(public.sellertray_branch_subscription_effective_status(id,ends_at)='expired')
  from comp_history),'Both deadlines restrict access before any expiry event is posted');
+select extensions.ok((select bool_and(public.sellertray_branch_subscription_effective_status(id,ends_at-interval '1 microsecond')='active')
+ from comp_history),'Complimentary coverage includes the final instant before each deadline');
+select extensions.ok((select bool_and(public.sellertray_branch_subscription_effective_status(id,starts_at)='active')
+ from comp_history),'Complimentary coverage includes the exact start instant');
 select extensions.ok(sellertray_private.expire_due_sellertray_complimentary_internal(gen_random_uuid())->>'expiredCount'='0',
  'Unrelated Business cannot consume pending expiry work');
 select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id,1)

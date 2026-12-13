@@ -484,6 +484,8 @@ begin
  begin
    execute 'create or replace function sellertray_private.management_candidate_enforced()
      returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   execute replace(pg_get_functiondef('public.sellertray_customer_write_eligible_internal(uuid)'::regprocedure),
+     'statement_timestamp()','''2026-10-17T00:00:00Z''::timestamptz');
    execute replace(baseline,'now()','''2026-10-17T00:00:00Z''::timestamptz');
    insert into public.catalog_items(id,tenant_id,name,sku,price_ngn,is_active,stock_uom,allow_fractional_stock)
      values(product,f.tenant_id,'Candidate inventory','C2-STOCK',100,true,'Each',false);
@@ -524,6 +526,8 @@ begin
    session_id:=(public.start_sellertray_stock_count(f.tenant_id,f.branch_b_id,'B-COUNT','Check variance',f.actor_user_id)->>'countId')::uuid;
    perform public.capture_sellertray_stock_count_item(f.tenant_id,session_id,product,unit_id,3,f.actor_user_id);
    result:=result||jsonb_build_object('review',public.submit_sellertray_stock_count(f.tenant_id,session_id,f.actor_user_id)->>'status');
+   execute replace(pg_get_functiondef('public.sellertray_customer_write_eligible_internal(uuid)'::regprocedure),
+     '2026-10-17T00:00:00Z','2027-03-16T00:00:00Z');
    execute replace(baseline,'now()','''2027-03-16T00:00:00Z''::timestamptz');
    begin
      perform public.update_sellertray_pos_draft_items(f.tenant_id,sale_id,sale_lines);
@@ -662,6 +666,8 @@ begin
  begin
    execute 'create or replace function sellertray_private.management_candidate_enforced()
      returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   execute replace(pg_get_functiondef('public.sellertray_customer_write_eligible_internal(uuid)'::regprocedure),
+     'statement_timestamp()','''2026-10-17T00:00:00Z''::timestamptz');
    execute replace(baseline,'statement_timestamp()','''2026-10-17T00:00:00Z''::timestamptz');
    insert into public.catalog_items(id,tenant_id,name,sku,price_ngn,is_active,stock_uom,allow_fractional_stock)
      values(product,f.tenant_id,'Shared product','C2-SHARED',100,false,'Each',false);
@@ -687,6 +693,8 @@ begin
      if sqlerrm not like 'Only the business Owner or Manager%' then raise; end if;
      result:=result||'{"staffDenied":true}'::jsonb;
    end;
+   execute replace(pg_get_functiondef('public.sellertray_customer_write_eligible_internal(uuid)'::regprocedure),
+     '2026-10-17T00:00:00Z','2027-03-16T00:00:00Z');
    execute replace(baseline,'statement_timestamp()','''2027-03-16T00:00:00Z''::timestamptz');
    begin
      perform public.create_sellertray_customer(f.tenant_id,'Denied customer','+2348000012346',null);
