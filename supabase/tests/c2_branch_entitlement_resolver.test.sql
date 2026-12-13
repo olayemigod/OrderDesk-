@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(130);
+select extensions.plan(135);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -394,6 +394,65 @@ select extensions.ok((select x->>'candidateManagementCommercialEligible'='false'
 
 -- Policy B enforcement rehearsal: replace the private switch and clock
 -- inside a subtransaction only. Supplier writes and DDL roll back together.
+-- Real Branch terms with the server evaluation clock fixed only in this
+-- rolled-back proof. B has coverage, D has no term, then B expires.
+create function pg_temp.stock_scope_proof() returns jsonb language plpgsql as $proof$
+declare
+ f c2_branch_resolver_fixture%rowtype;
+ baseline text;
+ result jsonb:='{}';
+ product uuid:=gen_random_uuid();
+ unit_id uuid;
+ lines jsonb;
+ session_id uuid;
+begin
+ select * into strict f from c2_branch_resolver_fixture;
+ baseline:=pg_get_functiondef('public.sellertray_branch_runtime_cutover_candidate_internal(uuid,uuid,uuid)'::regprocedure);
+ begin
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   execute replace(baseline,'now()','''2026-10-17T00:00:00Z''::timestamptz');
+   insert into public.catalog_items(id,tenant_id,name,sku,price_ngn,is_active,stock_uom,allow_fractional_stock)
+     values(product,f.tenant_id,'Candidate inventory','C2-STOCK',100,true,'Each',false);
+   select id into strict unit_id from public.catalog_item_uoms where tenant_id=f.tenant_id and catalog_item_id=product and lower(uom_name)='each';
+   lines:=jsonb_build_array(jsonb_build_object('catalogItemId',product,'uomId',unit_id,'quantity',1));
+   begin
+     perform public.create_sellertray_stock_transfer(f.tenant_id,f.branch_b_id,f.branch_d_id,'B-D','Missing destination',lines,f.actor_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('destination',sqlerrm='Active Branch access required for stock changes');
+   end;
+   begin
+     perform public.create_sellertray_stock_transfer(f.tenant_id,f.branch_d_id,f.branch_b_id,'D-B','Missing source',lines,f.actor_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('source',sqlerrm='Active Branch access required for stock changes');
+   end;
+   session_id:=(public.start_sellertray_stock_count(f.tenant_id,f.branch_b_id,'B-COUNT','Check variance',f.actor_user_id)->>'countId')::uuid;
+   perform public.capture_sellertray_stock_count_item(f.tenant_id,session_id,product,unit_id,3,f.actor_user_id);
+   result:=result||jsonb_build_object('review',public.submit_sellertray_stock_count(f.tenant_id,session_id,f.actor_user_id)->>'status');
+   execute replace(baseline,'now()','''2027-03-16T00:00:00Z''::timestamptz');
+   begin
+     perform public.apply_sellertray_stock_count(f.tenant_id,session_id,f.actor_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('apply',sqlerrm='Active Branch access required for stock changes');
+   end;
+   result:=result||jsonb_build_object('history',public.get_sellertray_stock_count(f.tenant_id,session_id)->>'status',
+     'neutral',not exists(select from public.inventory_movements where tenant_id=f.tenant_id and catalog_item_id=product)
+       and not exists(select from public.stock_transfers where tenant_id=f.tenant_id and reference in ('B-D','D-B')));
+   raise exception 'Restore inventory fixture' using errcode='ZX900';
+ exception when sqlstate 'ZX900' then return result;
+ end;
+end;
+$proof$;
+create temp table stock_scope_result as select pg_temp.stock_scope_proof() proof;
+select extensions.ok(proof @> '{"source":true}', 'An entitled destination cannot cover a missing source term') from stock_scope_result;
+select extensions.ok(proof @> '{"destination":true}', 'An entitled source cannot cover a missing destination term') from stock_scope_result;
+select extensions.ok(proof @> '{"review":"review","apply":true}', 'Expiry between count submission and application prevents posting') from stock_scope_result;
+select extensions.ok(proof @> '{"history":"review","neutral":true}', 'History remains readable without stock mutation or new transfers') from stock_scope_result;
+select extensions.ok(not sellertray_private.management_candidate_enforced()
+ and not has_function_privilege('service_role','sellertray_private.check_stock_branch(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','sellertray_private.check_stock_cancellation(uuid,uuid,uuid,timestamptz,text,uuid)','EXECUTE'),
+ 'Stock rehearsal restores compatibility and helpers remain private');
+
 create function pg_temp.branch_configuration_proof() returns jsonb language plpgsql as $proof$
 declare
  f c2_branch_resolver_fixture%rowtype;

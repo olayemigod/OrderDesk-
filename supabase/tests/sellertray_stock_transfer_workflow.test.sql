@@ -528,12 +528,13 @@ declare
 begin
  select * into strict f from sellertray_stock_transfer_fixture;
  begin
+   perform set_config('request.jwt.claim.role','service_role',true);
    execute 'create or replace function sellertray_private.management_candidate_enforced()
      returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
    begin
      perform public.dispatch_sellertray_stock_transfer(f.tenant_id,f.cancel_transfer_id,f.staff_user_id);
    exception when insufficient_privilege then
-     result:=result||jsonb_build_object('term',sqlerrm='Active Branch access required for stock changes');
+     result:=result||jsonb_build_object('term',sqlerrm);
    end;
    execute 'create or replace function sellertray_private.management_candidate_enforced()
      returns boolean language sql immutable security invoker set search_path='''' as ''select false''';
@@ -573,7 +574,7 @@ begin
 end;
 $proof$;
 create temp table transfer_proof as select pg_temp.transfer_expiry() proof;
-select extensions.ok(proof @> '{"term":true}', 'Missing Branch term blocks dispatch') from transfer_proof;
+select extensions.is(proof->>'term','Active Branch access required for stock changes', 'Missing Branch term blocks dispatch') from transfer_proof;
 select extensions.ok(proof @> '{"suspended":true,"late":true}', 'Suspension and post-expiry transfer are excluded') from transfer_proof;
 select extensions.ok(proof @> '{"outsider":true}', 'Recovery requires current transfer authority') from transfer_proof;
 select extensions.ok(proof @> '{"posted":true}', 'Posted transfer cannot be cancelled after expiry') from transfer_proof;
