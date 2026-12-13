@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(29);
+select extensions.plan(33);
 
 create temp table sellertray_pos_cash_fixture (
   tenant_id uuid not null,
@@ -284,6 +284,32 @@ select extensions.is(
       and im.movement_type='sale'
   ),
   1,'retry does not duplicate stock effects'
+);
+
+-- Candidate restriction is still enabled: a lost-response acknowledgement
+-- must not change the historical drawer, document or normalized UOM balance.
+select extensions.is(
+  (select count(*)::integer from public.sellertray_shift_cash_sales c
+    join sellertray_pos_cash_fixture f on c.tenant_id=f.tenant_id
+      and c.shift_id=f.shift_id and c.order_id=f.order_id),
+  1,'restricted replay cannot duplicate the original cashier shift attribution'
+);
+select extensions.is(
+  (select t.expected_cash from sellertray_pos_cash_fixture f
+    cross join lateral public.sellertray_cash_shift_totals(f.tenant_id,f.shift_id) t),
+  2100::numeric,'restricted replay cannot increase expected drawer cash'
+);
+select extensions.is(
+  (select count(*)::integer from public.order_financial_documents d
+    join sellertray_pos_cash_fixture f on d.order_id=f.order_id
+    where d.document_type='receipt' and d.status='issued'),
+  1,'restricted replay preserves a single issued receipt'
+);
+select extensions.is(
+  (select stock.quantity_on_hand from sellertray_pos_cash_fixture f
+    cross join lateral public.get_sellertray_branch_stock(f.tenant_id,f.branch_id) stock
+    where stock.catalog_item_id=f.product_id),
+  12::numeric,'restricted replay preserves normalized UOM stock balance'
 );
 
 create or replace function sellertray_private.management_candidate_enforced()
