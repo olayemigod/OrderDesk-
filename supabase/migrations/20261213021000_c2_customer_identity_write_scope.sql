@@ -16,16 +16,16 @@ revoke all on function public.sellertray_customer_write_eligible_internal(uuid) 
 grant execute on function public.sellertray_customer_write_eligible_internal(uuid) to service_role;
 
 -- Do not require an active selling term for an existing identity lookup.
--- New walk-ins and unmatched numbers are the two actual POS write paths.
+-- Cover new walk-ins, named customers without phones and unmatched numbers.
 do $patch$
 declare
  body text:=pg_get_functiondef('public.resolve_sellertray_pos_customer(uuid,uuid,text,text)'::regprocedure);
  anchor text:='insert into public.customers(tenant_id,wa_id,display_name,phone,updated_at)';
 begin
- if length(body)-length(replace(body,anchor,''))<>2*length(anchor)
+ if length(body)-length(replace(body,anchor,''))<>3*length(anchor)
    or strpos(body,'if v_match_count=1 then')=0 then raise exception 'Unexpected POS identity paths'; end if;
  execute replace(body,anchor,$new$if not public.sellertray_customer_write_eligible_internal(p_tenant_id) then
-      if v_customer_phone is null then
+      if v_customer_phone is null and v_customer_name is null then
         select id into v_customer_id from public.customers
          where tenant_id=p_tenant_id and wa_id='pos:walk-in';
         if found then return v_customer_id; end if;

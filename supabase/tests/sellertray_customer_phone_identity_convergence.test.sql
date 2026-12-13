@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(16);
+select extensions.plan(18);
 
 create temp table sellertray_customer_identity_fixture (
   tenant_id uuid not null,
@@ -153,5 +153,12 @@ select extensions.is((select display_name from public.customers where id=(select
  'Updated WhatsApp Name','Restricted lookup preserves existing customer name');
 select extensions.ok(not exists(select from public.customers c join sellertray_customer_identity_fixture f on c.tenant_id=f.tenant_id
  where c.wa_id in ('pos:walk-in','manual:+2348033333333')),'Denied identities leave no customer record');
+insert into public.customers(tenant_id,wa_id,display_name)
+ select tenant_id,'pos:walk-in','Walk-in Customer' from sellertray_customer_identity_fixture;
+select extensions.is((select public.resolve_sellertray_pos_customer(tenant_id,null,null,null)
+ from sellertray_customer_identity_fixture),(select c.id from public.customers c join sellertray_customer_identity_fixture f
+ on c.tenant_id=f.tenant_id where c.wa_id='pos:walk-in'),'An existing walk-in can still be resolved');
+select extensions.throws_ok($q$select public.resolve_sellertray_pos_customer(tenant_id,null,'Named without phone',null)
+ from sellertray_customer_identity_fixture$q$,'42501',null,'A named customer cannot fall back to the existing walk-in');
 select * from extensions.finish();
 rollback;
