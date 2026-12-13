@@ -69,3 +69,34 @@ test('an offline lease cannot exceed commercial expiry or one day', () => {
   assert.throws(()=>parse({...full,validUntil:null,offlineValidUntil:'2026-12-02T08:00:00.001Z'}));
   assert.throws(()=>parse({...full,offlineValidUntil:start}));
 });
+
+test('switching Branches does not transfer a valid offline lease to an expired or missing Branch', () => {
+  const now = observed + 2000;
+  const expired = {...grant, branchId:'expired', offlineValidUntil:new Date(observed+1000).toISOString()};
+  assert.equal(branchAllowed(grant,'a','b','cashier',now),true);
+  assert.equal(branchAllowed(grant,'a','expired','cashier',now),false);
+  assert.equal(branchAllowed(expired,'a','expired','cashier',now),false);
+  assert.equal(branchAllowed(null,'a','missing','cashier',now),false);
+  assert.equal(branchAllowed(grant,'a','b','cashier',now),true);
+});
+test('a fresh denial cannot authorize new local sales even before the previous lease deadline', () => {
+  const now = observed + 2000;
+  const denied = {...grant,canWrite:false,offlineValidUntil:null};
+  assert.equal(branchAllowed(grant,'a','b','cashier',now),true);
+  assert.equal(branchAllowed(denied,'a','b','cashier',now),false);
+});
+test('short commercial terms use the same exact expiry boundary regardless of lease duration', () => {
+  for (const duration of [3000, 3600000, 86400000]) {
+    const lease = {...grant,offlineValidUntil:new Date(observed+duration).toISOString()};
+    const boundary = grant.localRequestStartedAt + duration;
+    assert.equal(branchAllowed(lease,'a','b','cashier',boundary-1),true);
+    assert.equal(branchAllowed(lease,'a','b','cashier',boundary),false);
+  }
+});
+test('read-only suspended or cancelled Branch responses cannot carry an offline selling lease', () => {
+  for (const effectiveStatus of ['expired','suspended','cancelled','restricted','inactive','preparation']) {
+    const response = {...full,effectiveStatus,accessMode:'read_only',offlineValidUntil:null};
+    assert.equal(parse(response).accessMode,'read_only');
+    assert.throws(()=>parse({...response,offlineValidUntil:limit}));
+  }
+});
