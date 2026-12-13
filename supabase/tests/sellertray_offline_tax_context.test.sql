@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(15);
+select extensions.plan(18);
 
 create temp table sellertray_offline_tax_fixture (
   tenant_id uuid not null,
@@ -82,6 +82,7 @@ select public.record_sellertray_inventory_movement(
 )
 from sellertray_offline_tax_fixture;
 
+-- Synthetic owner context for offline replay.
 select set_config('request.jwt.claim.sub',(select owner_user_id::text from sellertray_offline_tax_fixture),true);
 select set_config('request.jwt.claim.role','authenticated',true);
 
@@ -122,6 +123,17 @@ set queued_order_id=public.create_sellertray_pos_order_idempotent(
   gen_random_uuid()
 );
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.throws_ok($q$select public.bind_sellertray_offline_tax_context(
+ tenant_id,queued_order_id,owner_user_id,tax_configuration_id,tax_revision) from sellertray_offline_tax_fixture$q$,
+ '42501','Active Branch access required for this operation','Uncovered Branch cannot bind a new offline tax snapshot');
+select extensions.throws_ok($q$select public.set_sellertray_pos_operator_snapshot(
+ tenant_id,queued_order_id,owner_user_id) from sellertray_offline_tax_fixture$q$,
+ '42501','Active Branch access required for this operation','Uncovered Branch cannot create operator attribution');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
+select public.set_sellertray_pos_operator_snapshot(tenant_id,queued_order_id,owner_user_id) from sellertray_offline_tax_fixture;
 select public.bind_sellertray_offline_tax_context(
   tenant_id,queued_order_id,owner_user_id,tax_configuration_id,tax_revision
 )
@@ -174,6 +186,10 @@ set status='accepted',updated_at=now()
 from sellertray_offline_tax_fixture f
 where o.tenant_id=f.tenant_id and o.id=f.replay_order_id;
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.ok((select (public.set_sellertray_pos_operator_snapshot(tenant_id,queued_order_id,owner_user_id)->>'idempotentReplay')::boolean
+ from sellertray_offline_tax_fixture),'Original cashier attribution survives restriction');
 select extensions.is(
   (select (public.bind_sellertray_offline_tax_context(
     tenant_id,replay_order_id,owner_user_id,tax_configuration_id,tax_revision
@@ -181,6 +197,9 @@ select extensions.is(
   true,
   'matching offline tax context replay is accepted after server posting moved the sale out of draft'
 );
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
+
 
 select set_config('request.jwt.claim.sub',(select owner_user_id::text from sellertray_offline_tax_fixture),true);
 select set_config('request.jwt.claim.role','authenticated',true);

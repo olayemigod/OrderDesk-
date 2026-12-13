@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(147);
+select extensions.plan(149);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -884,6 +884,15 @@ select extensions.ok((select a->>'currentAllowed'='true' and a->>'targetEntitlem
  from c2_branch_resolver_fixture f cross join lateral
  (select public.get_sellertray_ai_insight_access(f.tenant_id,f.branch_d_id) a) q),
  'Legacy-only active Branch permits current AI but does not manufacture a C2 AI grant');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.ok((select not (public.get_sellertray_ai_insight_access(tenant_id,branch_d_id)->>'currentAllowed')::boolean
+ from c2_branch_resolver_fixture),'Candidate requires the AI grant on the selected Branch');
+select extensions.throws_ok((select format('select public.sellertray_ai_insight_context_for_branch(%L,%L,30)',tenant_id,branch_d_id)
+ from c2_branch_resolver_fixture),'42501','AI access is restricted for this Branch. Review Billing or select an available Branch.',
+ 'Missing Branch grant prevents AI context assembly under active Business');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 select extensions.ok((select not (public.get_sellertray_ai_insight_access(tenant_id,branch_a_id)->>'currentAllowed')::boolean
  from c2_branch_resolver_fixture),'Inactive Branch cannot use current AI service');
 select extensions.throws_ok((select format('select public.get_sellertray_ai_insight_access(%L,%L)',tenant_id,gen_random_uuid())

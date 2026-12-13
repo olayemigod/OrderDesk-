@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(35);
+select extensions.plan(42);
 
 create temp table sellertray_whatsapp_branch_fixture (
   tenant_id uuid not null,
@@ -400,7 +400,7 @@ select public.apply_sellertray_order_fulfillment(f.tenant_id,q.order_id,f.owner_
 from qa_wa_delivery_orders q cross join sellertray_whatsapp_branch_fixture f;
 
 create temp table qa_wa_delivery_messages(label text primary key,message_id uuid not null);
-insert into qa_wa_delivery_messages select label,gen_random_uuid() from unnest(array['ambiguous','unknown','payment','success','restricted']) label;
+insert into qa_wa_delivery_messages select label,gen_random_uuid() from unnest(array['branch_denied','ambiguous','unknown','payment','success','restricted']) label;
 insert into public.inbound_messages(id,tenant_id,customer_id,provider_message_id,message_type,text_body,raw_payload,received_at)
 select m.message_id,f.tenant_id,f.customer_id,'wamid.delivery.'||m.message_id::text,'text','Received','{}'::jsonb,now()
 from qa_wa_delivery_messages m cross join sellertray_whatsapp_branch_fixture f;
@@ -440,6 +440,32 @@ select extensions.is((select public.confirm_sellertray_whatsapp_delivery_interna
  from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m where m.label='ambiguous'),
  'ambiguous','Previously ambiguous message cannot retarget the one remaining delivery on retry');
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.ok((select public.get_sellertray_whatsapp_order_access_internal(tenant_id,customer_id,second_message_id)
+ @> '{"accessMode":"read_only","reasonCode":"branch_access_restricted"}' from sellertray_whatsapp_branch_fixture),
+ 'An active Business cannot grant WhatsApp selling to an uncovered Branch');
+select extensions.throws_ok((select format('select public.create_sellertray_whatsapp_order_atomic(%L,%L,%L,null,1,%L,%L,%L::text[],%L,%L::jsonb)',
+ tenant_id,customer_id,second_message_id,'native_catalog','branch-routing-test','{}','NGN','[]') from sellertray_whatsapp_branch_fixture),
+ '42501','WhatsApp receiving Branch is restricted','Native catalogue submission checks Branch independently');
+select extensions.is((select public.create_sellertray_whatsapp_order_atomic(tenant_id,customer_id,first_message_id,null,1,'fallback','branch-routing-test','{}','NGN','[]')
+ from sellertray_whatsapp_branch_fixture),(select whatsapp_order_id from sellertray_whatsapp_branch_fixture),'Previously accepted message retains its order identity');
+select extensions.ok((select not public.sellertray_user_can_manage_order_operation(f.tenant_id,q.order_id,f.owner_user_id)
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_orders q where q.label='two'),
+ 'Order management requires independent coverage for the stored Branch');
+select extensions.is((select public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,o.public_order_id)->>'outcome'
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m cross join qa_wa_delivery_orders q
+ join public.orders o on o.id=q.order_id where q.label='two' and m.label='branch_denied'),
+ 'access_restricted','Uncovered Branch cannot finish delivery under an active Business');
+select extensions.ok((select o.status='ready' and o.fulfillment_status='out_for_delivery'
+ from qa_wa_delivery_orders q join public.orders o on o.id=q.order_id where q.label='two'),
+ 'Denied delivery leaves the original order outstanding');
+select extensions.ok((select (public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,o.public_order_id)->>'replayed')::boolean
+ from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m cross join qa_wa_delivery_orders q
+ join public.orders o on o.id=q.order_id where q.label='one' and m.label='success'),
+ 'Existing delivery evidence can still be acknowledged after losing coverage');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 update public.tenant_subscriptions s set status='suspended' from sellertray_whatsapp_branch_fixture f where s.tenant_id=f.tenant_id;
 select extensions.is((select public.confirm_sellertray_whatsapp_delivery_internal(f.tenant_id,f.customer_id,m.message_id,o.public_order_id)->>'outcome'
  from sellertray_whatsapp_branch_fixture f cross join qa_wa_delivery_messages m cross join qa_wa_delivery_orders q
