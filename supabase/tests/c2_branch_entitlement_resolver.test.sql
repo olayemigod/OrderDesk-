@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(121);
+select extensions.plan(123);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -445,6 +445,17 @@ begin
      result:=result||jsonb_build_object('capabilityBlocked',sqlerrm='An entitled Branch is required for shared Business changes');
    end;
 
+   begin
+     perform public.sellertray_save_pos_policy(f.tenant_id,false,false,false,false,'payment_manager');
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('posPolicy',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.sellertray_save_operational_policy(f.tenant_id,'before_fulfillment',false,true,false,true,
+       false,false,false,'actionable_only');
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('operationsPolicy',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
    perform public.set_sellertray_member_branch_access(f.tenant_id,cashier,home,false);
    begin
      perform public.save_sellertray_tax_settings(f.tenant_id,true,5,true);
@@ -515,6 +526,8 @@ select extensions.ok(proof @> '{"reset":true,"revoked":true}', 'Explicit Cashier
 select extensions.ok(proof @> '{"route":true,"connection":true}', 'Restricted Business cannot change WhatsApp setup or routing') from management_result;
 select extensions.ok(proof @> '{"method":true,"gateway":true}', 'Restricted Business cannot change payment methods or connect gateways') from management_result;
 select extensions.ok(proof @> '{"noGateway":true,"noWhatsapp":true,"disconnect":true}', 'Only a current Owner can disconnect credentials without commercial access') from management_result;
+select extensions.ok(proof @> '{"posPolicy":true}', 'Restricted Business cannot change POS policy') from management_result;
+select extensions.ok(proof @> '{"operationsPolicy":true}', 'Restricted Business cannot change fulfilment policy') from management_result;
 select extensions.ok(not sellertray_private.management_candidate_enforced()
  and not has_function_privilege('authenticated','sellertray_private.check_shared_management(uuid,uuid,boolean)','EXECUTE')
  and not has_function_privilege('service_role','sellertray_private.management_candidate_enforced()','EXECUTE'),
