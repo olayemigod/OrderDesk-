@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(123);
+select extensions.plan(130);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -394,6 +394,85 @@ select extensions.ok((select x->>'candidateManagementCommercialEligible'='false'
 
 -- Policy B enforcement rehearsal: replace the private switch and clock
 -- inside a subtransaction only. Supplier writes and DDL roll back together.
+create function pg_temp.branch_configuration_proof() returns jsonb language plpgsql as $proof$
+declare
+ f c2_branch_resolver_fixture%rowtype;
+ baseline text;
+ result jsonb;
+ item uuid:=gen_random_uuid();
+ reg uuid;
+ pr uuid;
+ copies jsonb:='[{"type":"customer","label":"Customer Copy","sortOrder":1}]';
+begin
+ select * into strict f from c2_branch_resolver_fixture;
+ baseline:=pg_get_functiondef('sellertray_private.check_branch_configuration(uuid,uuid,uuid,boolean,boolean)'::regprocedure);
+ begin
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   execute replace(baseline,'statement_timestamp()','''2026-10-17T00:00:00Z''::timestamptz');
+   insert into public.catalog_items(id,tenant_id,name,sku,price_ngn,is_active,stock_uom,allow_fractional_stock)
+     values(item,f.tenant_id,'Configuration test','C2CFG',100,true,'Each',false);
+   reg:=(public.save_sellertray_register(f.tenant_id,null,f.branch_b_id,'C2REG','Test register',false,true)->>'registerId')::uuid;
+   pr:=(public.save_sellertray_printer(f.tenant_id,null,f.branch_b_id,reg,'Test printer','C2-PRINT',58,false,true,f.actor_user_id)->>'printerId')::uuid;
+   perform public.save_sellertray_printer_receipt_settings(f.tenant_id,pr,copies,'Original');
+   result:=jsonb_build_object('configured',reg is not null and pr is not null and
+     (public.set_sellertray_low_stock_policy(f.tenant_id,f.branch_b_id,item,3,7,f.actor_user_id)->>'changed')::boolean);
+   begin
+     perform public.save_sellertray_register(f.tenant_id,null,f.branch_d_id,'MIS01','Uncovered',false,true);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('missing',sqlerrm='This Branch requires active access to change settings');
+   end;
+   begin
+     perform public.set_sellertray_low_stock_policy(f.tenant_id,f.branch_d_id,item,3,7,f.actor_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('missingPolicy',sqlerrm='This Branch requires active access to change settings');
+   end;
+   execute replace(baseline,'statement_timestamp()','''2027-03-16T00:00:00Z''::timestamptz');
+   begin
+     perform public.save_sellertray_register(f.tenant_id,reg,f.branch_b_id,'C2REG','Forbidden',false,true);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('register',sqlerrm='This Branch requires active access to change settings');
+   end;
+   begin
+     perform public.save_sellertray_printer(f.tenant_id,pr,f.branch_b_id,reg,'Forbidden','C2-PRINT',80,false,true,f.actor_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('printer',sqlerrm='This Branch requires active access to change settings');
+   end;
+   begin
+     perform public.save_sellertray_printer_receipt_settings(f.tenant_id,pr,copies,'Forbidden');
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('copies',sqlerrm='This Branch requires active access to change settings');
+   end;
+   begin
+     perform public.set_sellertray_low_stock_policy(f.tenant_id,f.branch_b_id,item,4,9,f.actor_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('stock',sqlerrm='This Branch requires active access to change settings');
+   end;
+   result:=result||jsonb_build_object('unchanged',
+     exists(select from public.sellertray_printers where id=pr and display_name='Test printer'
+       and merchant_receipt_footer='Original' and paper_width_mm=58)
+     and exists(select from public.sellertray_registers where id=reg and name='Test register')
+     and (select count(*)=1 from public.branch_inventory_policy_events where tenant_id=f.tenant_id and catalog_item_id=item));
+   execute replace(baseline,'statement_timestamp()','''2026-09-25T00:00:00Z''::timestamptz');
+   result:=result||jsonb_build_object('provisional',
+     (public.set_sellertray_low_stock_policy(f.tenant_id,f.branch_b_id,item,4,9,f.actor_user_id)->>'changed')::boolean);
+   raise exception 'Restore configuration' using errcode='ZX903';
+ exception when sqlstate 'ZX903' then return result;
+ end;
+end;
+$proof$;
+create temp table config_result as select pg_temp.branch_configuration_proof() proof;
+select extensions.ok(proof @> '{"configured":true}', 'An entitled Branch accepts register, printer, receipt and stock settings') from config_result;
+select extensions.ok(proof @> '{"missing":true,"missingPolicy":true}', 'Branch D cannot borrow Branch B coverage') from config_result;
+select extensions.ok(proof @> '{"register":true,"printer":true}', 'Expired Branch cannot reconfigure devices') from config_result;
+select extensions.ok(proof @> '{"copies":true}', 'Receipt settings use the stored printer Branch') from config_result;
+select extensions.ok(proof @> '{"stock":true,"unchanged":true}', 'Denied writes preserve device details and stock policy history') from config_result;
+select extensions.ok(proof @> '{"provisional":true}', 'Valid provisional coverage permits a threshold change') from config_result;
+select extensions.ok(not sellertray_private.management_candidate_enforced()
+ and not has_function_privilege('authenticated','sellertray_private.check_branch_configuration(uuid,uuid,uuid,boolean,boolean)','EXECUTE')
+ and not has_function_privilege('service_role','sellertray_private.check_branch_configuration(uuid,uuid,uuid,boolean,boolean)','EXECUTE'),
+ 'No external Branch configuration switch or helper access');
+
 create function pg_temp.management_proof() returns jsonb language plpgsql as $proof$
 declare
  f c2_branch_resolver_fixture%rowtype;
