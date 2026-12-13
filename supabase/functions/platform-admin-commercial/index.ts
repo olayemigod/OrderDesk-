@@ -50,6 +50,49 @@ Deno.serve(async (request) => {
       return json({ error: 'Unable to load Branch access' }, 400);
     }
   }
+  if (body.action === 'complimentary_command') {
+    const tenant = cleanUuid(body.tenantId);
+    const branch = cleanUuid(body.branchId);
+    const operation = body.operation;
+    if (!tenant || !branch || (operation !== 'prepare_grant' && operation !== 'prepare_revoke' &&
+        operation !== 'grant' && operation !== 'revoke')) return json({ error: 'Choose a Business, Branch and action.' }, 400);
+    const args: JsonRecord = { p_tenant_id: tenant, p_branch_id: branch, p_action: operation };
+    if (operation === 'grant' || operation === 'revoke') {
+      const command = cleanUuid(body.commandId);
+      if (!command || body.confirmed !== true || typeof body.reason !== 'string' ||
+          body.reason.replace(/\s/g, '').length < 6 || body.reason.length > 1000)
+        return json({ error: 'Confirm the change and provide a reason.' }, 400);
+      args.p_command_id = command;
+      args.p_reason = body.reason.trim();
+      if (operation === 'grant') {
+        const plan = cleanUuid(body.planId);
+        if (!plan || typeof body.days !== 'number' || !Number.isInteger(body.days) || body.days < 1 || body.days > 90 ||
+            typeof body.purpose !== 'string' || (body.cycle !== 'monthly' && body.cycle !== 'yearly'))
+          return json({ error: 'Check the plan, cycle, purpose and duration.' }, 400);
+        Object.assign(args, { p_plan_id: plan, p_cycle: body.cycle, p_purpose: body.purpose, p_days: body.days });
+      } else {
+        const term = cleanUuid(body.subscriptionId);
+        if (!term) return json({ error: 'Review the current term.' }, 400);
+        args.p_subscription_id = term;
+      }
+    }
+    // Preserve the original signed subject and AAL at the SQL boundary.
+    try {
+      const response = await fetch(SUPABASE_URL + '/rest/v1/rpc/sellertray_admin_complimentary', {
+        method: 'POST', headers: { apikey: SERVICE_ROLE_KEY, authorization, 'content-type': 'application/json' },
+        body: JSON.stringify(args),
+      });
+      const result = await response.json() as JsonRecord;
+      if (response.ok && result.tenantId === tenant && result.branchId === branch &&
+          result.action === operation && result.runtimeCutoverActive === false) return json({ ok: true, result });
+      if (result.code === '42501') return json({ error: 'Review only. This change requires an authorised administrator with MFA for this Business.' }, 403);
+      if (result.code === '23P01') return json({ error: 'This period overlaps another Branch subscription.' }, 409);
+      if (result.code === '23505') return json({ error: 'This request was already used. Refresh Branch access.' }, 409);
+      if (result.code === '23514' || result.code === '22023')
+        return json({ error: 'Check the current term, plan, setup and outstanding purchases before continuing.' }, 400);
+    } catch { /* The outcome is uncertain. The client retains the same command. */ }
+    return json({ error: 'Unable to confirm the result. Retry the same request or refresh Branch access.' }, 502);
+  }
   if (body.action === 'complimentary_readiness') {
     const tenantId = cleanUuid(body.tenantId);
     const branchId = cleanUuid(body.branchId);

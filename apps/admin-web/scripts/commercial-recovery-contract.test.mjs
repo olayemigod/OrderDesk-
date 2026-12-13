@@ -61,3 +61,16 @@ test('Branch access retries the requested page and resets on identity changes', 
   assert.ok(access.includes('onClick={()=>void load(cursor)}>Retry'));
   assert.ok(access.includes('useLayoutEffect(()=>{void load(null);return()=>{++sequence.current;};},[tenantId,session.user.id,session.access_token])'));
 });
+
+test('Complimentary changes retain the authenticated JWT and a stable command on retry',()=>{
+  const panel=read('../src/ComplimentaryAction.tsx');
+  const start=edge.indexOf("body.action === 'complimentary_command'");
+  const route=edge.slice(start,edge.indexOf("body.action === 'complimentary_readiness'"));
+  assert.ok(start>edge.indexOf("identity.aal !== 'aal2'"));
+  assert.match(route,/apikey: SERVICE_ROLE_KEY, authorization,/);
+  assert.ok(route.includes('body.confirmed !== true') && route.includes('p_subscription_id'));
+  assert.ok(!route.includes('p_actor') && !route.includes('...body'));
+  assert.ok(panel.includes('setCommand(crypto.randomUUID())') && panel.includes('Retry same request'));
+  assert.ok(panel.includes('result.commandId !== commandId') && panel.includes('result.branchId !== branchId'));
+  assert.ok(panel.includes('result.branchSubscriptionId !== term?.id'));
+});

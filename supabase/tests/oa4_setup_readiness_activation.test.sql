@@ -455,7 +455,7 @@ select set_config('request.jwt.claim.role','authenticated',true);
 select set_config('request.jwt.claim.sub',admin_user_id::text,true),set_config('request.jwt.claims',jsonb_build_object('sub',admin_user_id,'role','authenticated','aal','aal2')::text,true) from sellertray_c1b_fixture;
 select extensions.ok(not has_function_privilege('authenticated','sellertray_private.grant_sellertray_complimentary_internal(uuid,uuid,uuid,text,text,text,uuid,integer)','EXECUTE')
  and not has_function_privilege('service_role','sellertray_private.grant_sellertray_complimentary_internal(uuid,uuid,uuid,text,text,text,uuid,integer)','EXECUTE'),
- 'Immediate complimentary grant remains owner-only pending transport and cutover acceptance');
+ 'Private grant implementation is inaccessible through client roles');
 select extensions.throws_ok($test$select sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30) from sellertray_c1b_fixture$test$,
  '23514','Existing or suspended legacy Business access requires resolution','Existing legacy paid access cannot be superseded');
 select extensions.ok((select x->>'blockerCode'='legacy_access_review' and x->>'grantAuthorized'='false' and x->>'termValidationRequired'='true'
@@ -477,7 +477,33 @@ select extensions.ok((select x->>'serviceDeliveryReady'='true' and x->>'grantAut
  and x->>'runtimeCutoverActive'='false' and x->>'termValidationRequired'='true'
  from sellertray_c1b_fixture f cross join lateral (select public.assess_sellertray_admin_complimentary_readiness_internal(f.admin_user_id,f.tenant_id,f.branch_id) x) q),
  'Prepared Branch readiness is advisory only');
-update sellertray_c1b_fixture f set comp_id=(sellertray_private.grant_sellertray_complimentary_internal(tenant_id,branch_id,comp_version_id,'monthly','testing','Synthetic approved grant',comp_command,30)->>'branchSubscriptionId')::uuid;
+select extensions.ok(not exists(select from (values ('anon'),('service_role')) a(role_name)
+ where has_function_privilege(role_name,'public.sellertray_admin_complimentary(uuid,uuid,text,uuid,text,uuid,text,text,integer,uuid)','EXECUTE')),
+ 'Complimentary commands require an authenticated end-user token');
+select set_config('request.jwt.claims',jsonb_build_object('sub',admin_user_id,'role','authenticated','aal','aal1')::text,true) from sellertray_c1b_fixture;
+select extensions.throws_ok($q$select public.sellertray_admin_complimentary(tenant_id,branch_id,'grant',comp_command,'Synthetic approved grant',comp_version_id,'monthly','testing',30) from sellertray_c1b_fixture$q$,
+ '42501','Verified administrator MFA is required','An otherwise authorised administrator needs MFA');
+select set_config('request.jwt.claim.sub',owner_user_id::text,true),set_config('request.jwt.claims',jsonb_build_object('sub',owner_user_id,'role','authenticated','aal','aal2')::text,true) from sellertray_c1b_fixture;
+select extensions.throws_ok($q$select public.sellertray_admin_complimentary(tenant_id,branch_id,'grant',comp_command,'Synthetic approved grant',comp_version_id,'monthly','testing',30) from sellertray_c1b_fixture$q$,
+ '42501',null,'Merchant ownership with MFA is insufficient');
+select set_config('request.jwt.claim.sub',admin_user_id::text,true),set_config('request.jwt.claims',jsonb_build_object('sub',admin_user_id,'role','authenticated','aal','aal2')::text,true) from sellertray_c1b_fixture;
+grant select,update(comp_id) on sellertray_c1b_fixture to authenticated;
+set local role authenticated;
+select extensions.throws_ok($q$select public.sellertray_admin_complimentary(gen_random_uuid(),branch_id,'prepare_grant') from sellertray_c1b_fixture$q$,
+ '42501',null,'A Branch cannot be reviewed under a different Business');
+select extensions.ok((select public.sellertray_admin_complimentary(tenant_id,branch_id,'prepare_grant')->'plans'
+ @> jsonb_build_array(jsonb_build_object('id',comp_version_id,'cycles',array['monthly','yearly']))
+ from sellertray_c1b_fixture),'Review returns the current published version and eligible billing cycles');
+select extensions.throws_ok($q$select public.sellertray_admin_complimentary(tenant_id,branch_id,'grant',comp_command,'Synthetic approved grant',comp_version_id,'monthly','testing',91) from sellertray_c1b_fixture$q$,
+ '22023',null,'An overlong term cannot be submitted');
+update sellertray_c1b_fixture set comp_id=(public.sellertray_admin_complimentary(tenant_id,branch_id,'grant',comp_command,'Synthetic approved grant',comp_version_id,'monthly','testing',30)->>'branchSubscriptionId')::uuid;
+select extensions.ok((select public.sellertray_admin_complimentary(tenant_id,branch_id,'grant',comp_command,'Synthetic approved grant',comp_version_id,'monthly','testing',30)->>'alreadyApplied'='true' from sellertray_c1b_fixture),
+ 'Repeated Admin submission retains the original term');
+select extensions.ok((select public.sellertray_admin_complimentary(tenant_id,branch_id,'prepare_revoke')#>>'{term,id}'=comp_id::text
+ from sellertray_c1b_fixture),'Review binds cancellation to the current complimentary term');
+select extensions.throws_ok($q$select public.sellertray_admin_complimentary(tenant_id,branch_2_id,'revoke',comp_revoke,'Synthetic active revocation',p_subscription_id=>comp_id) from sellertray_c1b_fixture$q$,
+ '23514',null,'A different Branch cannot revoke this term');
+reset role;
 select extensions.ok((select s.lifecycle_status='active' and s.entitlement_period_end-s.entitlement_period_start=interval '720 hours'
  and s.settlement_qualified_at is null and s.fully_settled_at is null and s.commercial_order_id is null
  and s.master_agreement_acceptance_id is not null and s.setup_readiness_id is not null
@@ -628,8 +654,12 @@ select extensions.ok((select s.lifecycle_status='active' from sellertray_c1b_fix
 select extensions.throws_ok($test$select public.transition_sellertray_branch_subscription(tenant_id,comp_id,'expired',now(),null,null,gen_random_uuid(),'Synthetic premature expiry','system',null) from sellertray_c1b_fixture$test$,
  '23514','Complimentary expiry must occur at its governed boundary','System cannot expire complimentary term early');
 select set_config('request.jwt.claim.role','authenticated',true);
-select extensions.ok((select sellertray_private.cancel_sellertray_pending_complimentary_internal(tenant_id,comp_id,comp_revoke,'Synthetic active revocation')->>'status'='cancelled' from sellertray_c1b_fixture),
+select extensions.ok((select public.sellertray_admin_complimentary(tenant_id,branch_id,'revoke',comp_revoke,'Synthetic active revocation',p_subscription_id=>comp_id)->>'status'='cancelled' from sellertray_c1b_fixture),
  'Scoped MFA revocation uses the canonical cancellation transition for active terms');
+select extensions.ok((select public.sellertray_admin_complimentary(tenant_id,branch_id,'revoke',comp_revoke,'Synthetic active revocation',p_subscription_id=>comp_id)->>'alreadyApplied'='true' from sellertray_c1b_fixture),
+ 'Retry uses the original cancellation timestamp and creates no new audit entry');
+select extensions.throws_ok($q$select public.sellertray_admin_complimentary(tenant_id,branch_id,'revoke',comp_revoke,'Different reason',p_subscription_id=>comp_id) from sellertray_c1b_fixture$q$,
+ '23514',null,'Changed cancellation reason cannot reuse a command');
 select set_config('request.jwt.claim.role','service_role',true);
 select extensions.ok((select public.resolve_sellertray_branch_entitlement(tenant_id,branch_id,statement_timestamp())->>'accessMode'='read_only' from sellertray_c1b_fixture),
  'Revoked complimentary access immediately resolves read-only');

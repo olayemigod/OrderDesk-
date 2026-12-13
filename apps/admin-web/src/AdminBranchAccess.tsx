@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
+import ComplimentaryAction, { type Target } from './ComplimentaryAction';
 import { invokeJson } from './supabase';
 
 import { parsePage, parseReadiness, blockerMessage, type Page, type Readiness } from './branchAccessResponse';
@@ -50,6 +51,8 @@ function ComplimentaryReadiness({session,tenantId,branchId}:{session:Session;ten
 }
 
 export default function AdminBranchAccess({session,tenantId}:{session:Session;tenantId:string}) {
+  const [target,setTarget]=useState<Target|null>(null);
+  const [notice,setNotice]=useState('');
   const [page,setPage]=useState<Page|null>(null);
   const [cursor,setCursor]=useState<string|null>(null);
   const [loading,setLoading]=useState(true);
@@ -57,7 +60,7 @@ export default function AdminBranchAccess({session,tenantId}:{session:Session;te
   const sequence=useRef(0);
   async function load(after:string|null) {
     const seq=++sequence.current;
-    setCursor(after);setPage(null);setLoading(true);setError(null);
+    setTarget(null);setCursor(after);setPage(null);setLoading(true);setError(null);
     try {
       const result=await invokeJson<{page?:unknown}>('platform-admin-commercial',{action:'branch_access',tenantId,afterBranchId:after,limit:20},session);
       const next=parsePage(result.page,tenantId);
@@ -69,11 +72,14 @@ export default function AdminBranchAccess({session,tenantId}:{session:Session;te
   useLayoutEffect(()=>{void load(null);return()=>{++sequence.current;};},[tenantId,session.user.id,session.access_token]);
   return <section className="workspace-panel">
     <div className="workspace-panel-heading"><div><h2>Branch access</h2><p>Current Business access and recorded Branch subscription terms. Staff permissions are checked separately.</p></div>
-      <button type="button" className="workspace-button secondary compact" disabled={loading} onClick={()=>void load(cursor)}>Refresh</button></div>
+      <button type="button" className="workspace-button secondary compact" disabled={loading || !!target} onClick={()=>void load(cursor)}>Refresh</button></div>
     <div className="workspace-banner info">Business subscription access remains in effect. Recorded Branch subscription terms do not yet change operational access. Complimentary readiness checks are read only; they cannot grant or revoke access.</div>
+    {notice && <p role="status">{notice}</p>}
+    {target && <ComplimentaryAction session={session} tenantId={tenantId} target={target}
+      close={()=>setTarget(null)} complete={message=>{setNotice(message);void load(cursor);}}/>}
     {loading ? <p>Loading Branch access…</p> : null}
     {error ? <div className="workspace-banner error">{error} <button type="button" className="workspace-button text compact" onClick={()=>void load(cursor)}>Retry</button></div> : null}
-    {page ? <>
+    {page && !target ? <>
       <p>Checked {date(page.resolvedAt)}</p>
       <div className="workspace-table-wrap"><table className="workspace-table compact-table">
         <thead><tr><th>Branch</th><th>Current availability</th><th>Recorded subscription</th><th>Plan / cycle</th><th>Term ends</th><th>Subscription access</th></tr></thead>
@@ -89,6 +95,13 @@ export default function AdminBranchAccess({session,tenantId}:{session:Session;te
                   ? 'Paid conversion history unavailable'
                   : 'No fully paid conversion verified'}
             </small> : null}
+            {row.complimentary===true && row.effectiveStatus==='active'
+              ? <button className="workspace-button secondary compact" type="button"
+                  onClick={()=>{setNotice('');setTarget({...row,operation:'revoke'});}}>Review revocation</button>
+              : row.complimentaryAssessmentAvailable && !['active','pending','provisional','suspended'].includes(row.effectiveStatus??'')
+                ? <button className="workspace-button secondary compact" type="button"
+                    onClick={()=>{setNotice('');setTarget({...row,operation:'grant'});}}>Review grant</button>
+                : null}
             {row.complimentaryAssessmentAvailable?<ComplimentaryReadiness session={session} tenantId={tenantId} branchId={row.branchId}/>:null}
           </td>
           <td>{row.planName??'—'}<small>{row.billingCycle==='yearly'?'Annual':row.billingCycle==='monthly'?'Monthly':'—'}</small></td>
