@@ -181,3 +181,68 @@ test('local reference reuse across scopes and deletion of attempted draft fail c
   await assert.rejects(repo.discardOfflinePosSale('draft','cashier'),/attempted offline sale/);
   assert.equal((await repo.loadOfflinePosSales('cashier'))[0].status,'needs_review');
 });
+
+
+// Exercise the production cache implementation with controlled wall time,
+// storage and server responses. No real authentication or RPC is performed.
+const cacheStorage = new Map();
+const mockAccess = { actor:'cashier', response:null, failWrite:false };
+globalThis.__sellertrayCacheFixture = {storage:cacheStorage, access:mockAccess};
+const cacheUrl = new URL('../src/data/operationalAccessCache.ts', import.meta.url).href;
+const cacheHooks = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.split('?')[0] === cacheUrl) {
+      const mocks = {
+        '@react-native-async-storage/async-storage': 'const f=globalThis.__sellertrayCacheFixture; export default {async getItem(k){return f.storage.get(k) ?? null},async setItem(k,v){if(f.access.failWrite)throw Error("storage failed");f.storage.set(k,v)},async removeItem(k){f.storage.delete(k)}}',
+        '../lib/supabase': 'const f=globalThis.__sellertrayCacheFixture; export const supabase={auth:{async getSession(){return {data:{session:{user:{id:f.access.actor}}},error:null}}},async rpc(){return {data:f.access.response,error:null}}}',
+        './connectivityError': 'export function isLikelyConnectivityError(){return false}',
+      };
+      if (Object.hasOwn(mocks,specifier)) return {url:dataUrl(mocks[specifier]),shortCircuit:true};
+      if (specifier === './branchAccessProjection' || specifier === './offlineAccessPolicy') {
+        return {url:new URL(specifier+'.ts',cacheUrl).href,shortCircuit:true};
+      }
+    }
+    return next(specifier,context);
+  },
+});
+const accessCache = await import(cacheUrl);
+const restartedCache = await import(cacheUrl+'?restart=1');
+cacheHooks.deregister();
+const cacheKey = (b) => 'sellertray.operational-access.v2:a:'+b+':cashier';
+const response = (b) => ({...full,tenantId:'a',branchId:b,actorUserId:'cashier',resolvedAt:new Date(observed).toISOString(),validUntil:new Date(observed+3600000).toISOString(),offlineValidUntil:new Date(observed+3600000).toISOString()});
+test('observed clock rollback remains denied after app restart until refreshed by the server', async () => {
+  const original = Date.now;
+  let now = observed;
+  Date.now = () => now;
+  try {
+    cacheStorage.clear(); mockAccess.response=response('clock');
+    await accessCache.loadCurrentBranchAccess('a','clock','cashier');
+    now += 20000;
+    await accessCache.assertCachedOperationalAccess('a','clock','cashier');
+    assert.equal(JSON.parse(cacheStorage.get(cacheKey('clock'))).lastObservedAt,now);
+    now -= 10000;
+    await assert.rejects(restartedCache.assertCachedOperationalAccess('a','clock','cashier'),/Connect to SellerTray/);
+    assert.equal(cacheStorage.has(cacheKey('clock')),false);
+    now += 11000;
+    await assert.rejects(restartedCache.assertCachedOperationalAccess('a','clock','cashier'),/Connect to SellerTray/);
+    await restartedCache.loadCurrentBranchAccess('a','clock','cashier');
+    await restartedCache.assertCachedOperationalAccess('a','clock','cashier');
+  } finally {Date.now=original;}
+});
+test('cache denial and storage failure cannot authorize new offline capture', async () => {
+  const original=Date.now;
+  Date.now=()=>observed;
+  try {
+    cacheStorage.clear(); mockAccess.response=response('denial');
+    await accessCache.loadCurrentBranchAccess('a','denial','cashier');
+    mockAccess.response={...response('denial'),accessMode:'read_only',effectiveStatus:'expired',offlineValidUntil:null,recoveryAction:'review_billing'};
+    await accessCache.loadCurrentBranchAccess('a','denial','cashier');
+    await assert.rejects(accessCache.assertCachedOperationalAccess('a','denial','cashier'),/Connect to SellerTray/);
+    mockAccess.response=response('storage');
+    await accessCache.loadCurrentBranchAccess('a','storage','cashier');
+    mockAccess.failWrite=true;
+    await assert.rejects(accessCache.assertCachedOperationalAccess('a','storage','cashier'),/Connect to SellerTray/);
+    mockAccess.failWrite=false;
+    await assert.rejects(accessCache.assertCachedOperationalAccess('a','storage','cashier'),/Connect to SellerTray/);
+  } finally {Date.now=original;mockAccess.failWrite=false;}
+});
