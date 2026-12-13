@@ -133,7 +133,10 @@ select extensions.throws_ok($q$select public.set_sellertray_pos_operator_snapsho
  '42501','Active Branch access required for this operation','Uncovered Branch cannot create operator attribution');
 create or replace function sellertray_private.management_candidate_enforced()
  returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
-select public.set_sellertray_pos_operator_snapshot(tenant_id,queued_order_id,owner_user_id) from sellertray_offline_tax_fixture;
+select extensions.is(
+  (select public.set_sellertray_pos_operator_snapshot(tenant_id,queued_order_id,owner_user_id)->>'idempotentReplay' from sellertray_offline_tax_fixture),
+  'false','Active Business can bind a cashier snapshot'
+);
 select public.bind_sellertray_offline_tax_context(
   tenant_id,queued_order_id,owner_user_id,tax_configuration_id,tax_revision
 )
@@ -219,10 +222,6 @@ set stale_order_id=public.create_sellertray_pos_order_idempotent(
 
 -- Preserve acknowledgement-only replay after commercial expiry, while new
 -- tax and cashier snapshots must not mutate an unpaid draft.
-select extensions.is(
-  (select public.set_sellertray_pos_operator_snapshot(tenant_id,queued_order_id,owner_user_id)->>'idempotentReplay' from sellertray_offline_tax_fixture),
-  'false','Active Business can bind a cashier snapshot'
-);
 update public.tenant_subscriptions set status='suspended'
 where tenant_id=(select tenant_id from sellertray_offline_tax_fixture);
 select extensions.is(

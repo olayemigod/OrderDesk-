@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(149);
+select extensions.plan(152);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -844,6 +844,38 @@ select extensions.ok((select x->'offlineValidUntil'='null'::jsonb
  from c2_branch_resolver_fixture f cross join lateral
  (select public.get_sellertray_current_branch_access(f.tenant_id,f.branch_a_id) x) q),
  'Inactive Branch cannot receive an offline lease');
+
+-- Execute the real projection at a deterministic point just before B expires.
+-- Restore the production clock and switch even on a successful rehearsal.
+create function pg_temp.lease_proof() returns jsonb language plpgsql as $proof$
+declare
+ f c2_branch_resolver_fixture%rowtype;
+ baseline text:=pg_get_functiondef('public.get_sellertray_current_branch_access(uuid,uuid)'::regprocedure);
+ result jsonb;
+begin
+ select * into strict f from c2_branch_resolver_fixture;
+ begin
+   execute $ddl$create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+$ddl$;
+   execute replace(baseline,'v_now timestamptz:=now();','v_now timestamptz:=''2026-10-19T23:30Z'';');
+   result:=jsonb_build_object('active',public.get_sellertray_current_branch_access(f.tenant_id,f.branch_b_id),
+     'missing',public.get_sellertray_current_branch_access(f.tenant_id,f.branch_d_id));
+   execute replace(baseline,'v_now timestamptz:=now();','v_now timestamptz:=''2026-10-20T00:00Z'';');
+   result:=result||jsonb_build_object('expired',public.get_sellertray_current_branch_access(f.tenant_id,f.branch_b_id));
+   raise exception 'Restore projection' using errcode='ZX781';
+ exception when sqlstate 'ZX781' then return result;
+ end;
+end;
+$proof$;
+create temp table lease_result as select pg_temp.lease_proof() proof;
+select extensions.ok(proof#>>'{active,accessMode}'='full'
+ and (proof#>>'{active,offlineValidUntil}')::timestamptz='2026-10-20T00:00Z'::timestamptz,
+ 'Covered Branch gets only the remaining thirty minutes of its term') from lease_result;
+select extensions.ok(proof->'missing' @> '{"accessMode":"read_only","offlineValidUntil":null}',
+ 'Uncovered sibling receives no offline lease') from lease_result;
+select extensions.ok(proof->'expired' @> '{"accessMode":"read_only","offlineValidUntil":null}',
+ 'At the exact Branch expiry instant no offline lease is issued') from lease_result;
 
 -- The current commercial gate and target evidence remain distinct. In
 -- particular a legacy-only writable Branch is not a C2-entitled Branch.
