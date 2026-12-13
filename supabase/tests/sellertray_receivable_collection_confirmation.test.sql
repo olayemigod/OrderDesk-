@@ -145,5 +145,30 @@ select extensions.ok(
   and not has_function_privilege('authenticated','public.sellertray_record_pos_payment_allocation(uuid,uuid,uuid,numeric,text,uuid,text)','EXECUTE'),
   'Public receivable command retains auth and internal allocation/confirmation remain server-only');
 
+-- An existing bank transfer on a completed credit sale may be verified
+-- after expiry. No new allocation, drawer movement or stock posting.
+create temp table expired_bank as select f.tenant_id,f.owner_id,f.outsider_id,f.bank_id,
+ c.order_id,c.command_id,c.fulfilled_at,c.invoice,(c.result->>'paymentId')::uuid payment_id
+ from collection_fixture f cross join collections c where c.kind='bank_transfer';
+update public.tenant_subscriptions set status='grace',grace_ends_at=now()
+ where tenant_id=(select tenant_id from expired_bank);
+select extensions.throws_ok($q$select public.collect_sellertray_customer_receivable(tenant_id,order_id,null,20,gen_random_uuid())
+ from expired_bank$q$,'42501',null,'Expired receivable cannot start a new cash allocation');
+set local request.jwt.claim.role='service_role';
+select extensions.throws_ok($q$select public.confirm_sellertray_offline_payment(payment_id,outsider_id,'Wrong actor')
+ from expired_bank$q$,'42501',null,'An outsider cannot verify the existing transfer');
+select extensions.is((select public.confirm_sellertray_offline_payment(payment_id,owner_id,'Synthetic bank verification') from expired_bank),
+ (select payment_id from expired_bank),'Authorised confirmation reuses the pre-expiry bank allocation');
+set local request.jwt.claim.role='authenticated';
+select extensions.ok((select public.collect_sellertray_customer_receivable(tenant_id,order_id,bank_id,200,command_id)
+ @> jsonb_build_object('paymentId',payment_id,'status','confirmed','idempotentReplay',true)
+ from expired_bank),'Expired collection replay reads the verified allocation');
+select extensions.ok((select o.amount_paid=200 and o.fulfilled_at=b.fulfilled_at and o.status='completed'
+ and b.invoice=to_jsonb(d) and (select count(*) from public.inventory_movements m
+ where m.tenant_id=b.tenant_id and m.reference_id=b.order_id::text and m.movement_type='sale')=1
+ and (select count(*) from public.order_payment_events e where e.payment_id=b.payment_id and e.event_type='manual_confirmation')=1
+ from expired_bank b join public.orders o on o.id=b.order_id join public.order_financial_documents d
+ on d.order_id=b.order_id and d.document_type='invoice'),'Verification preserves fulfilment, invoice and single stock posting');
+
 select * from extensions.finish();
 rollback;
