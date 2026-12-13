@@ -176,5 +176,10 @@ select extensions.ok(not exists(select from sellertray_private.receivable_projec
  'Projection proof is consumed once and cannot be supplied by clients or gateway');
 select extensions.throws_ok($q$update public.orders set updated_at=clock_timestamp()
  where id=(select order_id from expired_bank)$q$,'42501',null,'Direct order edits remain blocked after confirmation');
+select extensions.throws_ok($q$select public.collect_sellertray_customer_receivable(tenant_id,order_id,bank_id,199,command_id)
+ from expired_bank$q$,'23505',null,'Changed collection details conflict even after expiry');
+select set_config('request.jwt.claim.sub',outsider_id::text,true) from expired_bank;
+select extensions.throws_ok($q$select public.collect_sellertray_customer_receivable(tenant_id,order_id,bank_id,200,command_id)
+ from expired_bank$q$,'42501',null,'Knowing a valid command cannot bypass current membership and Branch rights');
 select * from extensions.finish();
 rollback;

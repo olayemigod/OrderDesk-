@@ -72,6 +72,14 @@ begin
  if length(body)-length(replace(body,gate,''))<>length(gate) or strpos(body,anchor)=0 then
    raise exception 'Unexpected receivable baseline';
  end if;
+ -- Keep the operational gate for live collection. Expired requests still
+ -- need current payment and Branch permissions before command lookup, then
+ -- must match a persisted eligible transfer before the replay can return.
+ if strpos(body,'if not public.sellertray_current_branch_operational_access_internal(p_tenant_id,v_order.branch_id,v_user_id) or not public.sellertray_user_can_manage_order_payment')=0 then
+   raise exception 'Unexpected receivable actor boundary';
+ end if;
+ body:=replace(body,'if not public.sellertray_current_branch_operational_access_internal(p_tenant_id,v_order.branch_id,v_user_id) or not public.sellertray_user_can_manage_order_payment',
+   'if (public.orderdesk_subscription_can_write(p_tenant_id) is true and not public.sellertray_current_branch_operational_access_internal(p_tenant_id,v_order.branch_id,v_user_id)) or not public.sellertray_user_can_manage_order_payment');
  execute replace(replace(body,gate,''),anchor,$guard$  if public.orderdesk_subscription_can_write(p_tenant_id) is not true
      and (v_payment.id is null or sellertray_private.expired_receivable_allowed(v_order,v_payment,v_user_id) is not true) then
     raise exception 'SellerTray subscription is read-only' using errcode='42501';
