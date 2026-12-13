@@ -23,6 +23,8 @@ export function parseBranchAccess(data: unknown, tenantId: string, branchId: str
       x.runtimeAuthority !== 'business_compatibility' || x.runtimeCutoverActive !== false ||
       !validDate(x.resolvedAt) || (x.validUntil !== null && !validDate(x.validUntil)) ||
       !['full','read_only'].includes(x.accessMode) ||
+      (x.accessMode === 'full') !== (x.effectiveStatus === 'available') ||
+      (x.accessMode === 'full' && x.validUntil !== null && Date.parse(x.validUntil) <= Date.parse(x.resolvedAt)) ||
       !['available','inactive','preparation','expired','suspended','cancelled','restricted'].includes(x.effectiveStatus) ||
       ![null,'review_billing','review_branch','contact_business_owner'].includes(x.recoveryAction) ||
       !x.branchSubscription || typeof x.branchSubscription.found !== 'boolean' ||
@@ -30,6 +32,13 @@ export function parseBranchAccess(data: unknown, tenantId: string, branchId: str
       !['full','read_only','preparation','unresolved'].includes(x.branchSubscription.accessMode) ||
       (x.branchSubscription.periodEnd !== null && !validDate(x.branchSubscription.periodEnd))) {
     throw new Error('Branch access could not be verified');
+  }
+  if (x.accessMode === 'full') {
+    const end = Date.parse(x.offlineValidUntil!);
+    const duration = end - Date.parse(x.resolvedAt);
+    if (duration <= 0 || duration > 86_400_000 || (x.validUntil !== null && end > Date.parse(x.validUntil))) {
+      throw new Error('Branch access could not be verified');
+    }
   }
   return x;
 }
@@ -45,3 +54,14 @@ export function branchRecoveryLabel(access: Access): string | null {
     : access.recoveryAction === 'contact_business_owner' ? 'Contact your Business Owner' : null;
 }
 
+/** Charge request latency against the server's window, without comparing
+ * the device clock directly with the server clock. */
+export function remainingAccessMs(access: Access, started: number, received: number): number | null {
+  if (access.accessMode !== 'full' || access.validUntil === null) return null;
+  const elapsed = received - started;
+  const remaining = Date.parse(access.validUntil) - Date.parse(access.resolvedAt) - elapsed;
+  if (!Number.isFinite(remaining) || elapsed < 0 || remaining <= 0) {
+    throw new Error('Branch access expired during verification');
+  }
+  return remaining;
+}

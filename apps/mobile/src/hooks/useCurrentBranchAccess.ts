@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AppState } from 'react-native';
 import { loadCurrentBranchAccess } from '../data/operationalAccessCache';
-import type { Access } from '../data/branchAccessProjection';
+import { remainingAccessMs, type Access } from '../data/branchAccessProjection';
 export { branchAccessLabel, branchRecoveryLabel } from '../data/branchAccessProjection';
 
 // Never display another Business/Branch's result or allow a failed refresh
@@ -18,15 +18,17 @@ export function useCurrentBranchAccess(tenantId: string, branchId: string, ident
     let expiry: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
       const request = ++sequence;
-      if (expiry) clearTimeout(expiry);
+
       try {
         const access = await loadCurrentBranchAccess(tenantId,branchId,identityKey);
         if (!active || request !== sequence) return;
+        // Preserve the previous expiry while a refresh is in flight. Charge
+        // network time against the server interval, independent of clock skew.
+        const remaining = remainingAccessMs(access, access.localRequestStartedAt, Date.now());
+        if (expiry) clearTimeout(expiry);
         setSnapshot({scope,access,loading:false});
-        // Relative to server resolution, not an assumed correct device clock.
-        if (access.accessMode === 'full' && access.validUntil) {
-          const remaining = Date.parse(access.validUntil)-Date.parse(access.resolvedAt);
-          if (remaining>0 && remaining<=60_000) expiry=setTimeout(() => {
+        if (remaining !== null && remaining <= 2_147_483_647) {
+          expiry = setTimeout(() => {
             if (active) { setSnapshot({scope,access:null,loading:true}); void load(); }
           },remaining);
         }

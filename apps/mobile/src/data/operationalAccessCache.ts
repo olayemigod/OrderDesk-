@@ -11,7 +11,8 @@ export async function cacheOperationalAccess(tenantId: string, actorUserId: stri
 }
 
 const key = (tenantId: string, branchId: string, actorUserId: string) => `sellertray.operational-access.v2:${tenantId}:${branchId}:${actorUserId}`;
-const inFlight = new Map<string, Promise<Access>>();
+type ObservedAccess = Access & { localRequestStartedAt: number };
+const inFlight = new Map<string, Promise<ObservedAccess>>();
 const invalidated = new Set<string>();
 
 export async function assertOfflineActor(actorUserId: string): Promise<void> {
@@ -20,7 +21,7 @@ export async function assertOfflineActor(actorUserId: string): Promise<void> {
   if (!actorUserId || data.session?.user.id !== actorUserId) throw new Error('Cashier access changed. Sign in as the original cashier to continue this sale.');
 }
 
-export function loadCurrentBranchAccess(tenantId: string, branchId: string, actorUserId: string): Promise<Access> {
+export function loadCurrentBranchAccess(tenantId: string, branchId: string, actorUserId: string): Promise<ObservedAccess> {
   const scope = key(tenantId, branchId, actorUserId);
   const existing = inFlight.get(scope);
   if (existing) return existing;
@@ -39,8 +40,11 @@ export function loadCurrentBranchAccess(tenantId: string, branchId: string, acto
       };
       invalidated.add(scope);
       await AsyncStorage.setItem(scope,JSON.stringify(record));
+      if (record.canWrite && !isCachedBranchAccessAllowed(record,tenantId,branchId,actorUserId)) {
+        throw new Error('Branch access expired during verification. Refresh and try again.');
+      }
       invalidated.delete(scope);
-      return access;
+      return { ...access, localRequestStartedAt };
     } catch (error) {
       // A transport outage does not erase a valid bounded snapshot. A server
       // denial, malformed response or identity failure invalidates it.

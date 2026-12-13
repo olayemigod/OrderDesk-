@@ -408,6 +408,7 @@ declare
  sale_lines jsonb;
  sale_id uuid;
  client_id uuid:=gen_random_uuid();
+ opening_id uuid;
 begin
  select * into strict f from c2_branch_resolver_fixture;
  baseline:=pg_get_functiondef('public.sellertray_branch_runtime_cutover_candidate_internal(uuid,uuid,uuid)'::regprocedure);
@@ -429,7 +430,8 @@ begin
    exception when insufficient_privilege then
      result:=result||jsonb_build_object('source',sqlerrm='Active Branch access required for stock changes');
    end;
-   sale_lines:=jsonb_build_array(jsonb_build_object('catalog_item_id',product,'uom_id',unit_id,'quantity',1));
+   sale_lines:=jsonb_build_array(jsonb_build_object('catalog_item_id',product,'uom_id',unit_id,'quantity',1,
+     'expected_selling_price',100,'expected_conversion_factor',1));
    begin
      perform public.create_sellertray_merchant_order_atomic(f.tenant_id,f.actor_user_id,'Test','08000000000',null,sale_lines,f.branch_d_id);
    exception when insufficient_privilege then
@@ -445,6 +447,10 @@ begin
    exception when insufficient_privilege then
      result:=result||jsonb_build_object('offline',sqlerrm='Active Branch access required for this operation');
    end;
+   select public.record_sellertray_inventory_movement(f.tenant_id,f.branch_b_id,sl.id,product,
+     'opening',10,'Each',10,1,'opening_stock','C2-TEST','opening:C2-TEST',now(),f.actor_user_id,
+     'Offline sale fixture','{}'::jsonb,null) into strict opening_id
+   from public.stock_locations sl where sl.tenant_id=f.tenant_id and sl.branch_id=f.branch_b_id and sl.is_default;
    sale_id:=public.create_sellertray_pos_order_idempotent(f.tenant_id,f.branch_b_id,f.actor_user_id,null,null,null,'Valid',sale_lines,client_id);
    session_id:=(public.start_sellertray_stock_count(f.tenant_id,f.branch_b_id,'B-COUNT','Check variance',f.actor_user_id)->>'countId')::uuid;
    perform public.capture_sellertray_stock_count_item(f.tenant_id,session_id,product,unit_id,3,f.actor_user_id);
@@ -468,7 +474,7 @@ begin
      result:=result||jsonb_build_object('apply',sqlerrm='Active Branch access required for stock changes');
    end;
    result:=result||jsonb_build_object('history',public.get_sellertray_stock_count(f.tenant_id,session_id)->>'status',
-     'neutral',not exists(select from public.inventory_movements where tenant_id=f.tenant_id and catalog_item_id=product)
+     'neutral',(select count(*)=1 and bool_and(id=opening_id and quantity_delta=10) from public.inventory_movements where tenant_id=f.tenant_id and catalog_item_id=product)
        and not exists(select from public.stock_transfers where tenant_id=f.tenant_id and reference in ('B-D','D-B')));
    raise exception 'Restore inventory fixture' using errcode='ZX900';
  exception when sqlstate 'ZX900' then return result;
