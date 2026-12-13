@@ -35,7 +35,7 @@ begin
    raise exception 'Unexpected shift detail projection';
  end if;
  execute replace(body,anchor,$new$if sellertray_private.management_candidate_enforced() then
-    v_can_correct:=v_can_correct and sellertray_private.order_branch_allowed(p_tenant_id,v_shift.branch_id,v_user_id);
+    v_can_correct:=v_can_correct and sellertray_private.order_branch_allowed(p_tenant_id,v_shift.branch_id);
     v_can_review:=v_shift.status='closed'
       and sellertray_private.can_review_closed_shift(p_tenant_id,v_shift.branch_id,v_user_id);
   end if;
