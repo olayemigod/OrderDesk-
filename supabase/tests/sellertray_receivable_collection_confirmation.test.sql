@@ -150,6 +150,41 @@ select extensions.ok(
 create temp table expired_bank as select f.tenant_id,f.owner_id,f.outsider_id,f.bank_id,
  c.order_id,c.command_id,c.fulfilled_at,c.invoice,(c.result->>'paymentId')::uuid payment_id
  from collection_fixture f cross join collections c where c.kind='bank_transfer';
+create function pg_temp.bank_cutoff_proof() returns jsonb language plpgsql as $proof$
+declare
+ f expired_bank%rowtype;
+ result jsonb:='{}';
+begin
+ select * into strict f from expired_bank;
+ begin
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   begin
+     perform public.confirm_sellertray_offline_payment(f.payment_id,f.owner_id,'Missing Branch term');
+   exception when insufficient_privilege then result:=result||'{"missing":true}'::jsonb;
+   end;
+   execute $ddl$create or replace function sellertray_private.finance_branch_cutoff(p_tenant uuid,p_branch uuid)
+     returns timestamptz language sql stable security invoker set search_path='' as 'select now()'$ddl$;
+   begin
+     perform public.collect_sellertray_customer_receivable(f.tenant_id,f.order_id,null,20,gen_random_uuid());
+   exception when insufficient_privilege then result:=result||'{"newBlocked":true}'::jsonb;
+   end;
+   perform set_config('request.jwt.claim.role','service_role',true);
+   result:=result||jsonb_build_object('verified',public.confirm_sellertray_offline_payment(
+     f.payment_id,f.owner_id,'Existing transfer at cutoff')=f.payment_id);
+   perform set_config('request.jwt.claim.role','authenticated',true);
+   result:=result||jsonb_build_object('retry',public.collect_sellertray_customer_receivable(
+     f.tenant_id,f.order_id,f.bank_id,200,f.command_id)->>'idempotentReplay');
+   raise exception 'Restore bank evidence' using errcode='ZX897';
+ exception when sqlstate 'ZX897' then return result;
+ end;
+end;
+$proof$;
+create temp table bank_proof as select pg_temp.bank_cutoff_proof() proof;
+select extensions.ok(proof @> '{"missing":true}', 'Missing Branch term cannot authorize manual confirmation') from bank_proof;
+select extensions.ok(proof @> '{"newBlocked":true}', 'Expiry prevents a fresh collection while legacy access is full') from bank_proof;
+select extensions.ok(proof @> '{"verified":true,"retry":"true"}', 'Existing bank evidence is confirmable and replayable at the cutoff') from bank_proof;
+
 update public.tenant_subscriptions set status='grace',grace_ends_at=now()
  where tenant_id=(select tenant_id from expired_bank);
 select extensions.throws_ok($q$select public.collect_sellertray_customer_receivable(tenant_id,order_id,null,20,gen_random_uuid())

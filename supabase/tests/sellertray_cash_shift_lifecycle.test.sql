@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(26);
+select extensions.plan(28);
 
 create temp table sellertray_cash_lifecycle_fixture (
   tenant_id uuid not null,
@@ -78,6 +78,18 @@ select extensions.ok(
 
 -- Tenant teardown must also work after governed correction history exists, not
 -- only for a pristine cash ledger. Replacing 20 with 15 makes expected cash 115.
+-- Transaction-local candidate rehearsal. Restore compatibility before the existing tests.
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.throws_ok($q$select public.record_sellertray_shift_cash_movement(tenant_id,shift_id,'cash_in',5,
+ 'MISSING-TERM','No Branch coverage',null,owner_user_id) from sellertray_cash_lifecycle_fixture$q$,
+ '42501',null,'New drawer movement requires a covered shift Branch');
+select extensions.throws_ok($q$select public.correct_sellertray_shift_cash_movement(tenant_id,shift_id,movement_id,
+ 'replace','No Branch term','no-branch-0001','cash_in',15,'BLOCKED','Restricted correction',null::text,correction_user_id)
+ from sellertray_cash_lifecycle_fixture$q$,'42501',null,'An open shift correction cannot bypass missing coverage');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
+
 select public.correct_sellertray_shift_cash_movement(
   tenant_id,
   shift_id,

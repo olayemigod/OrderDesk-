@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(26);
+select extensions.plan(28);
 
 select extensions.ok(
   strpos(pg_get_functiondef('public.save_sellertray_purchase_order(uuid,uuid,uuid,uuid,text,date,text,jsonb)'::regprocedure),'sellertray_current_branch_operational_access_internal(p_tenant_id,p_branch_id,v_user_id)')>0
@@ -65,6 +65,36 @@ select extensions.is((select public.place_sellertray_purchase_order(tenant_id,po
 select extensions.is((select public.place_sellertray_purchase_order(tenant_id,po_id)->>'idempotentReplay' from c2_purchase_fixture),'true','Repeated placement reuses existing order');
 select extensions.is((select count(*)::int from public.inventory_movements m join c2_purchase_fixture f on m.tenant_id=f.tenant_id and m.catalog_item_id=f.product_id),0,'Purchase draft and placement do not post stock before receipt');
 -- Recovery uses only the persisted obligation. No new procurement or stock.
+-- First use the real missing-term resolver. Then isolate the exact cutoff
+-- with the compatibility subscription still active. All DDL rolls back.
+create function pg_temp.supplier_cutoff_proof() returns jsonb language plpgsql as $proof$
+declare
+ f c2_purchase_fixture%rowtype;
+ payment uuid;
+ result jsonb:='{}';
+begin
+ select * into strict f from c2_purchase_fixture;
+ begin
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   begin
+     perform public.record_sellertray_supplier_payment(f.tenant_id,f.po_id,'NO-TERM','bank_transfer',10,now(),null);
+   exception when insufficient_privilege then result:=result||'{"blocked":true}'::jsonb;
+   end;
+   execute $ddl$create or replace function sellertray_private.finance_branch_cutoff(p_tenant uuid,p_branch uuid)
+     returns timestamptz language sql stable security invoker set search_path='' as 'select now()'$ddl$;
+   payment:=(public.record_sellertray_supplier_payment(f.tenant_id,f.po_id,'CUTOFF','bank_transfer',10,now(),null)->>'paymentId')::uuid;
+   result:=result||jsonb_build_object('settled',payment is not null,'reversed',
+     public.reverse_sellertray_supplier_payment(f.tenant_id,payment,'Bank evidence corrected')->>'reversalId' is not null);
+   raise exception 'Restore payables' using errcode='ZX898';
+ exception when sqlstate 'ZX898' then return result;
+ end;
+end;
+$proof$;
+create temp table supplier_proof as select pg_temp.supplier_cutoff_proof() proof;
+select extensions.ok(proof @> '{"blocked":true}', 'No term is not proof of an expired obligation') from supplier_proof;
+select extensions.ok(proof @> '{"settled":true,"reversed":true}', 'Existing obligation accepts evidence and reversal at the Branch cutoff') from supplier_proof;
+
 create temp table pending_purchase as select tenant_id,
  (public.save_sellertray_purchase_order(tenant_id,null,branch_id,supplier_id,'RECOVERY-DRAFT',null,null,items)->>'purchaseOrderId')::uuid draft
  from c2_purchase_fixture;

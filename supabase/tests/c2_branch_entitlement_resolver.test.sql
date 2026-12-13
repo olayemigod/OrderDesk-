@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(143);
+select extensions.plan(147);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -396,6 +396,75 @@ select extensions.ok((select x->>'candidateManagementCommercialEligible'='false'
 -- inside a subtransaction only. Supplier writes and DDL roll back together.
 -- Real Branch terms with the server evaluation clock fixed only in this
 -- rolled-back proof. B has coverage, D has no term, then B expires.
+-- Exercise both sides of a purchase draft change and the later posting
+-- decisions. The existing Business gate remains writable throughout.
+create function pg_temp.purchase_scope_proof() returns jsonb language plpgsql as $proof$
+declare
+ f c2_branch_resolver_fixture%rowtype;
+ baseline text;
+ result jsonb:='{}';
+ product uuid:=gen_random_uuid();
+ supplier uuid:=gen_random_uuid();
+ items jsonb;
+ receipt jsonb;
+ draft uuid;
+ unplaced uuid;
+ po uuid;
+begin
+ select * into strict f from c2_branch_resolver_fixture;
+ baseline:=pg_get_functiondef('public.sellertray_branch_runtime_cutover_candidate_internal(uuid,uuid,uuid)'::regprocedure);
+ begin
+   insert into public.sellertray_suppliers(id,tenant_id,name) values(supplier,f.tenant_id,'Mixed Branch supplier');
+   insert into public.catalog_items(id,tenant_id,name,sku,price_ngn,is_active,stock_uom,allow_fractional_stock)
+     values(product,f.tenant_id,'Mixed purchase','C2-MIX',100,true,'Each',false);
+   select jsonb_build_array(jsonb_build_object('catalogItemId',product,'uomId',u.id,'quantity',2,'unitCost',50))
+     into strict items from public.catalog_item_uoms u where u.tenant_id=f.tenant_id and u.catalog_item_id=product and lower(u.uom_name)='each';
+   draft:=(public.save_sellertray_purchase_order(f.tenant_id,null,f.branch_d_id,supplier,'ORIGINAL',null,null,items)->>'purchaseOrderId')::uuid;
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   execute replace(baseline,'now()','''2026-10-17T00:00:00Z''::timestamptz');
+   begin
+     perform public.save_sellertray_purchase_order(f.tenant_id,null,f.branch_d_id,supplier,'NO-TERM',null,null,items);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('missing',sqlerrm='Active Branch access required for this operation');
+   end;
+   begin
+     perform public.save_sellertray_purchase_order(f.tenant_id,draft,f.branch_b_id,supplier,'MOVE',null,null,items);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('move',sqlerrm='Active Branch access required for this operation');
+   end;
+   unplaced:=(public.save_sellertray_purchase_order(f.tenant_id,null,f.branch_b_id,supplier,'LATER',null,null,items)->>'purchaseOrderId')::uuid;
+   po:=(public.save_sellertray_purchase_order(f.tenant_id,null,f.branch_b_id,supplier,'ALLOWED',null,null,items)->>'purchaseOrderId')::uuid;
+   perform public.place_sellertray_purchase_order(f.tenant_id,po);
+   select jsonb_build_array(jsonb_build_object('purchaseOrderItemId',i.id,'quantity',1))
+    into strict receipt from public.sellertray_purchase_order_items i where i.purchase_order_id=po;
+   perform public.receive_sellertray_purchase_order(f.tenant_id,po,'FIRST',null,receipt);
+   execute replace(baseline,'now()','''2027-03-16T00:00:00Z''::timestamptz');
+   begin
+     perform public.place_sellertray_purchase_order(f.tenant_id,unplaced);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('place',sqlerrm='Active Branch access required for this operation');
+   end;
+   begin
+     perform public.receive_sellertray_purchase_order(f.tenant_id,po,'BLOCKED',null,receipt);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('receive',sqlerrm='Active Branch access required for this operation');
+   end;
+   result:=result||jsonb_build_object('replay',public.receive_sellertray_purchase_order(f.tenant_id,po,'FIRST',null,receipt)->>'idempotentReplay',
+     'preserved',exists(select from public.sellertray_purchase_orders where id=draft and branch_id=f.branch_d_id and reference='ORIGINAL')
+       and exists(select from public.sellertray_purchase_orders where id=unplaced and status='draft')
+       and (select count(*)=1 and sum(quantity_delta)=1 from public.inventory_movements where tenant_id=f.tenant_id and catalog_item_id=product));
+   raise exception 'Restore purchase fixture' using errcode='ZX899';
+ exception when sqlstate 'ZX899' then return result;
+ end;
+end;
+$proof$;
+create temp table purchase_scope as select pg_temp.purchase_scope_proof() proof;
+select extensions.ok(proof @> '{"missing":true}', 'A second Branch cannot lend access for new purchasing') from purchase_scope;
+select extensions.ok(proof @> '{"move":true}', 'Moving a restricted draft to a covered Branch is denied') from purchase_scope;
+select extensions.ok(proof @> '{"place":true,"receive":true}', 'Expiry blocks placement and further receiving') from purchase_scope;
+select extensions.ok(proof @> '{"replay":"true","preserved":true}', 'Receipt retry preserves one stock entry and both original drafts') from purchase_scope;
+
 create function pg_temp.stock_scope_proof() returns jsonb language plpgsql as $proof$
 declare
  f c2_branch_resolver_fixture%rowtype;
