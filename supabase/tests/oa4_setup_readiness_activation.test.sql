@@ -629,6 +629,110 @@ select extensions.ok(proof @> '{"second":{"businessCount":1,"expiredCount":1},"e
  'Dispatch drains the remaining term with the original Business and event time') from expiry_dispatch_result;
 select extensions.ok(proof @> '{"retry":{"businessCount":0,"expiredCount":0,"skippedCount":0}}',
  'An empty retry performs no Business work') from expiry_dispatch_result;
+-- Add a second disposable Business between the two existing deadlines.
+-- Keep setup and agreement evidence tenant-local. No scheduler or external calls.
+create function pg_temp.multi_business_expiry() returns jsonb language plpgsql as $proof$
+declare
+ f sellertray_c1b_fixture%rowtype;
+ t uuid:=gen_random_uuid();
+ b uuid;
+ purchase uuid;
+ area uuid;
+ worker uuid;
+ appointment uuid;
+ evidence jsonb;
+ term uuid:=gen_random_uuid();
+ starts timestamptz:=now()-interval '36 hours';
+ deadline timestamptz:=now()-interval '12 hours';
+ result jsonb;
+begin
+ select * into strict f from sellertray_c1b_fixture;
+ if (select count(*) from comp_history)<>2 or exists(
+   select from public.sellertray_branch_subscriptions s
+   where s.provenance_kind='complimentary' and s.lifecycle_status='active'
+     and s.entitlement_period_end<=now() and not exists(select from comp_history h where h.id=s.id)
+ ) then raise exception 'Expected only the two synthetic deadlines'; end if;
+ begin
+   insert into public.tenants(id,name,slug,merchant_code,subscription_status)
+   values(t,'Second expiry fixture','expiry-'||t::text,'X2B','trial');
+   insert into public.tenant_members(tenant_id,user_id,role) values(t,f.owner_user_id,'owner');
+   select id into strict b from public.branches where tenant_id=t and is_default;
+   set constraints all deferred;
+   insert into public.sellertray_commercial_orders(
+     tenant_id,order_reference,currency,total_gross_amount,ordered_at,created_by_user_id)
+   values(t,'EXP-'||upper(substr(t::text,1,8)),'NGN',1000,now(),f.admin_user_id) returning id into purchase;
+   insert into public.sellertray_commercial_order_price_snapshots(
+     tenant_id,commercial_order_id,line_no,line_type,source_price_version_id,branch_id,description_snapshot)
+   values(t,purchase,1,'subscription',f.subscription_price_id,null,'Annual SellerTray subscription'),
+         (t,purchase,2,'branch_setup',f.setup_price_id,b,'SellerTray Branch setup');
+   set constraints all immediate;
+   perform public.platform_admin_record_commercial_adjustment(
+     f.admin_user_id,t,purchase,gen_random_uuid(),1000,'Synthetic setup discount','{}');
+   perform public.accept_sellertray_master_agreement(t,f.agreement_id,'Fixture Owner','{}',gen_random_uuid(),f.owner_user_id);
+   area:=public.platform_admin_upsert_setup_service_area(f.admin_user_id,t,null,'EXP','Lagos',true,'Fixture area');
+   worker:=public.platform_admin_upsert_setup_worker(f.admin_user_id,t,null,'EXP-W','Fixture installer',true,1,0,array[area],'Fixture worker');
+   perform public.platform_admin_assign_branch_setup_service_area(f.admin_user_id,t,b,area,'Fixture coverage');
+   appointment:=public.platform_admin_schedule_branch_setup(f.admin_user_id,t,purchase,b,worker,area,
+     now()+interval '3 days',now()+interval '3 days 1 hour',null,null,gen_random_uuid(),'Fixture schedule');
+   perform public.platform_admin_transition_branch_setup(f.admin_user_id,t,appointment,'completed',gen_random_uuid(),
+     'Fixture completed',jsonb_set(e,'{equipment,0,identifier}','"EXP-BT-2"')) from oa4_evidence;
+   evidence:=sellertray_private.assess_sellertray_complimentary_prerequisites_internal(t,b);
+   if evidence->>'prerequisitesSatisfied' is distinct from 'true' then
+     raise exception 'Second fixture requires independent evidence';
+   end if;
+
+   -- Use the same historical snapshot pattern as comp_history. The public
+   -- grant command deliberately cannot backdate a complimentary term.
+   insert into public.sellertray_branch_subscriptions(
+     id,tenant_id,branch_id,plan_profile_version_id,billing_cycle,committed_at,
+     setup_required,setup_readiness_id,required_master_agreement_version_id,master_agreement_acceptance_id,
+     provenance_kind,provenance,creation_command_id,created_actor_kind,created_by_user_id,
+     complimentary_requested_start,complimentary_requested_end)
+   values(term,t,b,f.comp_version_id,'monthly',starts,true,(evidence->>'setupReadinessId')::uuid,
+     (evidence->>'requiredMasterAgreementVersionId')::uuid,(evidence->>'masterAgreementAcceptanceId')::uuid,
+     'complimentary','{"purpose":"testing","reason":"Synthetic expiry rehearsal"}',gen_random_uuid(),
+     'platform_admin',f.admin_user_id,starts,deadline);
+   insert into public.sellertray_branch_subscription_events(
+     tenant_id,branch_subscription_id,branch_id,command_id,event_type,effective_at,actor_kind,actor_user_id,reason)
+   select t,term,b,creation_command_id,'created',starts,'platform_admin',f.admin_user_id,'Second synthetic commitment'
+   from public.sellertray_branch_subscriptions where id=term;
+   update public.sellertray_branch_subscriptions set lifecycle_status='active',
+     activated_at=starts,entitlement_period_start=starts,entitlement_period_end=deadline,expected_full_term_end=deadline
+   where id=term and tenant_id=t;
+   insert into public.sellertray_branch_subscription_events(
+     tenant_id,branch_subscription_id,branch_id,command_id,event_type,effective_at,actor_kind,actor_user_id,reason,details)
+   values(t,term,b,gen_random_uuid(),'activated',starts,'platform_admin',f.admin_user_id,'Second synthetic activation',
+     jsonb_build_object('targetStatus','active','entitlementPeriodEnd',deadline));
+
+   result:=jsonb_build_object('first',sellertray_private.dispatch_due_complimentary_expiry(2));
+   result:=result||jsonb_build_object('ordered',
+     (select lifecycle_status='expired' from public.sellertray_branch_subscriptions where id=term and tenant_id=t)
+     and (select count(*)=2 and bool_and(s.lifecycle_status=case when h.ends_at<deadline then 'expired' else 'active' end)
+       from comp_history h join public.sellertray_branch_subscriptions s on s.id=h.id and s.tenant_id=h.tenant_id));
+   result:=result||jsonb_build_object('drain',sellertray_private.dispatch_due_complimentary_expiry(2));
+   result:=result||jsonb_build_object('retry',sellertray_private.dispatch_due_complimentary_expiry(2));
+   result:=result||jsonb_build_object('audit',(
+     select count(*)=3 and count(distinct e.branch_subscription_id)=3 and bool_and(
+       e.tenant_id=h.tenant_id and e.branch_id=h.branch_id and e.effective_at=h.ends_at
+       and e.actor_kind='system' and e.actor_user_id is null
+       and e.command_id=md5('sellertray-complimentary-expire|'||h.tenant_id::text||'|'||h.id::text)::uuid)
+     from (select id,tenant_id,f.branch_id as branch_id,ends_at from comp_history
+           union all select term,t,b,deadline) h
+     join public.sellertray_branch_subscription_events e on e.branch_subscription_id=h.id
+     where e.event_type='expired'));
+   raise exception 'Restore original history' using errcode='ZX921';
+ exception when sqlstate 'ZX921' then return result;
+ end;
+end;
+$proof$;
+create temp table multi_expiry_result as select pg_temp.multi_business_expiry() proof;
+select extensions.ok(proof @> '{"first":{"businessCount":2,"expiredCount":2,"skippedCount":0},"ordered":true}',
+ 'Two global slots expire the earliest two terms across Businesses and preserve the third') from multi_expiry_result;
+select extensions.ok(proof @> '{"drain":{"businessCount":1,"expiredCount":1,"skippedCount":0}}',
+ 'The next batch drains only the remaining Business') from multi_expiry_result;
+select extensions.ok(proof @> '{"retry":{"businessCount":0,"expiredCount":0,"skippedCount":0},"audit":true}',
+ 'Retry leaves exactly one scoped system event at each original deadline') from multi_expiry_result;
+
 select extensions.ok((select sellertray_private.expire_due_sellertray_complimentary_internal(tenant_id,1)
  = '{"expiredCount":1,"skippedCount":0,"runtimeCutoverActive":false}'::jsonb from sellertray_c1b_fixture),
  'Batch of one posts only one overdue event without cutover');
