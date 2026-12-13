@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(115);
+select extensions.plan(121);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -400,6 +400,9 @@ declare
  baseline text;
  result jsonb;
  supplier uuid;
+ cashier uuid:=gen_random_uuid();
+ category uuid;
+ home uuid;
 begin
  select * into strict f from c2_branch_resolver_fixture;
  baseline:=pg_get_functiondef('sellertray_private.check_shared_management(uuid,uuid,boolean)'::regprocedure);
@@ -408,7 +411,13 @@ begin
      returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
    execute replace(baseline,'statement_timestamp()','''2026-10-17T00:00:00Z''::timestamptz');
    supplier:=(public.save_sellertray_supplier(f.tenant_id,null,'Candidate supplier',null,null,null,null,null,true)->>'supplierId')::uuid;
-   result:=jsonb_build_object('oneActive',supplier is not null);
+   insert into auth.users(id,email,aud,role,created_at,updated_at)
+    values(cashier,cashier::text||'@example.test','authenticated','authenticated',now(),now());
+   insert into public.tenant_members(tenant_id,user_id,role) values(f.tenant_id,cashier,'staff');
+   select id into strict home from public.branches where tenant_id=f.tenant_id and is_default;
+   category:=(public.manage_sellertray_expense_category(f.tenant_id,'create',null,'Recovery test category')->>'id')::uuid;
+   result:=jsonb_build_object('oneActive',supplier is not null,'configured',
+     category is not null and public.save_sellertray_tax_settings(f.tenant_id,true,7.5,true)->>'configurationId' is not null);
    execute replace(baseline,'statement_timestamp()','''2027-03-16T00:00:00Z''::timestamptz');
    begin
      perform public.save_sellertray_supplier(f.tenant_id,supplier,'Forbidden edit',null,null,null,null,null,true);
@@ -426,16 +435,68 @@ begin
      result:=result||jsonb_build_object('profileBlocked',sqlerrm='An entitled Branch is required for shared Business changes');
    end;
    begin
-     perform public.set_sellertray_member_branch_access(f.tenant_id,gen_random_uuid(),f.branch_b_id,true);
+     perform public.set_sellertray_member_branch_access(f.tenant_id,cashier,f.branch_b_id,true);
    exception when insufficient_privilege then
      result:=result||jsonb_build_object('branchGrantBlocked',sqlerrm='An entitled Branch is required for shared Business changes');
    end;
    begin
-     perform public.set_sellertray_member_capability(f.tenant_id,gen_random_uuid(),'can_adjust_stock',true,f.actor_user_id);
+     perform public.set_sellertray_member_capability(f.tenant_id,cashier,'can_adjust_stock',true,f.actor_user_id);
    exception when insufficient_privilege then
      result:=result||jsonb_build_object('capabilityBlocked',sqlerrm='An entitled Branch is required for shared Business changes');
    end;
 
+   perform public.set_sellertray_member_branch_access(f.tenant_id,cashier,home,false);
+   begin
+     perform public.save_sellertray_tax_settings(f.tenant_id,true,5,true);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('tax',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.manage_sellertray_expense_category(f.tenant_id,'rename',category,'Denied edit');
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('category',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.reset_sellertray_member_branch_access(f.tenant_id,cashier);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('reset',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.set_sellertray_whatsapp_branch(f.tenant_id,f.branch_b_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('route',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.upsert_sellertray_payment_method(f.tenant_id,f.actor_user_id,null,'bank_transfer','Test',false,false,1,'test',null,null,null,null,null);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('method',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.save_sellertray_gateway_credentials(f.tenant_id,f.actor_user_id,gen_random_uuid(),'paystack',null,null,null,1);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('gateway',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.upsert_sellertray_whatsapp_connection(f.tenant_id,f.actor_user_id,null,null,null,null,null,null,null,null,null,null,null,1,null);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('connection',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.clear_sellertray_gateway_credentials(f.tenant_id,gen_random_uuid(),gen_random_uuid());
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('noGateway',true);
+   end;
+   begin
+     perform public.disconnect_sellertray_whatsapp_connection(f.tenant_id,gen_random_uuid());
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('noWhatsapp',true);
+   end;
+   result:=result||jsonb_build_object('revoked',exists(select from public.branch_user_access
+     where tenant_id=f.tenant_id and user_id=cashier and branch_id=home and not can_operate)
+     and not public.sellertray_user_can_read_branch(f.tenant_id,home,cashier));
+   perform public.clear_sellertray_gateway_credentials(f.tenant_id,f.actor_user_id,gen_random_uuid());
+   perform public.disconnect_sellertray_whatsapp_connection(f.tenant_id,f.actor_user_id);
+   result:=result||jsonb_build_object('disconnect',true);
    result:=result||jsonb_build_object('unchanged',exists(select from public.sellertray_suppliers
      where tenant_id=f.tenant_id and id=supplier and name='Candidate supplier'));
    raise exception 'Restore compatibility authority' using errcode='ZX908';
@@ -448,6 +509,12 @@ select extensions.ok(proof @> '{"oneActive":true}', 'An authorised Owner may man
 select extensions.ok(proof @> '{"blocked":true,"unchanged":true}', 'No eligible Branch prevents supplier edits and preserves history') from management_result;
 select extensions.ok(proof @> '{"uomBlocked":true,"profileBlocked":true}', 'Shared UOM and Business settings deny all-expired candidate changes') from management_result;
 select extensions.ok(proof @> '{"branchGrantBlocked":true,"capabilityBlocked":true}', 'No eligible Branch blocks Staff Branch and capability grants') from management_result;
+select extensions.ok(proof @> '{"configured":true}', 'One eligible Branch permits authorised tax and expense setup') from management_result;
+select extensions.ok(proof @> '{"category":true,"tax":true}', 'Restricted Business cannot change expense categories or tax settings') from management_result;
+select extensions.ok(proof @> '{"reset":true,"revoked":true}', 'Explicit Cashier denial survives an attempted default-Branch reset') from management_result;
+select extensions.ok(proof @> '{"route":true,"connection":true}', 'Restricted Business cannot change WhatsApp setup or routing') from management_result;
+select extensions.ok(proof @> '{"method":true,"gateway":true}', 'Restricted Business cannot change payment methods or connect gateways') from management_result;
+select extensions.ok(proof @> '{"noGateway":true,"noWhatsapp":true,"disconnect":true}', 'Only a current Owner can disconnect credentials without commercial access') from management_result;
 select extensions.ok(not sellertray_private.management_candidate_enforced()
  and not has_function_privilege('authenticated','sellertray_private.check_shared_management(uuid,uuid,boolean)','EXECUTE')
  and not has_function_privilege('service_role','sellertray_private.management_candidate_enforced()','EXECUTE'),
