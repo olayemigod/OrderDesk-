@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(42);
+select extensions.plan(45);
 
 create temp table sellertray_whatsapp_branch_fixture (
   tenant_id uuid not null,
@@ -480,6 +480,43 @@ select extensions.throws_ok((select format('select public.create_sellertray_what
  '42501','WhatsApp receiving Branch is restricted','Atomic native order independently rejects new order after subscription restriction');
 select extensions.is((select public.create_sellertray_whatsapp_order_atomic(tenant_id,customer_id,first_message_id,null,1,'fallback','branch-routing-test','{}','NGN','[]')
  from sellertray_whatsapp_branch_fixture),(select whatsapp_order_id from sellertray_whatsapp_branch_fixture),'Existing exact message replay preserves original order after restriction');
+
+update public.tenant_subscriptions set status='active',trial_ends_at=null,grace_ends_at=null
+ where tenant_id=(select tenant_id from sellertray_whatsapp_branch_fixture);
+select public.set_sellertray_whatsapp_branch(tenant_id,second_branch_id) from sellertray_whatsapp_branch_fixture;
+-- Capture an enquiry while the non-default Branch still owns incoming traffic.
+create temp table enquiry_scope as select gen_random_uuid() message_id,gen_random_uuid() enquiry_id,gen_random_uuid() product_id;
+insert into public.inbound_messages(id,tenant_id,customer_id,provider_message_id,message_type,text_body,raw_payload,received_at)
+ select e.message_id,f.tenant_id,f.customer_id,'wamid.branch.enquiry','text','Product price','{}'::jsonb,now()
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e;
+select public.set_sellertray_whatsapp_branch(tenant_id,default_branch_id) from sellertray_whatsapp_branch_fixture;
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+insert into public.catalog_items(id,tenant_id,name,sku,price_ngn,is_active,stock_uom,allow_fractional_stock)
+ select e.product_id,f.tenant_id,'Enquiry item','ENQ-01',100,true,'Each',false
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e;
+insert into public.customer_enquiries(id,tenant_id,customer_id,source_inbound_message_id,enquiry_type,original_text,normalized_text,matched_catalog_item_id)
+ select e.enquiry_id,f.tenant_id,f.customer_id,e.message_id,'price','Product price','product price',e.product_id
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e;
+select extensions.throws_ok($q$select public.create_sellertray_enquiry_order_atomic(f.tenant_id,e.enquiry_id,1)
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e$q$,
+ '42501','Active Branch access required for manual orders','Missing source Branch coverage prevents conversion');
+select extensions.ok((select status='open' and converted_order_id is null from public.customer_enquiries
+ where id=(select enquiry_id from enquiry_scope)),'Denied conversion leaves the enquiry recoverable');
+
+-- Isolate routing from entitlement resolution. Only the original receiving
+-- Branch is eligible, while the new default route remains restricted.
+create or replace function sellertray_private.finance_branch_cutoff(p_tenant uuid,p_branch uuid)
+ returns timestamptz language sql stable security invoker set search_path='' as $route$
+ select 'infinity'::timestamptz from pg_temp.sellertray_whatsapp_branch_fixture
+ where tenant_id=p_tenant and second_branch_id=p_branch;
+$route$;
+select public.create_sellertray_enquiry_order_atomic(f.tenant_id,e.enquiry_id,1)
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e;
+select extensions.ok((select o.branch_id=f.second_branch_id and o.source_message_id=e.message_id
+ from sellertray_whatsapp_branch_fixture f cross join enquiry_scope e
+ join public.customer_enquiries q on q.id=e.enquiry_id join public.orders o on o.id=q.converted_order_id),
+ 'Eligible conversion follows the immutable message instead of the changed route');
 
 select * from extensions.finish();
 rollback;
