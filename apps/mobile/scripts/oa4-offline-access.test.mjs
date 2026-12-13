@@ -100,3 +100,84 @@ test('read-only suspended or cancelled Branch responses cannot carry an offline 
     assert.throws(()=>parse({...response,offlineValidUntil:limit}));
   }
 });
+
+
+// Execute the actual repository with isolated storage and transport dependencies.
+// Node's synchronous module hooks resolve Metro-style extensionless imports.
+import { registerHooks } from 'node:module';
+const storage = new Map();
+globalThis.__sellertrayOutboxTestStorage = storage;
+const dataUrl = source => 'data:text/javascript,' + encodeURIComponent(source);
+const repositoryUrl = new URL('../src/data/offlineSalesRepository.ts', import.meta.url).href;
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL === repositoryUrl) {
+      const mocks = {
+        '@react-native-async-storage/async-storage': 'export default {async getItem(k){return globalThis.__sellertrayOutboxTestStorage.get(k) ?? null}, async setItem(k,v){globalThis.__sellertrayOutboxTestStorage.set(k,v)}}',
+        './operationalAccessCache': 'export async function assertCachedOperationalAccess(){}',
+        './connectivityError': 'export function isLikelyConnectivityError(e){return e?.message === "network lost"}',
+        './commerceRepository': 'export class PosDraftRequestError extends Error {}',
+      };
+      if (Object.hasOwn(mocks,specifier)) return {url:dataUrl(mocks[specifier]),shortCircuit:true};
+    }
+    return next(specifier,context);
+  },
+});
+const repo = await import(repositoryUrl);
+hooks.deregister();
+const key = 'sellertray.offline.pos-sales.v2';
+const input = (ref, overrides={}) => ({
+  clientReference:ref,actorUserId:'cashier',tenantId:'business',branchId:'branch',branchName:'Branch',
+  currency:'NGN',lines:[{catalogItemId:'item',uomId:'unit',quantity:1,expectedSellingPrice:100,sellingPrice:100,expectedConversionFactor:1,productName:'Item',uomName:'Unit'}],
+  subtotal:100,taxContext:{revision:0,configurationId:null,taxApplied:false,ratePercent:0,displayTaxBreakdown:false},taxAmount:0,total:100,
+  completionIntent:'cash',...overrides,
+});
+test('outbox recovers interrupted replay and keeps concurrent captures durable', async () => {
+  storage.clear();
+  await repo.queueOfflinePosSale(input('first'));
+  const saved = JSON.parse(storage.get(key));
+  saved[0].status='syncing'; saved[0].attempts=1;
+  storage.set(key,JSON.stringify(saved));
+  let entered, release;
+  const started = new Promise(resolve=>{entered=resolve});
+  const gate = new Promise(resolve=>{release=resolve});
+  let calls=0;
+  const replay=repo.syncOfflinePosSales('cashier',async sale=>{
+    calls++; assert.equal(sale.clientReference,'first'); assert.equal(sale.attempts,2);
+    entered(); await gate; return 'server-order';
+  });
+  await started;
+  try {
+    await repo.queueOfflinePosSale(input('second'));
+    const duplicate = await repo.syncOfflinePosSales('cashier',async()=>{throw Error('duplicate executor')});
+    assert.equal(duplicate.attempted,0);
+  } finally { release(); }
+  await replay;
+  const rows=await repo.loadOfflinePosSales('cashier');
+  assert.equal(rows.length,2);
+  assert.equal(rows.find(r=>r.clientReference==='first').status,'synced');
+  assert.equal(rows.find(r=>r.clientReference==='second').status,'pending');
+  assert.equal(calls,1);
+});
+test('lost response retains original payment intent and reference on retry', async () => {
+  storage.clear();
+  await repo.queueOfflinePosSale(input('retry'));
+  await repo.syncOfflinePosSales('cashier',async()=>{throw Error('network lost')});
+  const before=(await repo.loadOfflinePosSales('cashier'))[0];
+  assert.equal(before.status,'pending');
+  await repo.syncOfflinePosSales('cashier',async sale=>{
+    assert.equal(sale.clientReference,before.clientReference);
+    assert.equal(sale.completionIntent,before.completionIntent);
+    assert.equal(sale.createdAt,before.createdAt);
+    return 'same-server-order';
+  });
+  assert.equal((await repo.loadOfflinePosSales('cashier'))[0].status,'synced');
+});
+test('local reference reuse across scopes and deletion of attempted draft fail closed', async () => {
+  storage.clear();
+  await repo.queueOfflinePosSale(input('draft',{completionIntent:'draft'}));
+  await assert.rejects(repo.queueOfflinePosSale(input('draft',{branchId:'different'})),/different access scope/);
+  await repo.syncOfflinePosSales('cashier',async()=>{throw Error('access denied')});
+  await assert.rejects(repo.discardOfflinePosSale('draft','cashier'),/attempted offline sale/);
+  assert.equal((await repo.loadOfflinePosSales('cashier'))[0].status,'needs_review');
+});
