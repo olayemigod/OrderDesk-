@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(27);
+select extensions.plan(29);
 
 select extensions.ok(
  to_regprocedure('public.apply_sellertray_stock_adjustment_with_cost(uuid,uuid,uuid,uuid,numeric,text,text,text,text,uuid,numeric,text,text)') is not null,
@@ -64,6 +64,17 @@ select extensions.is(
  (select e.actor_user_id from public.sellertray_inventory_cost_basis_evidence e join cost_adjust_fixture f on e.id=(f.movement->>'costEvidenceId')::uuid),
  (select actor_id from cost_adjust_fixture),'Evidence records actual actor');
 
+set local request.jwt.claim.role='service_role';
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.throws_ok($q$select public.apply_sellertray_stock_adjustment_with_cost(
+ tenant_id,branch_id,product_id,uom_id,1,'increase','COST-BLOCK-001',
+ 'Data correction','blocked-increase-001',actor_id,20,'INVOICE-002','Restricted cost increase')
+ from cost_adjust_fixture$q$,'42501','Active Branch access required for stock changes','Uncovered Branch cannot post a costed increase');
+select extensions.throws_ok($q$select public.apply_sellertray_stock_adjustment(
+ tenant_id,branch_id,product_id,uom_id,1,'decrease','COST-BLOCK-002',
+ 'Damage','blocked-decrease-001',actor_id) from cost_adjust_fixture$q$,
+ '42501','Active Branch access required for stock changes','Direct reduction requires Branch coverage');
 update cost_adjust_fixture f set replay=public.apply_sellertray_stock_adjustment_with_cost(
  f.tenant_id,f.branch_id,f.product_id,f.uom_id,5,'increase','COST-ADJ-001',
  'Data correction','cost-adjust-001',f.actor_id,20,'INVOICE-001','Documented cost for recovered inventory'
@@ -72,6 +83,8 @@ select extensions.ok(
  (select replay->>'idempotentReplay'='true' and replay->>'costEvidenceId'=movement->>'costEvidenceId' from cost_adjust_fixture),
  'Exact-command replay is safe for stock and cost');
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 -- A new transport ID may legitimately recover the original stock movement by
 -- business reference. The original cost-intent and evidence must still match.
 update cost_adjust_fixture f set new_reference_replay=public.apply_sellertray_stock_adjustment_with_cost(
