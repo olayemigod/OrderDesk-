@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(22);
+select extensions.plan(29);
 
 create temp table sellertray_pos_cash_fixture (
   tenant_id uuid not null,
@@ -124,6 +124,33 @@ set shift_id=(public.open_sellertray_cash_shift(
   tenant_id,branch_id,register_id,0,actor_user_id
 )->>'shiftId')::uuid;
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.throws_ok($q$select public.create_sellertray_manual_order_atomic(
+ tenant_id,'Manual QA','08001234567','No term',jsonb_build_array(jsonb_build_object('catalog_item_id',product_id,'quantity',1)))
+ from sellertray_pos_cash_fixture$q$,'42501','Active Branch access required for manual orders',
+ 'Default Branch selection cannot bypass the entitlement check');
+select extensions.throws_ok($q$select public.record_sellertray_inventory_movement(
+ tenant_id,branch_id,location_id,product_id,'opening',36,'Bottle',36,1,
+ 'opening_stock','BLOCKED','opening:BLOCKED',now(),actor_user_id,'Uncovered Branch','{}'::jsonb,null)
+ from sellertray_pos_cash_fixture$q$,'42501','Active Branch access required for stock changes',
+ 'Service movement command cannot post directly to an uncovered Branch');
+select extensions.is((select public.record_sellertray_inventory_movement(
+ tenant_id,branch_id,location_id,product_id,'opening',36,'Bottle',36,1,
+ 'opening_stock','POS-CASH-OPENING','opening:POS-CASH-OPENING',now(),actor_user_id,
+ 'Opening stock for POS cash checkout test','{}'::jsonb,null) from sellertray_pos_cash_fixture),
+ (select im.id from public.inventory_movements im join sellertray_pos_cash_fixture f on f.tenant_id=im.tenant_id
+ where im.idempotency_key='opening:POS-CASH-OPENING'),'Exact movement replay still returns its original identity');
+select extensions.throws_ok($q$select public.complete_sellertray_pos_cash_sale(tenant_id,order_id,actor_user_id)
+ from sellertray_pos_cash_fixture$q$,'42501','Active Branch access required for this operation',
+ 'Service cash checkout cannot post a new sale for an uncovered Branch');
+select extensions.ok((select o.status='draft'
+ and not exists(select from public.order_payments p where p.order_id=o.id)
+ and not exists(select from public.inventory_movements im where im.tenant_id=o.tenant_id and im.reference_id=o.id::text)
+ from public.orders o join sellertray_pos_cash_fixture f on f.order_id=o.id),
+ 'Denied checkout leaves the draft without payment or stock effects');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 update sellertray_pos_cash_fixture
 set completion=public.complete_sellertray_pos_cash_sale(
   tenant_id,order_id,actor_user_id
@@ -221,6 +248,14 @@ select extensions.is(
   2100::numeric,'cash checkout increases expected drawer cash by the confirmed payment'
 );
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.ok((select (public.sellertray_finalize_pos_order_if_allowed(
+ tenant_id,order_id,actor_user_id)->>'idempotentReplay')::boolean from sellertray_pos_cash_fixture),
+ 'Allocation finalizer acknowledges completed stock after restriction');
+select extensions.ok((select (public.finalize_sellertray_pos_confirmed_payment(
+ (completion->>'paymentId')::uuid,actor_user_id)->>'idempotentReplay')::boolean from sellertray_pos_cash_fixture),
+ 'Confirmed-payment finalizer can acknowledge a prior sale without posting again');
 update sellertray_pos_cash_fixture
 set replay=public.complete_sellertray_pos_cash_sale(
   tenant_id,order_id,actor_user_id
@@ -251,6 +286,8 @@ select extensions.is(
   1,'retry does not duplicate stock effects'
 );
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 update sellertray_pos_cash_fixture
 set second_order_id=public.create_sellertray_pos_order_atomic(
   tenant_id,branch_id,null,null,'Insufficient stock sale',
