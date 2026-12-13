@@ -131,6 +131,11 @@ jobs:
         run: |
           psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -v ON_ERROR_STOP=1 -f supabase/audits/c2-direct-write-surface-census.sql
 
+      # Must remain last before teardown. The fixture is visible across sessions.
+      - name: Verify concurrent complimentary expiry in disposable database
+        timeout-minutes: 2
+        run: python3 supabase/tests/complimentary_expiry_concurrency.py
+
       - name: Stop local Supabase
         if: always()
         run: supabase stop --no-backup

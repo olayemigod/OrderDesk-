@@ -597,6 +597,7 @@ select extensions.ok(not exists(select from (values ('anon'),('authenticated'),(
  'Only internal scheduling authority may dispatch due terms');
 select extensions.throws_ok('select sellertray_private.dispatch_due_complimentary_expiry(101)','22023',null,'Reject an oversized global quota');
 select extensions.throws_ok('select sellertray_private.dispatch_due_complimentary_expiry(null)','22023',null,'NULL cannot disable the global quota');
+-- CI expiry concurrency fixture boundary
 -- Rehearse on the synthetic history only, then undo to retain the
 -- independent single-Business worker assertions and event audit below.
 create function pg_temp.dispatch_proof() returns jsonb language plpgsql as $proof$
