@@ -157,6 +157,17 @@ select extensions.throws_ok($q$select public.collect_sellertray_customer_receiva
 set local request.jwt.claim.role='service_role';
 select extensions.throws_ok($q$select public.confirm_sellertray_offline_payment(payment_id,outsider_id,'Wrong actor')
  from expired_bank$q$,'42501',null,'An outsider cannot verify the existing transfer');
+update public.tenant_subscriptions set status='suspended' where tenant_id=(select tenant_id from expired_bank);
+select extensions.throws_ok($q$select public.confirm_sellertray_offline_payment(payment_id,owner_id,'Suspended')
+ from expired_bank$q$,'42501',null,'Suspension blocks historical bank verification even by the Owner');
+update public.tenant_subscriptions set status='grace',grace_ends_at=now()-interval '1 day'
+ where tenant_id=(select tenant_id from expired_bank);
+select extensions.throws_ok($q$select public.confirm_sellertray_offline_payment(payment_id,owner_id,'Too late')
+ from expired_bank$q$,'42501',null,'A bank allocation after the cutoff cannot be confirmed through recovery');
+select extensions.ok((select p.status='pending_verification' and p.confirmed_at is null
+ from expired_bank b join public.order_payments p on p.id=b.payment_id),
+ 'Denied confirmations leave the existing allocation pending');
+update public.tenant_subscriptions set grace_ends_at=now() where tenant_id=(select tenant_id from expired_bank);
 select extensions.is((select public.confirm_sellertray_offline_payment(payment_id,owner_id,'Synthetic bank verification') from expired_bank),
  (select payment_id from expired_bank),'Authorised confirmation reuses the pre-expiry bank allocation');
 set local request.jwt.claim.role='authenticated';

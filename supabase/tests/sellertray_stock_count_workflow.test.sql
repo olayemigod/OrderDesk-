@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(44);
+select extensions.plan(50);
 
 create temp table sellertray_stock_count_fixture (
   tenant_id uuid not null,
@@ -651,6 +651,67 @@ select extensions.ok(
   (select fractional_rejected from sellertray_stock_count_fixture),
   'stock count capture respects configured fractional UOM policy'
 );
+
+-- Rehearse expiry and restore the active fixture before ordinary cancellation.
+create function pg_temp.count_expiry() returns jsonb language plpgsql as $proof$
+declare
+ f sellertray_stock_count_fixture%rowtype;
+ result jsonb:='{}';
+begin
+ select * into strict f from sellertray_stock_count_fixture;
+ begin
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   begin
+     perform public.capture_sellertray_stock_count_item(f.tenant_id,f.third_count_id,f.product_one_id,f.product_one_stock_uom_id,2,f.staff_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('term',sqlerrm='Active Branch access required for stock changes');
+   end;
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select false''';
+   update public.tenant_subscriptions set status='suspended' where tenant_id=f.tenant_id;
+   begin
+     perform public.cancel_sellertray_stock_count(f.tenant_id,f.third_count_id,'Recovery',f.staff_user_id);
+   exception when insufficient_privilege then result:=result||'{"suspended":true}'::jsonb;
+   end;
+   update public.tenant_subscriptions set status='grace',grace_ends_at=now()-interval '1 day' where tenant_id=f.tenant_id;
+   begin
+     perform public.cancel_sellertray_stock_count(f.tenant_id,f.third_count_id,'Recovery',f.staff_user_id);
+   exception when insufficient_privilege then result:=result||'{"late":true}'::jsonb;
+   end;
+   update public.tenant_subscriptions set grace_ends_at=now() where tenant_id=f.tenant_id;
+   begin
+     perform public.cancel_sellertray_stock_count(f.tenant_id,f.third_count_id,'Recovery',gen_random_uuid());
+   exception when insufficient_privilege then result:=result||'{"outsider":true}'::jsonb;
+   end;
+   begin
+     perform public.cancel_sellertray_stock_count(f.tenant_id,f.count_id,'Recovery',f.staff_user_id);
+   exception when check_violation then result:=result||'{"posted":true}'::jsonb;
+   end;
+   result:=result||jsonb_build_object('first',public.cancel_sellertray_stock_count(f.tenant_id,f.third_count_id,'Recovery',f.staff_user_id));
+   result:=result||jsonb_build_object('retry',public.cancel_sellertray_stock_count(f.tenant_id,f.third_count_id,'Recovery',f.staff_user_id));
+   begin
+     perform public.cancel_sellertray_stock_count(f.tenant_id,f.third_count_id,'Changed',f.staff_user_id);
+   exception when check_violation then result:=result||'{"conflict":true}'::jsonb;
+   end;
+   result:=result||jsonb_build_object('neutral',
+     not exists(select from public.inventory_movements where tenant_id=f.tenant_id
+       and reference_type='stock_count' and reference_id=f.third_count_id::text)
+     and exists(select from public.stock_counts where tenant_id=f.tenant_id and id=f.third_count_id
+       and status='cancelled' and cancelled_by_user_id=f.staff_user_id and cancel_reason='Recovery'));
+   raise exception 'Restore active fixture' using errcode='ZX901';
+ exception when sqlstate 'ZX901' then return result;
+ end;
+end;
+$proof$;
+create temp table count_proof as select pg_temp.count_expiry() proof;
+select extensions.ok(proof @> '{"term":true}', 'Missing Branch term blocks capture') from count_proof;
+select extensions.ok(proof @> '{"suspended":true,"late":true}', 'Suspension and post-expiry count are excluded') from count_proof;
+select extensions.ok(proof @> '{"outsider":true}', 'Recovery requires current count authority') from count_proof;
+select extensions.ok(proof @> '{"posted":true}', 'Posted count cannot be cancelled after expiry') from count_proof;
+select extensions.ok(proof @> '{"first":{"idempotentReplay":false},"retry":{"idempotentReplay":true}}', 'Eligible count cancellation replays once') from count_proof;
+select extensions.ok(proof @> '{"conflict":true,"neutral":true}', 'Changed reason rejected and count cancellation remains stock-neutral') from count_proof;
+
 
 select extensions.is(
   (
