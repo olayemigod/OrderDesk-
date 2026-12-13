@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(110);
+select extensions.plan(114);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -391,6 +391,55 @@ select extensions.ok((select x->>'candidateManagementCommercialEligible'='false'
   from c2_branch_resolver_fixture f cross join lateral
   (select public.get_sellertray_business_branch_subscription_summary(f.tenant_id,'2027-03-16T00:00:00Z') x) q),
   'All expired or restricted Branches deny Business management commercial prerequisite');
+
+-- Policy B enforcement rehearsal: replace the private switch and clock
+-- inside a subtransaction only. Supplier writes and DDL roll back together.
+create function pg_temp.management_proof() returns jsonb language plpgsql as $proof$
+declare
+ f c2_branch_resolver_fixture%rowtype;
+ baseline text;
+ result jsonb;
+ supplier uuid;
+begin
+ select * into strict f from c2_branch_resolver_fixture;
+ baseline:=pg_get_functiondef('sellertray_private.check_shared_management(uuid,uuid,boolean)'::regprocedure);
+ begin
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   execute replace(baseline,'statement_timestamp()','''2026-10-17T00:00:00Z''::timestamptz');
+   supplier:=(public.save_sellertray_supplier(f.tenant_id,null,'Candidate supplier',null,null,null,null,null,true)->>'supplierId')::uuid;
+   result:=jsonb_build_object('oneActive',supplier is not null);
+   execute replace(baseline,'statement_timestamp()','''2027-03-16T00:00:00Z''::timestamptz');
+   begin
+     perform public.save_sellertray_supplier(f.tenant_id,supplier,'Forbidden edit',null,null,null,null,null,true);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('blocked',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.create_sellertray_business_uom(f.tenant_id,'Forbidden pack');
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('uomBlocked',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   begin
+     perform public.save_sellertray_business_profile(f.tenant_id,'Forbidden profile');
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('profileBlocked',sqlerrm='An entitled Branch is required for shared Business changes');
+   end;
+   result:=result||jsonb_build_object('unchanged',exists(select from public.sellertray_suppliers
+     where tenant_id=f.tenant_id and id=supplier and name='Candidate supplier'));
+   raise exception 'Restore compatibility authority' using errcode='ZX908';
+ exception when sqlstate 'ZX908' then return result;
+ end;
+end;
+$proof$;
+create temp table management_result as select pg_temp.management_proof() proof;
+select extensions.ok(proof @> '{"oneActive":true}', 'An authorised Owner may manage suppliers with one eligible Branch') from management_result;
+select extensions.ok(proof @> '{"blocked":true,"unchanged":true}', 'No eligible Branch prevents supplier edits and preserves history') from management_result;
+select extensions.ok(proof @> '{"uomBlocked":true,"profileBlocked":true}', 'Shared UOM and Business settings deny all-expired candidate changes') from management_result;
+select extensions.ok(not sellertray_private.management_candidate_enforced()
+ and not has_function_privilege('authenticated','sellertray_private.check_shared_management(uuid,uuid,boolean)','EXECUTE')
+ and not has_function_privilege('service_role','sellertray_private.management_candidate_enforced()','EXECUTE'),
+ 'The rehearsal restores compatibility and exposes no client cutover control');
 
 -- Current display projection uses server time and identity, not a
 -- caller-selected C2 time. Legacy compatibility is still the live gate.

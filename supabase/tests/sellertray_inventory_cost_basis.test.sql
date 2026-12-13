@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(14);
+select extensions.plan(23);
 
 select extensions.ok(
   to_regclass('public.sellertray_inventory_cost_basis_evidence') is not null,
@@ -221,6 +221,52 @@ select extensions.ok(
     and c.current_stock_unit_cost=60),
   'governed management candidates expose the current evidence head for correction without exposing the internal table'
 );
+
+-- Keep the active-subscription regression above. Verify recovery on this
+-- same historical movement, including its downstream sale and full ledger.
+create temp table before_cost_recovery as
+ select m.id,to_jsonb(m) fact from public.inventory_movements m
+ join sellertray_cost_basis_fixture f on m.tenant_id=f.tenant_id;
+update public.tenant_subscriptions set status='grace',grace_ends_at=now()-interval '1 day'
+ where tenant_id=(select tenant_id from sellertray_cost_basis_fixture);
+select extensions.throws_ok($q$select public.record_sellertray_inventory_cost_basis(
+ tenant_id,opening_id,65,'LATE','Movement recorded after cutoff',gen_random_uuid(),evidence2_id)
+ from sellertray_cost_basis_fixture$q$,'42501',null,'A historical business date cannot conceal a post-expiry insertion');
+update public.tenant_subscriptions set status='suspended' where tenant_id=(select tenant_id from sellertray_cost_basis_fixture);
+select extensions.throws_ok($q$select public.record_sellertray_inventory_cost_basis(
+ tenant_id,opening_id,65,'BLOCK','Suspended Business',gen_random_uuid(),evidence2_id)
+ from sellertray_cost_basis_fixture$q$,'42501',null,'Suspension cannot use expiry recovery');
+update public.tenant_subscriptions set status='grace',grace_ends_at=now()
+ where tenant_id=(select tenant_id from sellertray_cost_basis_fixture);
+select extensions.throws_ok($q$select public.record_sellertray_inventory_cost_basis(
+ tenant_id,opening_id,'NaN'::numeric,'INVALID','Nonfinite cost',gen_random_uuid(),evidence2_id)
+ from sellertray_cost_basis_fixture$q$,'22023',null,'Recovery rejects nonfinite cost');
+select extensions.throws_ok($q$select public.record_sellertray_inventory_cost_basis(
+ tenant_id,opening_id,65,'STALE','Old evidence head',gen_random_uuid(),evidence1_id)
+ from sellertray_cost_basis_fixture$q$,'23514',null,'Stale correction cannot overwrite newer evidence');
+select extensions.throws_ok($q$select public.record_sellertray_inventory_cost_basis(
+ tenant_id,sale_id,65,'OUT','Outflow is ineligible',gen_random_uuid(),null)
+ from sellertray_cost_basis_fixture$q$,'23514',null,'Sale cannot receive a separate historical basis');
+create temp table recovered_cost as select gen_random_uuid() cmd,null::uuid evidence;
+update recovered_cost r set evidence=public.record_sellertray_inventory_cost_basis(
+ f.tenant_id,f.opening_id,65,'CORR-003','Verified invoice correction',r.cmd,f.evidence2_id)
+ from sellertray_cost_basis_fixture f;
+select extensions.is((select public.record_sellertray_inventory_cost_basis(
+ f.tenant_id,f.opening_id,65,'CORR-003','Verified invoice correction',r.cmd,f.evidence2_id)
+ from sellertray_cost_basis_fixture f cross join recovered_cost r),(select evidence from recovered_cost),
+ 'Exact retry after expiry returns the same evidence');
+select extensions.ok((select count(*)=3 and count(*) filter(where e.supersedes_evidence_id=f.evidence2_id
+ and e.id=r.evidence)=1 from sellertray_cost_basis_fixture f cross join recovered_cost r
+ join public.sellertray_inventory_cost_basis_evidence e on true where e.inventory_movement_id=f.opening_id),
+ 'Recovery appends one correction to the existing evidence chain');
+select extensions.ok((select ve.cogs_complete and ve.cogs_amount=260
+ from public.sellertray_inventory_valuation_entries ve join sellertray_cost_basis_fixture f on ve.movement_id=f.sale_id),
+ 'Four units sold replay at the corrected 65 per Stock UOM');
+select extensions.ok(not exists(
+ select from before_cost_recovery b full join
+ (select m.id,to_jsonb(m) fact from public.inventory_movements m
+ join sellertray_cost_basis_fixture f on m.tenant_id=f.tenant_id) a using(id)
+ where a.fact is distinct from b.fact),'All stock movement quantities, dates, UOM and source facts are identical');
 
 select * from extensions.finish();
 rollback;
