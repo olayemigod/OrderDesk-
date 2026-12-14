@@ -15,6 +15,9 @@ type DraftItemRow = {
   id: string;
   catalog_item_id: string | null;
   selected_uom: string;
+  quantity: number | string;
+  unit_price: number | string;
+  conversion_factor: number | string;
 };
 
 /**
@@ -43,13 +46,14 @@ export async function prepareGovernedPosDraft(input: GovernedPosDraftInput): Pro
 
   const { data, error } = await supabase
     .from('order_items')
-    .select('id,catalog_item_id,selected_uom')
+    .select('id,catalog_item_id,selected_uom,quantity,unit_price,conversion_factor')
     .eq('tenant_id', input.tenantId)
     .eq('order_id', orderId);
   if (error) throw error;
 
   const rows = (data ?? []) as DraftItemRow[];
   const used = new Set<string>();
+  let alreadyMatches = rows.length === input.items.length;
   const edits = input.items.map((line) => {
     const match = rows.find((row) =>
       !used.has(row.id)
@@ -60,6 +64,14 @@ export async function prepareGovernedPosDraft(input: GovernedPosDraftInput): Pro
       throw new Error('SellerTray could not match a saved sale line while applying its selling price.');
     }
     used.add(match.id);
+    alreadyMatches = alreadyMatches
+      && match.quantity !== null && match.unit_price !== null && match.conversion_factor !== null
+      && Number.isFinite(Number(match.quantity))
+      && Number.isFinite(Number(match.unit_price))
+      && Number.isFinite(Number(match.conversion_factor))
+      && Math.abs(Number(match.quantity) - line.quantity) < 0.0000005
+      && Math.abs(Number(match.unit_price) - line.sellingPrice) < 0.005
+      && Math.abs(Number(match.conversion_factor) - line.expectedConversionFactor) < 0.0000005;
     return {
       orderItemId: match.id,
       quantity: line.quantity,
@@ -69,6 +81,10 @@ export async function prepareGovernedPosDraft(input: GovernedPosDraftInput): Pro
     };
   });
 
+  // A lost response may follow a committed override or a completed checkout.
+  // Do not request another write when every persisted sale line already matches
+  // the original captured facts. Any actual change remains server-governed.
+  if (alreadyMatches) return orderId;
   await updatePosDraftItems({ tenantId: input.tenantId, orderId, items: edits });
   return orderId;
 }
