@@ -1410,5 +1410,98 @@ select extensions.ok(proof @> '{"monthly":true,"before":"pending"}','Monthly act
 select extensions.ok(proof @> '{"end":"expired","annual":"active","untouched":true}',
  'Monthly expiry preserves the annual Branch and legacy Business authority') from later_result;
 
+
+-- Later policy versions must affect new purchases but never rewrite an
+-- already signed, fully settled Branch. Synthetic template effective times
+-- are backdated within this transaction, as in the earlier legal proof.
+create temp table signed_schedule_before as
+ select e.tenant_id,e.obligation,
+  to_jsonb(c) contract,
+  (select jsonb_agg(to_jsonb(l) order by l.sequence_no)
+    from public.sellertray_commercial_installment_schedule l where l.installment_obligation_id=e.obligation) schedule,
+  to_jsonb(s) term,
+  (select to_jsonb(o) from public.sellertray_commercial_order_forms o where o.id=s.order_form_id) form,
+  (select jsonb_agg(to_jsonb(p) order by p.id)
+    from public.sellertray_commercial_direct_payment_confirmations p where p.installment_obligation_id=e.obligation) payments
+ from earned e join public.sellertray_installment_contract_snapshots c on c.installment_obligation_id=e.obligation
+ join public.sellertray_branch_subscriptions s on s.installment_obligation_id=e.obligation;
+
+create temp table schedule_revision_orders (
+ version integer primary key, branch_id uuid default gen_random_uuid(),
+ template_id uuid, policy_id uuid, purchase jsonb
+) on commit drop;
+insert into schedule_revision_orders(version) values(2),(3);
+insert into public.branches(id,tenant_id,code,name,is_default,is_active)
+ select x.branch_id,f.tenant_id,'REV'||x.version,'Schedule revision '||x.version,false,true
+ from schedule_revision_orders x cross join c2_legal_proof_fixture f;
+
+-- Same 40/30/30 split; change only the qualifying sequence and duration.
+insert into public.sellertray_installment_schedule_templates(
+ template_code,version,display_name,provisional_entitlement_months,qualifying_settlement_sequence,
+ effective_from,created_by_user_id,change_reason)
+ select 'custom_c2_payment_proof',2,'Three flexible payments revised',5,1,now()-interval '20 seconds',
+ admin_id,'Synthetic revision of access qualification' from c2_legal_proof_fixture;
+insert into public.sellertray_installment_schedule_template_lines(template_id,sequence_no,percentage,due_offset_days)
+ select t.id,l.seq,l.pct,l.due from public.sellertray_installment_schedule_templates t
+ cross join (values(1,40,0),(2,30,14),(3,30,28)) l(seq,pct,due)
+ where t.template_code='custom_c2_payment_proof' and t.version=2;
+update schedule_revision_orders x set template_id=t.id
+ from public.sellertray_installment_schedule_templates t where t.template_code='custom_c2_payment_proof' and t.version=x.version;
+update schedule_revision_orders x set policy_id=public.publish_sellertray_installment_policy_v2_admin(
+ 'tenant',f.tenant_id,null,null,'yearly',true,x.template_id,'{}'::uuid[],
+ now()-interval '10 seconds',null,'Synthetic new offer with revised qualification',f.admin_id,gen_random_uuid())
+ from c2_legal_proof_fixture f where x.version=2;
+update schedule_revision_orders x set purchase=public.create_sellertray_c2_branch_commercial_order(
+ f.tenant_id,'NGN',jsonb_build_array(jsonb_build_object('branchId',x.branch_id,'planProfileVersionId',f.plan_version_id,
+ 'billingCycle','yearly','setupRequired',true)),
+ 'schedule-revision-'||x.version||'-'||left(f.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)
+ from c2_legal_proof_fixture f where x.version=2;
+select extensions.ok((select c.template_id=x.template_id and c.policy_version_id=x.policy_id and c.template_version=2
+ and c.qualifying_settlement_sequence=1 and c.provisional_entitlement_months=5
+ from schedule_revision_orders x join public.sellertray_installment_contract_snapshots c
+ on c.installment_obligation_id=(x.purchase->'subjects'->0->>'installmentObligationId')::uuid where x.version=2),
+ 'New purchase snapshots revised qualification and duration independently of the split');
+select extensions.is((select array_agg(l.amount_due order by l.sequence_no) from schedule_revision_orders x
+ join public.sellertray_commercial_installment_schedule l on l.installment_obligation_id=(x.purchase->'subjects'->0->>'installmentObligationId')::uuid
+ where x.version=2),array[6000,4500,4500]::numeric[],
+ 'Same percentages retain server-derived amounts in the new purchase');
+
+-- Different installment count and split are equally configuration-driven.
+insert into public.sellertray_installment_schedule_templates(
+ template_code,version,display_name,provisional_entitlement_months,qualifying_settlement_sequence,
+ effective_from,created_by_user_id,change_reason)
+ select 'custom_c2_payment_proof',3,'Two flexible payments',2,1,now()-interval '8 seconds',
+ admin_id,'Synthetic new payment structure' from c2_legal_proof_fixture;
+insert into public.sellertray_installment_schedule_template_lines(template_id,sequence_no,percentage,due_offset_days)
+ select t.id,l.seq,l.pct,l.due from public.sellertray_installment_schedule_templates t
+ cross join (values(1,50,0),(2,50,30)) l(seq,pct,due)
+ where t.template_code='custom_c2_payment_proof' and t.version=3;
+update schedule_revision_orders x set template_id=t.id
+ from public.sellertray_installment_schedule_templates t where t.template_code='custom_c2_payment_proof' and t.version=x.version;
+update schedule_revision_orders x set policy_id=public.publish_sellertray_installment_policy_v2_admin(
+ 'tenant',f.tenant_id,null,null,'yearly',true,x.template_id,'{}'::uuid[],
+ now()-interval '2 seconds',null,'Synthetic new offer with changed split',f.admin_id,gen_random_uuid())
+ from c2_legal_proof_fixture f where x.version=3;
+update schedule_revision_orders x set purchase=public.create_sellertray_c2_branch_commercial_order(
+ f.tenant_id,'NGN',jsonb_build_array(jsonb_build_object('branchId',x.branch_id,'planProfileVersionId',f.plan_version_id,
+ 'billingCycle','yearly','setupRequired',true)),
+ 'schedule-revision-'||x.version||'-'||left(f.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)
+ from c2_legal_proof_fixture f where x.version=3;
+select extensions.ok((select c.template_id=x.template_id and c.policy_version_id=x.policy_id and c.template_version=3
+ and c.qualifying_settlement_sequence=1 and c.provisional_entitlement_months=2
+ from schedule_revision_orders x join public.sellertray_installment_contract_snapshots c
+ on c.installment_obligation_id=(x.purchase->'subjects'->0->>'installmentObligationId')::uuid where x.version=3),
+ 'Subsequent purchase snapshots the newly selected two-payment policy');
+select extensions.is((select array_agg(l.amount_due order by l.sequence_no) from schedule_revision_orders x
+ join public.sellertray_commercial_installment_schedule l on l.installment_obligation_id=(x.purchase->'subjects'->0->>'installmentObligationId')::uuid
+ where x.version=3),array[7500,7500]::numeric[],'Different split derives two exact payment amounts');
+select extensions.ok((select b.contract=to_jsonb(c) and b.term=to_jsonb(s)
+ and b.schedule=(select jsonb_agg(to_jsonb(l) order by l.sequence_no) from public.sellertray_commercial_installment_schedule l where l.installment_obligation_id=b.obligation)
+ and b.form=(select to_jsonb(o) from public.sellertray_commercial_order_forms o where o.id=s.order_form_id)
+ and b.payments=(select jsonb_agg(to_jsonb(p) order by p.id) from public.sellertray_commercial_direct_payment_confirmations p where p.installment_obligation_id=b.obligation)
+ from signed_schedule_before b join public.sellertray_installment_contract_snapshots c on c.installment_obligation_id=b.obligation
+ join public.sellertray_branch_subscriptions s on s.installment_obligation_id=b.obligation),
+ 'Earlier signed contract, installment lines, payments, activation and anniversary remain byte-for-byte unchanged');
+
 select * from extensions.finish();
 rollback;
