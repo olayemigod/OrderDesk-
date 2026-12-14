@@ -33,6 +33,7 @@ export function offlinePaymentReplayConflict(
         (result.idempotentReplay && payment.status === 'confirmed')));
     if (index < 0) return conflict('changed a payment method, amount or verification status');
     const [payment] = remaining.splice(index, 1);
+    if (!payment) return conflict('lost a governed payment allocation');
     if (payment.status === 'confirmed') confirmed += Number(payment.amount);
   }
   const allocated = roundMoney(allocations.reduce((sum, a) => sum + a.amount, 0));
