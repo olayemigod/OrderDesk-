@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(33);
+select extensions.plan(41);
 
 create temp table sellertray_pos_cash_fixture (
   tenant_id uuid not null,
@@ -366,6 +366,57 @@ select extensions.ok(
   and has_function_privilege('service_role','public.complete_sellertray_pos_cash_sale(uuid,uuid,uuid)','EXECUTE'),
   'POS completion remains a server-only governed command'
 );
+
+
+-- Exercise the generic allocation command itself, rather than only its
+-- finalizer. First commit a normal checkout, then restrict candidate access.
+alter table sellertray_pos_cash_fixture add column allocation_order_id uuid,
+ add column allocation_command_id uuid, add column allocation_result jsonb,
+ add column allocation_replay jsonb;
+update sellertray_pos_cash_fixture set allocation_command_id=gen_random_uuid(),
+ allocation_order_id=public.create_sellertray_pos_order_atomic(
+ tenant_id,branch_id,null,null,'Allocation replay fixture',
+ jsonb_build_array(jsonb_build_object('catalog_item_id',product_id,'uom_id',pack_uom_id,'quantity',1)));
+select public.set_sellertray_pos_operator_snapshot(tenant_id,allocation_order_id,actor_user_id)
+ from sellertray_pos_cash_fixture;
+update sellertray_pos_cash_fixture set allocation_result=public.checkout_sellertray_pos_sale(
+ tenant_id,allocation_order_id,'[{"paymentMethodId":null,"amount":1050,"confirmNow":true}]'::jsonb,
+ false,actor_user_id,allocation_command_id);
+select extensions.is((select allocation_result->>'status' from sellertray_pos_cash_fixture),
+ 'completed','Generic allocation checkout completes the original sale');
+
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $select true$;
+update sellertray_pos_cash_fixture set allocation_replay=public.checkout_sellertray_pos_sale(
+ tenant_id,allocation_order_id,'[{"paymentMethodId":null,"amount":1050,"confirmNow":true}]'::jsonb,
+ false,actor_user_id,allocation_command_id);
+select extensions.ok((select (allocation_replay->>'idempotentReplay')::boolean
+ from sellertray_pos_cash_fixture),'Restricted generic checkout returns an acknowledgement');
+select extensions.is((select allocation_replay->'payments' from sellertray_pos_cash_fixture),
+ (select allocation_result->'payments' from sellertray_pos_cash_fixture),
+ 'Acknowledgement retains the original allocation identity and status');
+select extensions.is((select count(*)::integer from public.order_payments p
+ join sellertray_pos_cash_fixture f on p.tenant_id=f.tenant_id and p.order_id=f.allocation_order_id),
+ 1,'Generic restricted acknowledgement creates no extra payment');
+select extensions.is((select count(*)::integer from public.inventory_movements im
+ join sellertray_pos_cash_fixture f on im.tenant_id=f.tenant_id and im.reference_id=f.allocation_order_id::text
+ where im.reference_type='order' and im.movement_type='sale'),
+ 1,'Generic restricted acknowledgement creates no extra stock posting');
+select extensions.throws_ok($q$select public.checkout_sellertray_pos_sale(
+ tenant_id,allocation_order_id,'[{"paymentMethodId":null,"amount":1049,"confirmNow":true}]'::jsonb,
+ false,actor_user_id,allocation_command_id) from sellertray_pos_cash_fixture$q$,
+ '23505','This saved sale already has a different payment command',
+ 'Changed allocation amount cannot be acknowledged as an exact retry');
+select extensions.throws_ok($q$select public.checkout_sellertray_pos_sale(
+ tenant_id,allocation_order_id,'[{"paymentMethodId":null,"amount":1050,"confirmNow":true}]'::jsonb,
+ false,gen_random_uuid(),allocation_command_id) from sellertray_pos_cash_fixture$q$,
+ '42501','Current original cashier access required for checkout acknowledgement',
+ 'Different actor cannot acknowledge the original cashier transaction');
+select extensions.throws_ok($q$select public.checkout_sellertray_pos_sale(
+ tenant_id,second_order_id,'[{"paymentMethodId":null,"amount":2100,"confirmNow":true}]'::jsonb,
+ false,actor_user_id,gen_random_uuid()) from sellertray_pos_cash_fixture$q$,
+ '42501','Active Branch access required for this operation',
+ 'A new allocation checkout still fails when candidate access is restricted');
 
 select * from extensions.finish();
 rollback;
