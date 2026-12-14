@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(170);
+select extensions.plan(178);
 
 select extensions.ok(has_function_privilege('authenticated','public.resolve_sellertray_branch_entitlement(uuid,uuid,timestamptz)','EXECUTE'),'Authenticated surfaces can consume the shared governed Branch entitlement read model');
 select extensions.ok(has_function_privilege('authenticated','public.sellertray_branch_plan_allows_feature(uuid,uuid,text,timestamptz)','EXECUTE'),'Feature entitlement wrapper is available through the shared Branch resolver');
@@ -1200,6 +1200,15 @@ select extensions.ok(not has_function_privilege('authenticated','sellertray_priv
  and not has_function_privilege('authenticated','sellertray_private.cancel_sellertray_pending_complimentary_internal(uuid,uuid,uuid,text)','EXECUTE')
  and not has_function_privilege('service_role','sellertray_private.cancel_sellertray_pending_complimentary_internal(uuid,uuid,uuid,text)','EXECUTE'),
  'New complimentary administration commands remain owner-only');
+-- Exercise the public authenticated command as well as its private authority.
+select extensions.ok(has_function_privilege('authenticated','public.sellertray_admin_complimentary(uuid,uuid,text,uuid,text,uuid,text,text,integer,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.sellertray_admin_complimentary(uuid,uuid,text,uuid,text,uuid,text,text,integer,uuid)','EXECUTE')
+ and not has_function_privilege('service_role','public.sellertray_admin_complimentary(uuid,uuid,text,uuid,text,uuid,text,text,integer,uuid)','EXECUTE'),
+ 'Complimentary command requires the authenticated end-user transport');
+select extensions.throws_ok((select format('select public.sellertray_admin_complimentary(%L,%L,%L)',tenant_id,branch_d_id,'prepare_grant') from c2_branch_resolver_fixture),
+ '42501','Verified administrator MFA is required','Public grant review denies AAL1');
+select extensions.throws_ok((select format('select public.sellertray_admin_complimentary(%L,%L,%L)',tenant_id,branch_d_id,'prepare_revoke') from c2_branch_resolver_fixture),
+ '42501','Verified administrator MFA is required','Public revoke review denies AAL1');
 select extensions.throws_ok((select format('select sellertray_private.authorize_sellertray_complimentary_admin_internal(%L,%L,%L)',tenant_id,branch_d_id,'revoke') from c2_branch_resolver_fixture),
  '42501','Verified administrator MFA is required','AAL1 cannot authorize complimentary administration');
 select set_config('request.jwt.claims',jsonb_build_object('sub',actor_user_id,'role','authenticated','aal','aal2')::text,true) from c2_branch_resolver_fixture;
@@ -1207,6 +1216,8 @@ select extensions.ok((select not public.platform_admin_has_capability(actor_user
  and not public.platform_admin_has_capability(actor_user_id,'admin.complimentary.revoke',tenant_id,now())
  and public.platform_admin_has_capability(actor_user_id,'admin.plans.manage',tenant_id,now()) from c2_branch_resolver_fixture),
  'Complimentary capabilities require explicit assignment even for Admin while unrelated fallback is preserved');
+select extensions.throws_ok((select format('select public.sellertray_admin_complimentary(%L,%L,%L)',tenant_id,branch_d_id,'prepare_grant') from c2_branch_resolver_fixture),
+ '42501','Scoped complimentary administration capability required','Public review requires explicit grant capability even with MFA');
 select extensions.throws_ok((select format('select sellertray_private.cancel_sellertray_pending_complimentary_internal(%L,%L,%L,%L)',tenant_id,complimentary_id,complimentary_cancel_command,'Synthetic pending cancellation') from c2_branch_resolver_fixture),
  '42501','Scoped complimentary administration capability required','MFA alone cannot cancel complimentary commitment');
 insert into public.platform_admin_capability_grant_versions(grantee_user_id,capability_code,scope_kind,tenant_id,enabled,effective_from,created_by_user_id,reason)
@@ -1218,6 +1229,12 @@ select extensions.ok((select sellertray_private.authorize_sellertray_complimenta
  'Explicit revocation permission is Business scoped and does not authorize a grant');
 select extensions.throws_ok((select format('select sellertray_private.authorize_sellertray_complimentary_admin_internal(%L,%L,%L)',tenant_id,gen_random_uuid(),'revoke') from c2_branch_resolver_fixture),
  '42501','Scoped complimentary administration capability required','Incorrect Branch is denied');
+select extensions.throws_ok((select format('select public.sellertray_admin_complimentary(%L,%L,%L)',tenant_id,gen_random_uuid(),'prepare_revoke') from c2_branch_resolver_fixture),
+ '42501','Scoped complimentary administration capability required','Public review rejects a Branch outside the Business');
+select extensions.throws_ok((select format('select public.sellertray_admin_complimentary(%L,%L,%L)',tenant_id,branch_d_id,'prepare_revoke') from c2_branch_resolver_fixture),
+ '23514','No current complimentary term','Pending complimentary commitment cannot be presented as an active grant');
+select extensions.throws_ok((select format('select public.sellertray_admin_complimentary(%L,%L,%L,%L)',tenant_id,branch_d_id,'prepare_revoke',gen_random_uuid()) from c2_branch_resolver_fixture),
+ '22023','Review cannot include a command','Read-only review cannot carry a mutation command');
 select extensions.ok((select x->>'status'='cancelled' and x->>'alreadyApplied'='false' from c2_branch_resolver_fixture f cross join lateral
  (select sellertray_private.cancel_sellertray_pending_complimentary_internal(f.tenant_id,f.complimentary_id,f.complimentary_cancel_command,'Synthetic pending cancellation') x) q),
  'Scoped MFA administrator can cancel a synthetic pending commitment');
@@ -1237,6 +1254,8 @@ select actor_user_id,'admin.complimentary.revoke','tenant',tenant_id,false,now()
 from c2_branch_resolver_fixture;
 select extensions.throws_ok((select format('select sellertray_private.cancel_sellertray_pending_complimentary_internal(%L,%L,%L,%L)',tenant_id,complimentary_id,complimentary_cancel_command,'Synthetic pending cancellation') from c2_branch_resolver_fixture),
  '42501','Scoped complimentary administration capability required','Explicit denial blocks even exact replay');
+select extensions.throws_ok((select format('select public.sellertray_admin_complimentary(%L,%L,%L,%L,%L,null,null,null,null,%L)',tenant_id,branch_d_id,'revoke',complimentary_cancel_command,'Synthetic pending cancellation',complimentary_id) from c2_branch_resolver_fixture),
+ '42501','Scoped complimentary administration capability required','Explicitly revoked capability blocks public command replay');
 select extensions.throws_ok((select format('select public.transition_sellertray_branch_subscription(%L,%L,%L,now(),null,null,%L,%L,%L,%L)',tenant_id,complimentary_id,'cancelled',complimentary_cancel_command,'Synthetic pending cancellation','platform_admin',actor_user_id) from c2_branch_resolver_fixture),
  '42501','Scoped complimentary administration capability required','Generic lifecycle route also denies revoked authority');
 
