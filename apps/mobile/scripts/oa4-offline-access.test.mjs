@@ -278,3 +278,57 @@ test('sync screen discard policy protects payment intent and all attempted sales
   assert.equal(canDiscardOfflineSale({completionIntent:'draft',status:'syncing',attempts:0}),false);
   assert.equal(canDiscardOfflineSale({completionIntent:'draft',status:'synced',attempts:0}),false);
 });
+
+
+import { offlinePaymentReplayConflict } from '../src/data/offlinePaymentReplay.ts';
+const capturedAllocation = (paymentMethodId, methodType, amount, confirmNow) =>
+  ({paymentMethodId,amount,confirmNow,methodSnapshot:{methodType}});
+const serverAllocation = (paymentId, allocation, status) =>
+  ({paymentId,paymentMethodId:allocation.paymentMethodId,methodType:allocation.methodSnapshot.methodType,amount:allocation.amount,status});
+const checkoutReply = (payments, overrides={}) => ({
+  orderId:'sale-1',status:'awaiting_payment_confirmation',paymentStatus:'verification_required',
+  fulfillmentStatus:'pending',amountPaid:0,outstandingAmount:100,paymentTerms:'immediate',
+  payments,inventoryMovementCount:0,idempotentReplay:false,...overrides,
+});
+test('offline replay accepts later bank or card confirmation only from exact command acknowledgement', () => {
+  for (const method of ['bank_transfer','card_terminal']) {
+    const allocation=capturedAllocation('method',method,100,false);
+    const pending=checkoutReply([serverAllocation('p1',allocation,'pending_verification')]);
+    assert.equal(offlinePaymentReplayConflict('sale-1',100,false,[allocation],pending),null);
+    const settled=checkoutReply([serverAllocation('p1',allocation,'confirmed')],{
+      idempotentReplay:true,status:'completed',paymentStatus:'paid',fulfillmentStatus:'collected',
+      amountPaid:100,outstandingAmount:0,inventoryMovementCount:1,
+    });
+    assert.equal(offlinePaymentReplayConflict('sale-1',100,false,[allocation],settled),null);
+    assert.match(offlinePaymentReplayConflict('sale-1',100,false,[allocation],{...settled,idempotentReplay:false}),/verification status/);
+    assert.match(offlinePaymentReplayConflict('sale-1',100,false,[allocation],{...settled,orderId:'other'}),/inconsistent sale/);
+    assert.match(offlinePaymentReplayConflict('sale-1',100,false,[allocation],{...settled,inventoryMovementCount:0}),/completion policy/);
+  }
+});
+test('offline split replay retains each allocation, amount and distinct payment identity', () => {
+  const cash=capturedAllocation(null,'cash',40,true);
+  const bank=capturedAllocation('bank','bank_transfer',60,false);
+  const payments=[serverAllocation('p1',cash,'confirmed'),serverAllocation('p2',bank,'confirmed')];
+  const result=checkoutReply(payments,{idempotentReplay:true,status:'completed',paymentStatus:'paid',amountPaid:100,outstandingAmount:0,inventoryMovementCount:1});
+  assert.equal(offlinePaymentReplayConflict('sale-1',100,false,[cash,bank],result),null);
+  assert.match(offlinePaymentReplayConflict('sale-1',100,false,[cash,bank],{...result,payments:[payments[0],{...payments[1],paymentId:'p1'}]}),/duplicated/);
+  assert.match(offlinePaymentReplayConflict('sale-1',100,false,[cash,bank],{...result,payments:[{...payments[0],amount:30},{...payments[1],amount:70}]}),/amount/);
+  assert.match(offlinePaymentReplayConflict('sale-1',100,false,[cash,bank],{...result,amountPaid:90}),/confirmed amount/);
+});
+test('offline partial and pay later replay retain governed outstanding balance and stock policy', () => {
+  const cash=capturedAllocation(null,'cash',30,true);
+  const partial=checkoutReply([serverAllocation('p1',cash,'confirmed')],{idempotentReplay:true,status:'completed',paymentStatus:'unpaid',amountPaid:30,outstandingAmount:70,paymentTerms:'partial',inventoryMovementCount:1});
+  assert.equal(offlinePaymentReplayConflict('sale-1',100,false,[cash],partial),null);
+  assert.match(offlinePaymentReplayConflict('sale-1',100,false,[cash],{...partial,outstandingAmount:0}),/outstanding balance/);
+  assert.match(offlinePaymentReplayConflict('sale-1',100,false,[cash],{...partial,paymentTerms:'immediate'}),/captured payment terms/);
+  assert.match(offlinePaymentReplayConflict('sale-1',100,false,[cash],{...partial,paymentStatus:'paid'}),/paid status/);
+  const later=checkoutReply([],{idempotentReplay:true,status:'completed',paymentStatus:'unpaid',paymentTerms:'pay_later',inventoryMovementCount:1});
+  assert.equal(offlinePaymentReplayConflict('sale-1',100,true,[],later),null);
+  assert.match(offlinePaymentReplayConflict('sale-1',100,true,[],{...later,payments:[serverAllocation('p1',cash,'confirmed')]}),/duplicated/);
+});
+test('offline replay matches repeated method allocations one to one without consuming required confirmation', () => {
+  const pending=capturedAllocation('card','card_terminal',50,false);
+  const confirmed=capturedAllocation('card','card_terminal',50,true);
+  const result=checkoutReply([serverAllocation('p1',confirmed,'confirmed'),serverAllocation('p2',pending,'pending_verification')],{idempotentReplay:true,amountPaid:50,outstandingAmount:50});
+  assert.equal(offlinePaymentReplayConflict('sale-1',100,false,[pending,confirmed],result),null);
+});
