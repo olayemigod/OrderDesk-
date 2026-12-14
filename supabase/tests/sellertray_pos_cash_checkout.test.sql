@@ -391,7 +391,7 @@ select extensions.is((select allocation_result->>'status' from sellertray_pos_ca
  'completed','Generic allocation checkout completes the original sale');
 
 create or replace function sellertray_private.management_candidate_enforced()
- returns boolean language sql immutable security invoker set search_path='' as $select true$;
+ returns boolean language sql immutable security invoker set search_path='' as $candidate$select true$candidate$;
 update sellertray_pos_cash_fixture set allocation_replay=public.checkout_sellertray_pos_sale(
  tenant_id,allocation_order_id,'[{"paymentMethodId":null,"amount":1050,"confirmNow":true}]'::jsonb,
  false,actor_user_id,allocation_command_id);
