@@ -17,3 +17,17 @@ export function activeWhatsAppTenantLookupQuery(phoneNumberId, includeDetails = 
     + '&whatsapp_connection_status=eq.connected'
     + '&limit=1';
 }
+
+/** Unknown or cross-subject projections are errors, not permission to sell. */
+export function validateWhatsAppOrderAccess(access, tenantId, customerId, sourceMessageId) {
+  if (!access || access.tenantId !== tenantId || access.customerId !== customerId ||
+      access.sourceMessageId !== sourceMessageId || typeof access.branchId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(access.branchId) ||
+      access.runtimeCutoverActive !== false ||
+      !['full','read_only'].includes(access.accessMode) ||
+      (access.accessMode === 'full' ? access.reasonCode !== null :
+        !['branch_inactive','business_access_restricted'].includes(access.reasonCode))) {
+    throw new Error('Invalid WhatsApp receiving Branch access');
+  }
+  return access;
+}

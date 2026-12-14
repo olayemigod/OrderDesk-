@@ -1,4 +1,5 @@
 import { paystackWebhookModeForProject, paystackWebhookDomainMatches } from './environment-guard.mjs';
+import { processInstallmentProviderEvent } from './installment-provider-event.mjs';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -61,13 +62,69 @@ Deno.serve(withObservability('paystack-webhook', async (request) => {
   }
   const fingerprint = await sha256Hex(rawBody);
 
-  const existing = await rest<Array<{ processed_at: string | null }>>(
-    `/rest/v1/billing_provider_events?select=processed_at&event_fingerprint=eq.${encodeURIComponent(fingerprint)}&limit=1`,
+  const existing = await rest<Array<{ processed_at: string | null; processing_error: string | null }>>(
+    `/rest/v1/billing_provider_events?select=processed_at,processing_error&event_fingerprint=eq.${encodeURIComponent(fingerprint)}&limit=1`,
   );
   if (existing[0]?.processed_at) return new Response('OK', { status: 200 });
 
   try {
     const resolution = await resolveTenant(eventType, data);
+    if (eventType === 'charge.success' && (!resolution || resolution.checkoutKind === 'installment' || !asString(data.reference))) {
+      // Keep monetary observations independent of settlement. An unmatched
+      // callback remains unattributed, even if its payload contains metadata.
+      const amount = toNumber(data.amount);
+      const currency = asString(data.currency)?.toUpperCase() ?? null;
+      const reference = asString(data.reference) ?? nestedString(data, ['transaction', 'reference']);
+      const transactionReference = providerTransactionRef(data);
+      await rpc<JsonRecord>('record_sellertray_provider_charge_observation_internal', {
+        p_event_fingerprint: fingerprint,
+        p_provider_reference: reference && reference.length <= 200 ? reference : null,
+        p_provider_transaction_reference: transactionReference && transactionReference.length <= 200 ? transactionReference : null,
+        p_amount_subunit: amount !== null && Number.isSafeInteger(amount) && amount > 0 ? amount : null,
+        p_currency: currency && /^[A-Z]{3}$/.test(currency) ? currency : null,
+        p_provider_paid_at: providerPaidAt(data),
+      });
+    }
+    if (eventType === 'charge.success' && resolution?.checkoutKind === 'installment') {
+      // Persist the verified callback identity before confirmation. A terminal
+      // checkout or failed reconciliation must remain visible and retryable.
+      const reference = resolution.checkoutReference;
+      if (!reference) throw new Error('Installment checkout reference is required');
+      await processInstallmentProviderEvent({
+        rest,
+        fingerprint,
+        tenantId: resolution.tenantId,
+        reference,
+        apply: async () => {
+          if (asString(data.reference) !== reference) {
+            // Only an exact, already allocated signed callback can recover
+            // a nested-only reference; ordinary confirmation stays strict.
+            if (asString(data.reference) || nestedString(data, ['transaction', 'reference']) !== reference
+              || !resolution.checkoutSessionId || !await rpc<boolean>('is_sellertray_allocated_installment_callback_internal', {
+                p_tenant_id: resolution.tenantId, p_checkout_session_id: resolution.checkoutSessionId,
+                p_event_fingerprint: fingerprint, p_provider_reference: reference,
+              })) {
+              throw new Error('Installment charge reference does not match the governed checkout');
+            }
+          }
+          await applyInstallmentPaymentSuccess(resolution.tenantId, reference, data, resolution, fingerprint);
+        },
+      });
+      return new Response('OK', { status: 200 });
+    }
+    // Acknowledging a captured exception is not confirmation of money.
+    // A charge with no canonical transaction reference cannot settle via a
+    // subscription/customer association or the generic legacy path.
+    if (eventType === 'charge.success' && (!resolution || !asString(data.reference))) {
+      await recordEvent({
+        fingerprint,
+        eventType,
+        tenantId: null,
+        providerReference: asString(data.reference) ?? nestedString(data, ['transaction', 'reference']),
+        error: 'provider_charge_requires_reconciliation',
+      });
+      return new Response('OK', { status: 200 });
+    }
     if (resolution) {
       await applyEvent(eventType, data, resolution, fingerprint);
     }
@@ -132,6 +189,10 @@ async function resolveTenant(eventType: string, data: JsonRecord): Promise<Tenan
     }
     return null;
   }
+
+  // Charge observations must never fall back to subscription/customer identity
+  // when the actual payment reference is absent.
+  if (eventType === 'charge.success') return null;
 
   const subscriptionCode = subscriptionRef(data);
   if (subscriptionCode) {
@@ -304,7 +365,8 @@ async function applyInstallmentPaymentSuccess(
   if (
     expectedAmount === null
     || providerAmountSubunit === null
-    || Math.round(expectedAmount * 100) !== Math.round(providerAmountSubunit)
+    || !Number.isSafeInteger(providerAmountSubunit) || providerAmountSubunit <= 0
+    || Math.round(expectedAmount * 100) !== providerAmountSubunit
     || providerCurrency !== resolution.checkoutCurrency
   ) {
     throw new Error('Installment charge does not match the governed amount/currency');
@@ -313,6 +375,14 @@ async function applyInstallmentPaymentSuccess(
   const paidAt = providerPaidAt(data);
   if (!paidAt) {
     throw new Error('Verified provider payment time is required for installment confirmation');
+  }
+
+  const obligations = await rest<Array<{ obligation_scope: string }>>(
+    `/rest/v1/sellertray_commercial_installment_obligations?select=obligation_scope&tenant_id=eq.${encodeURIComponent(tenantId)}&id=eq.${encodeURIComponent(resolution.installmentObligationId)}&limit=1`,
+  );
+  const obligationScope = obligations[0]?.obligation_scope;
+  if (obligationScope !== 'commercial_order' && obligationScope !== 'branch_subscription') {
+    throw new Error('Installment checkout is not bound to a recognised commercial obligation');
   }
 
   await rpc<string>('confirm_sellertray_installment_payment_from_checkout', {
@@ -325,14 +395,20 @@ async function applyInstallmentPaymentSuccess(
     p_provider_event_fingerprint: fingerprint,
   });
 
-  // Payment confirmation is already committed in its own database transaction.
-  // Do not mark the provider event processed until reconciliation succeeds. If
-  // reconciliation fails, the webhook returns 500 so Paystack can retry the
-  // same immutable payment confirmation and reconciliation idempotently.
-  await rpc<JsonRecord>('reconcile_sellertray_installment_entitlement', {
-    p_tenant_id: tenantId,
-    p_installment_obligation_id: resolution.installmentObligationId,
-  });
+  // Retrying reconciliation reuses the immutable payment confirmation.
+  if (obligationScope === 'commercial_order') {
+    await rpc<JsonRecord>('reconcile_sellertray_installment_entitlement', {
+      p_tenant_id: tenantId,
+      p_installment_obligation_id: resolution.installmentObligationId,
+    });
+  } else {
+    await rpc<JsonRecord>('inspect_sellertray_branch_settlement_internal', {
+      p_tenant_id: tenantId,
+      p_obligation_id: resolution.installmentObligationId,
+    });
+    // Branch settlement cannot enroll the entire Business in automatic renewal.
+    return;
+  }
 
   await captureReusableAuthorization(tenantId, data, resolution.billingEmail ?? null);
 }

@@ -1,5 +1,5 @@
 type JsonRecord = Record<string, unknown>;
-type SettlementAction = 'center' | 'record_adjustment' | 'record_direct_payment' | 'publish_installment_policy';
+type SettlementAction = 'center' | 'record_adjustment' | 'record_direct_payment' | 'publish_installment_policy' | 'schedule_catalog' | 'schedule_publish';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
@@ -33,9 +33,20 @@ Deno.serve(async (request) => {
   const action = cleanAction(body.action);
   const tenantId = cleanUuid(body.tenantId);
   if (!action) return json({ error: 'Unsupported commercial settlement action' }, 400);
-  if (!tenantId) return json({ error: 'Business is required' }, 400);
-
   try {
+    if (action === 'schedule_catalog' || action === 'schedule_publish') {
+      const publish = action === 'schedule_publish';
+      const command = publish ? cleanUuid(body.commandId) : null;
+      if ((body.cycle !== 'monthly' && body.cycle !== 'yearly') ||
+          (publish && (!command || !body.change || typeof body.change !== 'object' || Array.isArray(body.change)))) {
+        return json({ error: 'Check the billing cycle and schedule request' }, 400);
+      }
+      const result = await rpc<JsonRecord>('sellertray_c2_schedule_editor_admin', {
+        p_actor: identity.userId, p_cycle: body.cycle, p_command: command, p_change: publish ? body.change : null,
+      });
+      return json({ ok: true, result });
+    }
+    if (!tenantId) return json({ error: 'Business is required' }, 400);
     if (action === 'center') {
       const center = await rpc<JsonRecord>('platform_admin_commercial_settlement_center', {
         p_actor_user_id: identity.userId,
@@ -210,7 +221,7 @@ function getJwtAal(token: string): 'aal1' | 'aal2' | null {
 }
 
 function cleanAction(value: unknown): SettlementAction | null {
-  return value === 'center' || value === 'record_adjustment' || value === 'record_direct_payment' || value === 'publish_installment_policy'
+  return value === 'schedule_catalog' || value === 'schedule_publish' || value === 'center' || value === 'record_adjustment' || value === 'record_direct_payment' || value === 'publish_installment_policy'
     ? value
     : null;
 }

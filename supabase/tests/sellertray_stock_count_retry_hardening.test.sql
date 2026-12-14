@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(16);
+select extensions.plan(19);
 
 create temp table sellertray_count_retry_fixture (
   tenant_id uuid not null,
@@ -239,6 +239,14 @@ select extensions.is(
   'counting','second count starts for cancellation replay test'
 );
 
+-- Suspension is a security restriction. Expiry allows unposted wind-down.
+update public.tenant_subscriptions set status='suspended'
+where tenant_id=(select tenant_id from sellertray_count_retry_fixture);
+select extensions.throws_ok($q$select public.cancel_sellertray_stock_count(
+ tenant_id,second_count_id,'No longer required',staff_user_id) from sellertray_count_retry_fixture$q$,
+ '42501',null,'Suspension blocks cancellation before an audit record can be written');
+update public.tenant_subscriptions set status='grace',grace_ends_at=now()
+where tenant_id=(select tenant_id from sellertray_count_retry_fixture);
 update sellertray_count_retry_fixture
 set cancel_result=public.cancel_sellertray_stock_count(
   tenant_id,second_count_id,'No longer required',staff_user_id
@@ -246,8 +254,20 @@ set cancel_result=public.cancel_sellertray_stock_count(
 
 select extensions.is(
   (select cancel_result->>'status' from sellertray_count_retry_fixture),
-  'cancelled','authorised Staff can cancel their counting session'
+  'cancelled','Commercial expiry allows authorised cancellation of a pre-existing count'
 );
+
+select extensions.is(
+  (select public.cancel_sellertray_stock_count(tenant_id,second_count_id,'No longer required',staff_user_id)->>'idempotentReplay' from sellertray_count_retry_fixture),
+  'true','Matching cancellation replay remains available to authorised Staff'
+);
+select extensions.ok(
+  exists(select 1 from public.stock_counts sc join sellertray_count_retry_fixture f on f.tenant_id=sc.tenant_id and f.second_count_id=sc.id
+    where sc.status='cancelled' and sc.cancelled_by_user_id=f.staff_user_id and sc.cancel_reason='No longer required'),
+  'Cancellation retry preserves original cancellation evidence'
+);
+update public.tenant_subscriptions set status='active',trial_ends_at=null,grace_ends_at=null
+where tenant_id=(select tenant_id from sellertray_count_retry_fixture);
 
 select extensions.ok(
   not public.set_sellertray_member_capability(

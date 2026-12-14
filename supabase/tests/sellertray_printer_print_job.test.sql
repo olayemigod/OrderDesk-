@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(34);
+select extensions.plan(37);
 
 create temp table sellertray_printer_fixture (
   tenant_id uuid not null,
@@ -447,6 +447,49 @@ select extensions.ok(
   (select job_delete_rejected from sellertray_printer_fixture),
   'print attempt history cannot be deleted while the business exists'
 );
+
+-- Exercise a historical reprint while settings are restricted. Roll back the
+-- switch, expiry and print attempt before testing ordinary active reprints.
+create function pg_temp.expired_reprint() returns jsonb language plpgsql as $proof$
+declare
+ f sellertray_printer_fixture%rowtype;
+ attempt uuid;
+ retry uuid;
+ result jsonb:='{}';
+begin
+ select * into strict f from sellertray_printer_fixture;
+ begin
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   update public.tenant_subscriptions set status='grace',grace_ends_at=now() where tenant_id=f.tenant_id;
+   if public.orderdesk_subscription_can_write(f.tenant_id) is not false then
+     raise exception 'Expected expired commercial access';
+   end if;
+   begin
+     perform public.save_sellertray_printer(f.tenant_id,f.printer_id,f.branch_id,f.register_id,
+       'Restricted printer','BT-AA-BB-CC-01',58,true,true,f.owner_user_id);
+   exception when insufficient_privilege then
+     result:=jsonb_build_object('restricted',sqlerrm='This Branch requires active access to change settings');
+   end;
+   attempt:=(public.request_sellertray_print_job(f.tenant_id,f.printer_id,'receipt',f.order_id,
+     'EXPIRED-REPRINT',f.staff_user_id)->>'jobId')::uuid;
+   retry:=(public.request_sellertray_print_job(f.tenant_id,f.printer_id,'receipt',f.order_id,
+     'EXPIRED-REPRINT',f.staff_user_id)->>'jobId')::uuid;
+   result:=result||jsonb_build_object('sameDocument',exists(
+     select from public.sellertray_print_jobs a join public.sellertray_print_jobs b
+       on a.financial_document_id=b.financial_document_id and a.tenant_id=b.tenant_id and a.order_id=b.order_id
+     where a.id=attempt and b.id=f.receipt_job_id and a.id<>b.id),
+     'safeRetry',attempt=retry and (select count(*)=1 from public.order_payments where order_id=f.order_id and status='confirmed')
+       and (select count(*)=1 from public.order_financial_documents where order_id=f.order_id and document_type='receipt'));
+   raise exception 'Restore print fixture' using errcode='ZX902';
+ exception when sqlstate 'ZX902' then return result;
+ end;
+end;
+$proof$;
+create temp table reprint_proof as select pg_temp.expired_reprint() proof;
+select extensions.ok(proof @> '{"restricted":true}', 'Expiry restricts printer configuration') from reprint_proof;
+select extensions.ok(proof @> '{"sameDocument":true}', 'Authorised reprint uses the original receipt after expiry') from reprint_proof;
+select extensions.ok(proof @> '{"safeRetry":true}', 'Retry reuses the print job with one payment and receipt') from reprint_proof;
 
 update sellertray_printer_fixture
 set receipt_result=public.request_sellertray_print_job(

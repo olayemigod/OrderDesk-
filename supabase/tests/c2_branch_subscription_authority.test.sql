@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(25);
+select extensions.plan(30);
 
 select extensions.ok(to_regclass('public.sellertray_branch_subscriptions') is not null,'C2-4 creates Branch Subscription authority');
 select extensions.ok(to_regclass('public.sellertray_branch_subscription_events') is not null,'C2-4 creates append-only Branch Subscription lifecycle evidence');
@@ -252,6 +252,50 @@ select extensions.ok((select lifecycle_status='pending' from public.sellertray_b
 select extensions.ok((select legacy_before=(select to_jsonb(s) from public.tenant_subscriptions s where s.tenant_id=f.tenant_id) from c2_branch_subscription_fixture f),'C2-4 Branch lifecycle operations do not mutate tenant_subscriptions');
 select extensions.ok(position('requestedEntitlementPeriodEnd' in pg_get_functiondef('public.transition_sellertray_branch_subscription(uuid,uuid,text,timestamptz,timestamptz,timestamptz,uuid,text,text,uuid)'::regprocedure))>0,'Lifecycle idempotency compares requested transition facts separately from derived event snapshots');
 select extensions.ok(position('entitlementPeriodEnd' in pg_get_functiondef('public.sellertray_branch_subscription_effective_status(uuid,timestamptz)'::regprocedure))>0,'As-of lifecycle state uses the period window snapshotted on lifecycle events');
+
+-- Rollback-only purchase evidence linked to a synthetic compatibility term.
+-- A pending term alone is not a grant. An attached add-on is a commitment
+-- requiring review, even before activation.
+alter table c2_branch_subscription_fixture add column recovery_order_id uuid default gen_random_uuid();
+insert into public.sellertray_commercial_orders(id,tenant_id,order_reference,currency,total_gross_amount,created_by_user_id)
+select recovery_order_id,tenant_id,'C2-RECOVERY-'||recovery_order_id::text,'NGN',100,actor_user_id
+from c2_branch_subscription_fixture;
+select public.register_sellertray_branch_subscription_addon(
+  f.tenant_id,f.subscription_b_id,f.addon_version_id,'monthly',
+  '2026-09-10T00:00:00Z','2026-10-10T00:00:00Z',
+  f.recovery_order_id,null,gen_random_uuid(),f.actor_user_id,jsonb_build_object('test','recovery-order-addon')
+) from c2_branch_subscription_fixture f;
+select extensions.ok((select r->>'reviewCode'='review_entitlement_history'
+  and r->>'hasAddonEvidence'='true' and r->>'hasEntitlementEvidence'='true'
+  and r->>'cancellationAuthorized'='false'
+  from c2_branch_subscription_fixture f
+  cross join lateral (select public.assess_sellertray_commercial_purchase_recovery_internal(f.tenant_id,f.recovery_order_id) r) q),
+  'Add-on commitment on a pending Branch protects its commercial order from unpaid-only recovery');
+select extensions.ok((select lifecycle_status='pending' from public.sellertray_branch_subscriptions s join c2_branch_subscription_fixture f on f.subscription_b_id=s.id),
+  'Add-on evidence does not activate a pending Branch');
+
+create temp table c2_branch_recovery_lock_contract as
+select name,lower(pg_get_functiondef(signature::regprocedure)) as body
+from (values
+ ('term','public.register_sellertray_branch_subscription_term(uuid,uuid,uuid,text,timestamptz,uuid,uuid,uuid,boolean,uuid,uuid,uuid,text,jsonb,uuid,text,uuid)'),
+ ('transition','public.transition_sellertray_branch_subscription(uuid,uuid,text,timestamptz,timestamptz,timestamptz,uuid,text,text,uuid)'),
+ ('addon','public.register_sellertray_branch_subscription_addon(uuid,uuid,uuid,text,timestamptz,timestamptz,uuid,uuid,uuid,uuid,jsonb)')
+) f(name,signature);
+select extensions.ok((select strpos(body,'perform public.lock_sellertray_commercial_order')>0
+  and strpos(body,'perform public.lock_sellertray_commercial_order')<strpos(body,'sellertray-branch-subscription-command|')
+  and strpos(body,'sellertray-branch-subscription-command|')<strpos(body,'sellertray-branch-subscription|')
+  from c2_branch_recovery_lock_contract where name='term'),
+  'Term creation acquires order, command and Branch locks in that order');
+select extensions.ok((select strpos(body,'perform public.lock_sellertray_commercial_order')>0
+  and strpos(body,'perform public.lock_sellertray_commercial_order')<strpos(body,'sellertray-branch-subscription-command|')
+  and strpos(body,'sellertray-branch-subscription-command|')<strpos(body,'sellertray-branch-subscription|')
+  from c2_branch_recovery_lock_contract where name='transition'),
+  'Term transition matches creation lock order');
+select extensions.ok((select strpos(body,'order by subject.order_id')>0
+  and strpos(body,'perform public.lock_sellertray_commercial_order')<strpos(body,'sellertray-branch-addon-command|')
+  and strpos(body,'sellertray-branch-addon-command|')<strpos(body,'sellertray-branch-subscription|')
+  from c2_branch_recovery_lock_contract where name='addon'),
+  'Add-on locks both order subjects deterministically before command and Branch locks');
 
 select * from extensions.finish();
 rollback;

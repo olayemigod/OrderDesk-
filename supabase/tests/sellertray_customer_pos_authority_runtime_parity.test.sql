@@ -84,12 +84,12 @@ select extensions.ok(
 );
 select extensions.ok(
   lower(pg_get_functiondef('public.create_sellertray_pos_order_atomic(uuid,uuid,uuid,uuid,text,text,text,jsonb)'::regprocedure)) like '%orderdesk_subscription_can_write%'
-  and lower(pg_get_functiondef('public.create_sellertray_pos_order_atomic(uuid,uuid,uuid,uuid,text,text,text,jsonb)'::regprocedure)) like '%sellertray_user_can_operate_branch%',
+  and lower(pg_get_functiondef('public.create_sellertray_pos_order_atomic(uuid,uuid,uuid,uuid,text,text,text,jsonb)'::regprocedure)) like '%sellertray_current_branch_operational_access_internal%',
   'POS atomic command enforces subscription and actor Branch authority in the database'
 );
 select extensions.ok(
   lower(pg_get_functiondef('public.create_sellertray_pos_order_idempotent(uuid,uuid,uuid,uuid,text,text,text,jsonb,uuid)'::regprocedure)) like '%orderdesk_subscription_can_write%'
-  and lower(pg_get_functiondef('public.create_sellertray_pos_order_idempotent(uuid,uuid,uuid,uuid,text,text,text,jsonb,uuid)'::regprocedure)) like '%sellertray_user_can_operate_branch%',
+  and lower(pg_get_functiondef('public.create_sellertray_pos_order_idempotent(uuid,uuid,uuid,uuid,text,text,text,jsonb,uuid)'::regprocedure)) like '%sellertray_current_branch_operational_access_internal%',
   'idempotent POS command enforces subscription and actor Branch authority in the database'
 );
 select extensions.ok(

@@ -44,6 +44,12 @@ expect(
   'initial purchase must retain the governed create command',
 );
 
+const recovery = await readFile(path.join(root, 'src/PurchaseRecoveryRequest.tsx'), 'utf8');
+expect(billing.includes('order.collectibleOutstandingAmount') && billing.includes("order.purchaseDisposition !== 'open'") && billing.includes('!closed && paymentReady'), 'cancelled/replaced history cannot be paid or shown as settled');
+expect(billing.includes('order.recoveryAvailable ? <PurchaseRecoveryRequest'), 'recovery UI is enabled only by the server recovery projection');
+expect(recovery.includes("action: 'request_recovery'") && recovery.includes('pending.current.commandId') && recovery.includes('status.canRequestRecovery'), 'Owner request uses governed API, status and stable retry identity');
+expect(!recovery.includes('currentAssessment') && !recovery.includes('p_actor_user_id'), 'merchant does not consume internal evidence or supply actor identity');
+
 if (failures.length) {
   console.error('SellerTray billing runtime preflight failed:');
   for (const failure of failures) console.error(`- ${failure}`);

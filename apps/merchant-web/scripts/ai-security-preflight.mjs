@@ -18,7 +18,7 @@ function requireValue(condition, message) {
 requireValue(
   app.includes("import AiInsights from './AiInsights'") &&
     navigation.includes("{ id: 'ai', label: 'Ask SellerTray', section: 'Insights', available: true }") &&
-    app.includes("page === 'ai' && <AiInsights tenantId={business.id}"),
+    app.includes("page === 'ai' && (branch ? <AiInsights tenantId={business.id}") && app.includes('branchId={branch.id}'),
   'Merchant Web must expose Ask SellerTray through the management shell.',
 );
 
@@ -80,7 +80,10 @@ requireValue(
 
 requireValue(
   edge.includes("/auth/v1/user") &&
-    edge.includes("/rest/v1/rpc/sellertray_ai_insight_context") &&
+    edge.includes("'sellertray_ai_insight_context_for_branch'") &&
+    edge.includes("'get_sellertray_ai_insight_access'") &&
+    edge.indexOf("'get_sellertray_ai_insight_access'") < edge.indexOf('await consumeRateLimit(tenantId, userId)') &&
+    ai.includes('scope.branchId !== branchId') && ai.includes('accessRestricted') &&
     edge.includes('authorization,') &&
     edge.includes("p_scope: 'merchant_ai_insight'") &&
     edge.includes('RATE_LIMIT_PER_MINUTE'),

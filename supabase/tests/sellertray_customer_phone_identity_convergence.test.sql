@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(9);
+select extensions.plan(18);
 
 create temp table sellertray_customer_identity_fixture (
   tenant_id uuid not null,
@@ -129,5 +129,36 @@ select extensions.ok(
   'WhatsApp resolver accepts provider digits only and rejects formatted sender IDs'
 );
 
+set local request.jwt.claim.role='service_role';
+update public.tenant_subscriptions set status='active',trial_ends_at=null,grace_ends_at=null
+ where tenant_id=(select tenant_id from sellertray_customer_identity_fixture);
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+
+select extensions.ok(not has_function_privilege('anon','public.sellertray_customer_write_eligible_internal(uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.sellertray_customer_write_eligible_internal(uuid)','EXECUTE'),
+ 'The customer eligibility helper is service only');
+select extensions.throws_ok($q$select public.resolve_sellertray_pos_customer(tenant_id,null,'New customer','+2348033333333')
+ from sellertray_customer_identity_fixture$q$,'42501','An entitled Branch is required for a new customer',
+ 'Uncovered Business cannot create a counter customer through the resolver');
+select extensions.throws_ok($q$select public.resolve_sellertray_pos_customer(tenant_id,null,null,null)
+ from sellertray_customer_identity_fixture$q$,'42501',null,'A first walk-in is also a new identity');
+select extensions.is((select public.resolve_sellertray_pos_customer(tenant_id,null,'Existing','+2348022222222')
+ from sellertray_customer_identity_fixture),(select manual_customer_id from sellertray_customer_identity_fixture),
+ 'Existing phone match remains available');
+select extensions.is((select public.resolve_sellertray_whatsapp_customer(tenant_id,'2348022222222','Unexpected replacement')
+ from sellertray_customer_identity_fixture),(select manual_customer_id from sellertray_customer_identity_fixture),
+ 'Inbound messages continue to resolve the existing identity');
+select extensions.is((select display_name from public.customers where id=(select manual_customer_id from sellertray_customer_identity_fixture)),
+ 'Updated WhatsApp Name','Restricted lookup preserves existing customer name');
+select extensions.ok(not exists(select from public.customers c join sellertray_customer_identity_fixture f on c.tenant_id=f.tenant_id
+ where c.wa_id in ('pos:walk-in','manual:+2348033333333')),'Denied identities leave no customer record');
+insert into public.customers(tenant_id,wa_id,display_name)
+ select tenant_id,'pos:walk-in','Walk-in Customer' from sellertray_customer_identity_fixture;
+select extensions.is((select public.resolve_sellertray_pos_customer(tenant_id,null,null,null)
+ from sellertray_customer_identity_fixture),(select c.id from public.customers c join sellertray_customer_identity_fixture f
+ on c.tenant_id=f.tenant_id where c.wa_id='pos:walk-in'),'An existing walk-in can still be resolved');
+select extensions.throws_ok($q$select public.resolve_sellertray_pos_customer(tenant_id,null,'Named without phone',null)
+ from sellertray_customer_identity_fixture$q$,'42501',null,'A named customer cannot fall back to the existing walk-in');
 select * from extensions.finish();
 rollback;

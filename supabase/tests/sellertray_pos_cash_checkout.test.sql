@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(22);
+select extensions.plan(47);
 
 create temp table sellertray_pos_cash_fixture (
   tenant_id uuid not null,
@@ -124,6 +124,33 @@ set shift_id=(public.open_sellertray_cash_shift(
   tenant_id,branch_id,register_id,0,actor_user_id
 )->>'shiftId')::uuid;
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.throws_ok($q$select public.create_sellertray_manual_order_atomic(
+ tenant_id,'Manual QA','08001234567','No term',jsonb_build_array(jsonb_build_object('catalog_item_id',product_id,'quantity',1)))
+ from sellertray_pos_cash_fixture$q$,'42501','Active Branch access required for manual orders',
+ 'Default Branch selection cannot bypass the entitlement check');
+select extensions.throws_ok($q$select public.record_sellertray_inventory_movement(
+ tenant_id,branch_id,location_id,product_id,'opening',36,'Bottle',36,1,
+ 'opening_stock','BLOCKED','opening:BLOCKED',now(),actor_user_id,'Uncovered Branch','{}'::jsonb,null)
+ from sellertray_pos_cash_fixture$q$,'42501','Active Branch access required for stock changes',
+ 'Service movement command cannot post directly to an uncovered Branch');
+select extensions.is((select public.record_sellertray_inventory_movement(
+ tenant_id,branch_id,location_id,product_id,'opening',36,'Bottle',36,1,
+ 'opening_stock','POS-CASH-OPENING','opening:POS-CASH-OPENING',now(),actor_user_id,
+ 'Opening stock for POS cash checkout test','{}'::jsonb,null) from sellertray_pos_cash_fixture),
+ (select im.id from public.inventory_movements im join sellertray_pos_cash_fixture f on f.tenant_id=im.tenant_id
+ where im.idempotency_key='opening:POS-CASH-OPENING'),'Exact movement replay still returns its original identity');
+select extensions.throws_ok($q$select public.complete_sellertray_pos_cash_sale(tenant_id,order_id,actor_user_id)
+ from sellertray_pos_cash_fixture$q$,'42501','Active Branch access required for this operation',
+ 'Service cash checkout cannot post a new sale for an uncovered Branch');
+select extensions.ok((select o.status='draft'
+ and not exists(select from public.order_payments p where p.order_id=o.id)
+ and not exists(select from public.inventory_movements im where im.tenant_id=o.tenant_id and im.reference_id=o.id::text)
+ from public.orders o join sellertray_pos_cash_fixture f on f.order_id=o.id),
+ 'Denied checkout leaves the draft without payment or stock effects');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 update sellertray_pos_cash_fixture
 set completion=public.complete_sellertray_pos_cash_sale(
   tenant_id,order_id,actor_user_id
@@ -221,6 +248,14 @@ select extensions.is(
   2100::numeric,'cash checkout increases expected drawer cash by the confirmed payment'
 );
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.ok((select (public.sellertray_finalize_pos_order_if_allowed(
+ tenant_id,order_id,actor_user_id)->>'idempotentReplay')::boolean from sellertray_pos_cash_fixture),
+ 'Allocation finalizer acknowledges completed stock after restriction');
+select extensions.ok((select (public.finalize_sellertray_pos_confirmed_payment(
+ (completion->>'paymentId')::uuid,actor_user_id)->>'idempotentReplay')::boolean from sellertray_pos_cash_fixture),
+ 'Confirmed-payment finalizer can acknowledge a prior sale without posting again');
 update sellertray_pos_cash_fixture
 set replay=public.complete_sellertray_pos_cash_sale(
   tenant_id,order_id,actor_user_id
@@ -251,6 +286,34 @@ select extensions.is(
   1,'retry does not duplicate stock effects'
 );
 
+-- Candidate restriction is still enabled: a lost-response acknowledgement
+-- must not change the historical drawer, document or normalized UOM balance.
+select extensions.is(
+  (select count(*)::integer from public.sellertray_shift_cash_sales c
+    join sellertray_pos_cash_fixture f on c.tenant_id=f.tenant_id
+      and c.shift_id=f.shift_id and c.order_id=f.order_id),
+  1,'restricted replay cannot duplicate the original cashier shift attribution'
+);
+select extensions.is(
+  (select t.expected_cash from sellertray_pos_cash_fixture f
+    cross join lateral public.sellertray_cash_shift_totals(f.tenant_id,f.shift_id) t),
+  2100::numeric,'restricted replay cannot increase expected drawer cash'
+);
+select extensions.is(
+  (select count(*)::integer from public.order_financial_documents d
+    join sellertray_pos_cash_fixture f on d.order_id=f.order_id
+    where d.document_type='receipt' and d.status='issued'),
+  1,'restricted replay preserves a single issued receipt'
+);
+select extensions.is(
+  (select stock.quantity_on_hand from sellertray_pos_cash_fixture f
+    cross join lateral public.get_sellertray_branch_stock(f.tenant_id,f.branch_id) stock
+    where stock.catalog_item_id=f.product_id),
+  12::numeric,'restricted replay preserves normalized UOM stock balance'
+);
+
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 update sellertray_pos_cash_fixture
 set second_order_id=public.create_sellertray_pos_order_atomic(
   tenant_id,branch_id,null,null,'Insufficient stock sale',
@@ -303,6 +366,96 @@ select extensions.ok(
   and has_function_privilege('service_role','public.complete_sellertray_pos_cash_sale(uuid,uuid,uuid)','EXECUTE'),
   'POS completion remains a server-only governed command'
 );
+
+
+-- Exercise the generic allocation command itself, rather than only its
+-- finalizer. First commit a normal checkout, then restrict candidate access.
+alter table sellertray_pos_cash_fixture add column allocation_order_id uuid,
+ add column allocation_command_id uuid, add column allocation_result jsonb,
+ add column allocation_replay jsonb,
+ add column allocation_client_reference uuid, add column allocation_lines jsonb;
+update sellertray_pos_cash_fixture set allocation_command_id=gen_random_uuid(),
+ allocation_client_reference=gen_random_uuid(),
+ allocation_lines=jsonb_build_array(jsonb_build_object(
+ 'catalog_item_id',product_id,'uom_id',pack_uom_id,'quantity',1,
+ 'expected_selling_price',1050,'expected_conversion_factor',12));
+update sellertray_pos_cash_fixture set allocation_order_id=public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Allocation replay fixture',
+ allocation_lines,allocation_client_reference);
+select public.set_sellertray_pos_operator_snapshot(tenant_id,allocation_order_id,actor_user_id)
+ from sellertray_pos_cash_fixture;
+update sellertray_pos_cash_fixture set allocation_result=public.checkout_sellertray_pos_sale(
+ tenant_id,allocation_order_id,'[{"paymentMethodId":null,"amount":1050,"confirmNow":true}]'::jsonb,
+ false,actor_user_id,allocation_command_id);
+select extensions.is((select allocation_result->>'status' from sellertray_pos_cash_fixture),
+ 'completed','Generic allocation checkout completes the original sale');
+
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $candidate$select true$candidate$;
+update sellertray_pos_cash_fixture set allocation_replay=public.checkout_sellertray_pos_sale(
+ tenant_id,allocation_order_id,'[{"paymentMethodId":null,"amount":1050,"confirmNow":true}]'::jsonb,
+ false,actor_user_id,allocation_command_id);
+select extensions.ok((select (allocation_replay->>'idempotentReplay')::boolean
+ from sellertray_pos_cash_fixture),'Restricted generic checkout returns an acknowledgement');
+select extensions.is((select allocation_replay->'payments' from sellertray_pos_cash_fixture),
+ (select allocation_result->'payments' from sellertray_pos_cash_fixture),
+ 'Acknowledgement retains the original allocation identity and status');
+select extensions.is((select count(*)::integer from public.order_payments p
+ join sellertray_pos_cash_fixture f on p.tenant_id=f.tenant_id and p.order_id=f.allocation_order_id),
+ 1,'Generic restricted acknowledgement creates no extra payment');
+select extensions.is((select count(*)::integer from public.inventory_movements im
+ join sellertray_pos_cash_fixture f on im.tenant_id=f.tenant_id and im.reference_id=f.allocation_order_id::text
+ where im.reference_type='order' and im.movement_type='sale'),
+ 1,'Generic restricted acknowledgement creates no extra stock posting');
+select extensions.throws_ok($q$select public.checkout_sellertray_pos_sale(
+ tenant_id,allocation_order_id,'[{"paymentMethodId":null,"amount":1049,"confirmNow":true}]'::jsonb,
+ false,actor_user_id,allocation_command_id) from sellertray_pos_cash_fixture$q$,
+ '23505','This saved sale already has a different payment command',
+ 'Changed allocation amount cannot be acknowledged as an exact retry');
+select extensions.throws_ok($q$select public.checkout_sellertray_pos_sale(
+ tenant_id,allocation_order_id,'[{"paymentMethodId":null,"amount":1050,"confirmNow":true}]'::jsonb,
+ false,gen_random_uuid(),allocation_command_id) from sellertray_pos_cash_fixture$q$,
+ '42501','Current original cashier access required for checkout acknowledgement',
+ 'Different actor cannot acknowledge the original cashier transaction');
+select extensions.throws_ok($q$select public.checkout_sellertray_pos_sale(
+ tenant_id,second_order_id,'[{"paymentMethodId":null,"amount":2100,"confirmNow":true}]'::jsonb,
+ false,actor_user_id,gen_random_uuid()) from sellertray_pos_cash_fixture$q$,
+ '42501','Active Branch access required for this operation',
+ 'A new allocation checkout still fails when candidate access is restricted');
+
+-- Reuse the actual committed draft fingerprint while the candidate Branch
+-- has no operational entitlement and its remaining stock is now zero.
+select extensions.is((select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Allocation replay fixture',
+ allocation_lines,allocation_client_reference) from sellertray_pos_cash_fixture),
+ (select allocation_order_id from sellertray_pos_cash_fixture),
+ 'Restricted draft reference retry returns the previously committed order');
+select extensions.throws_ok($q$select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Changed sale note',
+ allocation_lines,allocation_client_reference) from sellertray_pos_cash_fixture$q$,
+ '23505','Sale reference was reused with different details',
+ 'Changed draft fingerprint is rejected rather than rewritten');
+select extensions.throws_ok($q$select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,gen_random_uuid(),null,null,null,'Allocation replay fixture',
+ allocation_lines,allocation_client_reference) from sellertray_pos_cash_fixture$q$,
+ '42501','Current original cashier access required for saved sale acknowledgement',
+ 'An unrelated actor cannot recover a committed draft reference');
+select extensions.throws_ok($q$select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Allocation replay fixture',
+ allocation_lines,gen_random_uuid()) from sellertray_pos_cash_fixture$q$,
+ '42501','Active Branch access required for this operation',
+ 'A new draft reference still requires operational entitlement');
+select extensions.is((select count(*)::integer from public.sellertray_pos_draft_requests r
+ join sellertray_pos_cash_fixture f on r.tenant_id=f.tenant_id
+ where r.client_reference=f.allocation_client_reference and r.order_id=f.allocation_order_id),
+ 1,'Historical retry retains exactly one original registry entry');
+update public.tenant_subscriptions set status='suspended'
+ where tenant_id=(select tenant_id from sellertray_pos_cash_fixture);
+select extensions.throws_ok($q$select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Allocation replay fixture',
+ allocation_lines,allocation_client_reference) from sellertray_pos_cash_fixture$q$,
+ '42501','Current original cashier access required for saved sale acknowledgement',
+ 'Suspended Business cannot use historical draft acknowledgement');
 
 select * from extensions.finish();
 rollback;

@@ -1,6 +1,9 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 select extensions.no_plan();
+-- Rehearse candidate enforcement only inside this rollback transaction.
+create or replace function sellertray_private.management_candidate_enforced()
+returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
 
 create temp table oa5_installer_fixture (
  admin_id uuid not null default gen_random_uuid(),

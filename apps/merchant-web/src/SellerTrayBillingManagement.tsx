@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage, supabase } from './supabase';
 import SellerTrayInitialPurchase from './SellerTrayInitialPurchase';
+import PurchaseRecoveryRequest from './PurchaseRecoveryRequest';
 
 type OrderFormState = 'confirmed' | 'ready_for_review' | 'preparing' | 'legacy';
 type SettlementState = {
@@ -41,6 +42,10 @@ type CommercialOrder = {
   orderFormReference: string | null;
   orderFormState: OrderFormState;
   settlement: SettlementState;
+  recoveryAvailable: boolean;
+  purchaseDisposition: string;
+  collectibleOutstandingAmount: number;
+  replacementOrderId: string | null;
   adjustments: HistoryRow[];
   directPayments: HistoryRow[];
   gatewayPayments: HistoryRow[];
@@ -89,7 +94,7 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
   async function pay(order: CommercialOrder) {
     const scheduleId = order.settlement.nextInstallmentScheduleId;
     const paymentReady = order.orderFormState === 'confirmed' || order.orderFormState === 'legacy';
-    if (!paymentReady || !center?.canPay || !scheduleId || order.settlement.outstandingAmount < 0.005 || payingOrderId) return;
+    if (order.purchaseDisposition !== 'open' || !paymentReady || !center?.canPay || !scheduleId || order.settlement.outstandingAmount < 0.005 || payingOrderId) return;
     setPayingOrderId(order.commercialOrderId); setError(null); setMessage(null);
     const storageKey = checkoutStorageKey(tenantId, scheduleId);
     const storedCommand = safeSessionStorageGet(storageKey);
@@ -143,31 +148,37 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
     {center && center.orders.length === 0 ? <article className="panel empty-state"><strong>No SellerTray purchase yet</strong><p>The Business Owner can choose a plan above to prepare the first purchase and its Order Form.</p></article> : center?.orders.map((order) => {
       const state = order.settlement;
       const paymentReady = order.orderFormState === 'confirmed' || order.orderFormState === 'legacy';
-      const canPay = paymentReady && center.canPay && state.outstandingAmount >= 0.005 && Boolean(state.nextInstallmentScheduleId);
+      const closed = order.purchaseDisposition !== 'open';
+      const canPay = !closed && paymentReady && center.canPay && state.outstandingAmount >= 0.005 && Boolean(state.nextInstallmentScheduleId);
       return <article className="panel" key={order.commercialOrderId}>
         <div className="panel-head">
           <div><p className="eyebrow">{order.orderReference || 'SellerTray purchase'}</p><h3>{order.planCode ? `${title(order.planCode)} SellerTray` : 'SellerTray purchase'}</h3><p className="muted">Created {formatDate(order.orderedAt)}{order.billingCycle ? ` · ${title(order.billingCycle)} billing` : ''}</p></div>
-          <span className="role-pill">{title(state.settlementStatus.replaceAll('_', ' '))}</span>
+          <span className="role-pill">{title((closed ? order.purchaseDisposition : state.settlementStatus).replaceAll('_', ' '))}</span>
         </div>
         <div className="settings-grid two">
           <Fact label="Purchase total" value={money(state.grossAmount || order.grossAmount, order.currency)} />
           <Fact label="Discounts" value={money(state.approvedAdjustmentAmount, order.currency)} />
           <Fact label="Paid" value={money(state.totalConfirmedPaymentAmount, order.currency)} />
-          <Fact label="Outstanding" value={money(state.outstandingAmount, order.currency)} />
+          <Fact label="Outstanding payable" value={money(order.collectibleOutstandingAmount, order.currency)} />
         </div>
 
-        {order.orderFormState === 'ready_for_review' ? <div className="access-card">
+        {closed ? <div className="governance-note">
+          This purchase is {order.purchaseDisposition}. It is no longer payable. Original financial records remain available.
+          {order.replacementOrderId ? ' Replacement purchase: ' + (center.orders.find((item) => item.commercialOrderId === order.replacementOrderId)?.orderReference ?? 'see current purchases above') : ''}
+        </div> : null}
+        {!closed && order.orderFormState === 'ready_for_review' ? <div className="access-card">
           <span style={{ flex: 1 }}><strong>Order Form ready for review</strong><small>{order.orderFormReference ? `${order.orderFormReference} · ` : ''}Review and confirm the purchase-specific Order Form before payment.</small></span>
           <button type="button" className="primary-button" onClick={onReviewOrderForm}>Review Order Form</button>
         </div> : null}
-        {order.orderFormState === 'preparing' ? <div className="warning-banner">SellerTray is preparing the Order Form for this purchase. Payment will become available after the Order Form is ready and confirmed.</div> : null}
-        {order.orderFormState === 'legacy' ? <div className="governance-note">This existing purchase predates the current Order Form workflow. Its payment history remains available without rewriting the original commercial record.</div> : null}
+        {!closed && order.orderFormState === 'preparing' ? <div className="warning-banner">SellerTray is preparing the Order Form for this purchase. Payment will become available after the Order Form is ready and confirmed.</div> : null}
+        {!closed && order.orderFormState === 'legacy' ? <div className="governance-note">This existing purchase predates the current Order Form workflow. Its payment history remains available without rewriting the original commercial record.</div> : null}
 
-        {state.outstandingAmount >= 0.005 && paymentReady ? <div className="access-card">
+        {!closed && state.outstandingAmount >= 0.005 && paymentReady ? <div className="access-card">
           <span style={{ flex: 1 }}><strong>Amount due now: {money(state.nextPayableAmount, order.currency)}</strong><small>SellerTray calculates this from the confirmed purchase, approved discounts and payments already received.</small></span>
           {canPay ? <button type="button" className="primary-button" disabled={payingOrderId !== null} onClick={() => void pay(order)}>{payingOrderId === order.commercialOrderId ? 'Opening secure payment…' : 'Pay SellerTray'}</button> : center.canPay ? <span className="role-pill">No payable installment</span> : <span className="role-pill">Owner payment</span>}
-        </div> : state.outstandingAmount < 0.005 ? <div className="success-banner">This SellerTray purchase is fully paid.</div> : null}
+        </div> : !closed && state.outstandingAmount < 0.005 ? <div className="success-banner">This SellerTray purchase is fully paid.</div> : null}
 
+        {order.recoveryAvailable ? <PurchaseRecoveryRequest key={tenantId + ':' + order.commercialOrderId} tenantId={tenantId} commercialOrderId={order.commercialOrderId} /> : null}
         <HistorySection title="Discounts & adjustments" empty="No approved discount or adjustment." rows={order.adjustments} currency={order.currency} kind="adjustment" />
         <HistorySection title="Direct ProcessEdge payments" empty="No direct ProcessEdge payment confirmation." rows={order.directPayments} currency={order.currency} kind="direct" />
         <HistorySection title="Gateway payments" empty="No gateway payment confirmation." rows={order.gatewayPayments} currency={order.currency} kind="gateway" />
@@ -205,7 +216,10 @@ function parseCenter(value: unknown): BillingCenter {
     };
     const rawOrderFormState = String(row.orderFormState ?? 'legacy');
     const orderFormState: OrderFormState = rawOrderFormState === 'confirmed' || rawOrderFormState === 'ready_for_review' || rawOrderFormState === 'preparing' ? rawOrderFormState : 'legacy';
-    return [{ commercialOrderId, orderReference: String(row.orderReference ?? ''), orderedAt: String(row.orderedAt ?? ''), currency: String(row.currency ?? settlementRaw.currency ?? 'NGN'), grossAmount: numberValue(row.grossAmount), planCode: stringOrNull(row.planCode), billingCycle: stringOrNull(row.billingCycle), installmentObligationId: stringOrNull(row.installmentObligationId), orderFormId: stringOrNull(row.orderFormId), orderFormReference: stringOrNull(row.orderFormReference), orderFormState, settlement, adjustments: parseHistory(row.adjustments), directPayments: parseHistory(row.directPayments), gatewayPayments: parseHistory(row.gatewayPayments) } satisfies CommercialOrder];
+    const recovery = record(row.purchaseRecovery);
+    const recoveryAvailable = ['open', 'cancelled', 'replaced'].includes(String(recovery.purchaseDisposition));
+    const purchaseDisposition = recoveryAvailable ? String(recovery.purchaseDisposition) : 'open';
+    return [{ recoveryAvailable, purchaseDisposition, collectibleOutstandingAmount: recoveryAvailable ? numberValue(recovery.collectibleOutstandingAmount) : settlement.outstandingAmount, replacementOrderId: stringOrNull(recovery.replacementOrderId), commercialOrderId, orderReference: String(row.orderReference ?? ''), orderedAt: String(row.orderedAt ?? ''), currency: String(row.currency ?? settlementRaw.currency ?? 'NGN'), grossAmount: numberValue(row.grossAmount), planCode: stringOrNull(row.planCode), billingCycle: stringOrNull(row.billingCycle), installmentObligationId: stringOrNull(row.installmentObligationId), orderFormId: stringOrNull(row.orderFormId), orderFormReference: stringOrNull(row.orderFormReference), orderFormState, settlement, adjustments: parseHistory(row.adjustments), directPayments: parseHistory(row.directPayments), gatewayPayments: parseHistory(row.gatewayPayments) } satisfies CommercialOrder];
   }) : [];
   return { tenantId: String(root.tenantId ?? ''), actorRole: root.actorRole === 'owner' ? 'owner' : 'manager', canPay: root.canPay === true, orders };
 }

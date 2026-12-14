@@ -137,7 +137,9 @@ requireValue(
     supabaseClient.includes('storage: nativeSecureStorage') &&
     supabaseClient.includes('AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY') &&
     !supabaseClient.includes('@react-native-async-storage/async-storage') &&
-    pkg.dependencies?.['expo-secure-store'] === '~58.0.3',
+    pkg.dependencies?.['expo-secure-store'] === '~58.0.4' &&
+    lock.packages?.['']?.dependencies?.['expo-secure-store'] === pkg.dependencies['expo-secure-store'] &&
+    lock.packages?.['node_modules/expo-secure-store']?.version === '58.0.4',
   'Native Supabase auth sessions must remain encrypted in Expo SecureStore, never AsyncStorage',
 );
 const requiredBlockedAndroidPermissions = [
@@ -179,7 +181,8 @@ for (const permission of requiredBlockedAndroidPermissions) {
 }
 requireValue(app.android?.versionCode === 19, 'Android versionCode must be 19 for the merchant-reference QA line');
 requireValue(app.ios?.bundleIdentifier === 'ng.processedge.sellertray', 'iOS bundle ID must match SellerTray identity');
-requireValue(pkg.dependencies?.['expo-notifications'] === '~58.1.9', 'SellerTray mobile must pin expo-notifications for native push');
+requireValue(pkg.dependencies?.['expo-notifications'] === '~58.1.11', 'SellerTray mobile must pin the reviewed Expo SDK 58 notifications dependency for native push');
+requireValue(lock.packages?.['']?.dependencies?.['expo-notifications'] === '~58.1.11' && lock.packages?.['node_modules/expo-notifications']?.version === '58.1.11', 'SellerTray mobile must lock the reviewed expo-notifications 58.1.11 package');
 requireValue(pkg.dependencies?.['expo-constants'] === '~58.0.16', 'SellerTray mobile must pin expo-constants for Expo push project identity');
 requireValue(
   (app.plugins ?? []).some((plugin) => Array.isArray(plugin) ? plugin[0] === 'expo-notifications' : plugin === 'expo-notifications'),
@@ -349,11 +352,32 @@ requireValue(
   'WhatsApp order receipt template must retain the public order ID',
 );
 const whatsappWebhookReceiptFunction = read(join(repoRoot, 'supabase/functions/whatsapp-webhook/index.ts'));
+const whatsappDeliveryAuthorityMigration = read(join(repoRoot, 'supabase/migrations/20261210150000_c2_order_delivery_confirmation_authority.sql'));
 requireValue(
-  whatsappWebhookReceiptFunction.includes('maybeConfirmCustomerReceipt') &&
-    whatsappWebhookReceiptFunction.includes("fulfillment_confirmed_by: 'customer_whatsapp'") &&
-    whatsappWebhookReceiptFunction.includes("fulfillment_status: 'delivered'"),
-  'Customers must be able to confirm delivery receipt on WhatsApp',
+  whatsappWebhookReceiptFunction.includes('if (await maybeConfirmCustomerReceipt({') &&
+    whatsappWebhookReceiptFunction.includes("'received'") &&
+    whatsappWebhookReceiptFunction.includes("decision.intent === 'delivery_confirm'") &&
+    whatsappWebhookReceiptFunction.includes('extractPublicOrderId(text) ??') &&
+    whatsappWebhookReceiptFunction.includes('confirmCustomerDelivery(tenantId, customerId, sourceMessageId, reference)') &&
+    whatsappWebhookReceiptFunction.includes('confirmCustomerDelivery(tenantId, customerId, sourceMessageId, null)') &&
+    whatsappWebhookReceiptFunction.includes("'/rest/v1/rpc/confirm_sellertray_whatsapp_delivery_internal'") &&
+    whatsappWebhookReceiptFunction.includes('p_tenant_id: tenantId, p_customer_id: customerId') &&
+    whatsappWebhookReceiptFunction.includes('p_source_message_id: sourceMessageId, p_order_reference: orderReference') &&
+    !whatsappWebhookReceiptFunction.includes("fulfillment_confirmed_by: 'customer_whatsapp'") &&
+    !whatsappWebhookReceiptFunction.includes("fulfillment_status: 'delivered'") &&
+    whatsappDeliveryAuthorityMigration.includes('im.tenant_id=p_tenant_id and im.customer_id=p_customer_id and im.id=p_source_message_id') &&
+    whatsappDeliveryAuthorityMigration.includes('sellertray_current_branch_commercial_access_internal(p_tenant_id,v_order.branch_id)') &&
+    whatsappDeliveryAuthorityMigration.includes("sellertray_payment_gate_decision(v_order.id,'complete')") &&
+    whatsappDeliveryAuthorityMigration.includes('for update of o') &&
+    whatsappDeliveryAuthorityMigration.includes("v_key text:=p_source_message_id::text||':delivery_confirmation'") &&
+    whatsappDeliveryAuthorityMigration.includes('cardinality(v_ids)>1') &&
+    whatsappDeliveryAuthorityMigration.includes("status='completed',status_reason=null,fulfillment_status='delivered'") &&
+    whatsappDeliveryAuthorityMigration.includes("fulfillment_confirmed_by='customer_whatsapp'") &&
+    whatsappDeliveryAuthorityMigration.includes('customer_confirmation_message_id=p_source_message_id') &&
+    whatsappDeliveryAuthorityMigration.includes('insert into public.commercial_action_ledger') &&
+    whatsappDeliveryAuthorityMigration.includes('revoke all on function public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text) from public,anon,authenticated;') &&
+    whatsappDeliveryAuthorityMigration.includes('grant execute on function public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text) to service_role;'),
+  'Customers must be able to confirm delivery receipt on WhatsApp through the scoped, payment-gated, retry-safe database command',
 );
 requireValue(
   whatsappWebhookReceiptFunction.includes('maybeHandleCustomerSelfService') &&

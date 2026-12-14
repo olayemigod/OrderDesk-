@@ -147,7 +147,7 @@ select extensions.ok(
     select 1 from pg_proc p join pg_namespace n on n.oid=p.pronamespace
     where n.nspname='public' and p.proname='receive_sellertray_purchase_order'
       and lower(pg_get_functiondef(p.oid)) like '%can_receive_stock%'
-      and lower(pg_get_functiondef(p.oid)) like '%sellertray_user_can_operate_branch%'
+      and lower(pg_get_functiondef(p.oid)) like '%sellertray_current_branch_operational_access_internal%'
       and lower(pg_get_functiondef(p.oid)) like '%orderdesk_subscription_can_write%'
   ),
   'purchase receiving requires Branch access, stock-receive capability and writable subscription'

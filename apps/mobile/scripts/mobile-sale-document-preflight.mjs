@@ -14,6 +14,7 @@ const printerRepository = readFileSync(resolve(root, 'src/data/printerRepository
 const printExecutor = readFileSync(resolve(root, 'src/printing/printExecutor.ts'), 'utf8');
 const escPos = readFileSync(resolve(root, 'src/printing/escPosReceipt.ts'), 'utf8');
 const offlineHook = readFileSync(resolve(root, 'src/hooks/useOfflineSalesSync.ts'), 'utf8');
+const offlineReplay = readFileSync(resolve(root, 'src/data/offlinePaymentReplay.ts'), 'utf8');
 const offlineRepository = readFileSync(resolve(root, 'src/data/offlineSalesRepository.ts'), 'utf8');
 const receivablesRepository = readFileSync(resolve(root, 'src/data/receivablesRepository.ts'), 'utf8');
 const printerFunction = readFileSync(resolve(root, '../../supabase/functions/printer/index.ts'), 'utf8');
@@ -54,7 +55,7 @@ requireValue(escPos.includes("appendCentered(bytes, 'SALES INVOICE'") && escPos.
 requireValue(escPos.includes("cleanRight.length >= width || (cleanLeft && cleanLeft.length + cleanRight.length + 1 > width)") && escPos.includes('line.padStart(width)'), 'Thermal totals must wrap safely instead of truncating large monetary values.');
 requireValue(escPos.includes("replace(/₦/g, 'NGN ')") && escPos.includes('/^\\+?[0-9]{7,15}$/.test(normalized)'), 'Printer output must remain printer-safe and suppress internal customer sentinels.');
 requireValue(offlineRepository.includes('checkoutCommandId') && offlineRepository.includes('const existing = rows.find((row) => row.clientReference === input.clientReference)'), 'Offline sales must retain deterministic checkout identity and local outbox deduplication.');
-requireValue(offlineHook.includes('expectedAmountPaid') && offlineHook.includes('expectedOutstanding') && offlineHook.includes('duplicate payment allocations') && offlineHook.includes('result.idempotentReplay'), 'Offline replay must verify amount paid, retained outstanding balance, duplicate-payment protection and idempotent retries.');
+requireValue((offlineHook.match(/offlinePaymentReplayConflict\(orderId,/g) ?? []).length === 2 && offlineReplay.includes('equalMoney(Number(result.amountPaid), confirmedAllocated)') && offlineReplay.includes('equalMoney(Number(result.outstandingAmount), roundMoney(Math.max(total - confirmedAllocated, 0)))') && offlineReplay.includes('new Set(result.payments.map(p => p.paymentId)).size !== allocations.length') && offlineReplay.includes("result.idempotentReplay && payment.status === 'confirmed'"), 'Offline replay must verify amount paid, retained outstanding balance, duplicate-payment protection and idempotent retries.');
 requireValue(receivableMigration.includes('Payment exceeds the outstanding customer balance') && receivableMigration.includes("'receivable:'||p_command_id::text") && receivableMigration.includes("v_status:='initiated'") && receivableMigration.includes('confirm_sellertray_offline_payment'), 'Receivable collection must reject overpayment, preserve command identity and create confirmed payment evidence where allowed.');
 requireValue(allocationMigration.includes('where p.tenant_id=p_tenant_id and p.idempotency_key=v_key') && allocationMigration.includes('return v_existing.id'), 'Shared POS payment allocation must return the existing allocation for an idempotent replay rather than create a duplicate receivable payment.');
 

@@ -145,5 +145,87 @@ select extensions.ok(
   and not has_function_privilege('authenticated','public.sellertray_record_pos_payment_allocation(uuid,uuid,uuid,numeric,text,uuid,text)','EXECUTE'),
   'Public receivable command retains auth and internal allocation/confirmation remain server-only');
 
+-- An existing bank transfer on a completed credit sale may be verified
+-- after expiry. No new allocation, drawer movement or stock posting.
+create temp table expired_bank as select f.tenant_id,f.owner_id,f.outsider_id,f.bank_id,
+ c.order_id,c.command_id,c.fulfilled_at,c.invoice,(c.result->>'paymentId')::uuid payment_id
+ from collection_fixture f cross join collections c where c.kind='bank_transfer';
+create function pg_temp.bank_cutoff_proof() returns jsonb language plpgsql as $proof$
+declare
+ f expired_bank%rowtype;
+ result jsonb:='{}';
+begin
+ select * into strict f from expired_bank;
+ begin
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   begin
+     perform public.confirm_sellertray_offline_payment(f.payment_id,f.owner_id,'Missing Branch term');
+   exception when insufficient_privilege then result:=result||'{"missing":true}'::jsonb;
+   end;
+   execute $ddl$create or replace function sellertray_private.finance_branch_cutoff(p_tenant uuid,p_branch uuid)
+     returns timestamptz language sql stable security invoker set search_path='' as 'select now()'$ddl$;
+   begin
+     perform public.collect_sellertray_customer_receivable(f.tenant_id,f.order_id,null,20,gen_random_uuid());
+   exception when insufficient_privilege then result:=result||'{"newBlocked":true}'::jsonb;
+   end;
+   perform set_config('request.jwt.claim.role','service_role',true);
+   result:=result||jsonb_build_object('verified',public.confirm_sellertray_offline_payment(
+     f.payment_id,f.owner_id,'Existing transfer at cutoff')=f.payment_id);
+   perform set_config('request.jwt.claim.role','authenticated',true);
+   result:=result||jsonb_build_object('retry',public.collect_sellertray_customer_receivable(
+     f.tenant_id,f.order_id,f.bank_id,200,f.command_id)->>'idempotentReplay');
+   raise exception 'Restore bank evidence' using errcode='ZX897';
+ exception when sqlstate 'ZX897' then return result;
+ end;
+end;
+$proof$;
+create temp table bank_proof as select pg_temp.bank_cutoff_proof() proof;
+select extensions.ok(proof @> '{"missing":true}', 'Missing Branch term cannot authorize manual confirmation') from bank_proof;
+select extensions.ok(proof @> '{"newBlocked":true}', 'Expiry prevents a fresh collection while legacy access is full') from bank_proof;
+select extensions.ok(proof @> '{"verified":true,"retry":"true"}', 'Existing bank evidence is confirmable and replayable at the cutoff') from bank_proof;
+
+update public.tenant_subscriptions set status='grace',grace_ends_at=now()
+ where tenant_id=(select tenant_id from expired_bank);
+select extensions.throws_ok($q$select public.collect_sellertray_customer_receivable(tenant_id,order_id,null,20,gen_random_uuid())
+ from expired_bank$q$,'42501',null,'Expired receivable cannot start a new cash allocation');
+set local request.jwt.claim.role='service_role';
+select extensions.throws_ok($q$select public.confirm_sellertray_offline_payment(payment_id,outsider_id,'Wrong actor')
+ from expired_bank$q$,'42501',null,'An outsider cannot verify the existing transfer');
+update public.tenant_subscriptions set status='suspended' where tenant_id=(select tenant_id from expired_bank);
+select extensions.throws_ok($q$select public.confirm_sellertray_offline_payment(payment_id,owner_id,'Suspended')
+ from expired_bank$q$,'42501',null,'Suspension blocks historical bank verification even by the Owner');
+update public.tenant_subscriptions set status='grace',grace_ends_at=now()-interval '1 day'
+ where tenant_id=(select tenant_id from expired_bank);
+select extensions.throws_ok($q$select public.confirm_sellertray_offline_payment(payment_id,owner_id,'Too late')
+ from expired_bank$q$,'42501',null,'A bank allocation after the cutoff cannot be confirmed through recovery');
+select extensions.ok((select p.status='pending_verification' and p.confirmed_at is null
+ from expired_bank b join public.order_payments p on p.id=b.payment_id),
+ 'Denied confirmations leave the existing allocation pending');
+update public.tenant_subscriptions set grace_ends_at=now() where tenant_id=(select tenant_id from expired_bank);
+select extensions.is((select public.confirm_sellertray_offline_payment(payment_id,owner_id,'Synthetic bank verification') from expired_bank),
+ (select payment_id from expired_bank),'Authorised confirmation reuses the pre-expiry bank allocation');
+set local request.jwt.claim.role='authenticated';
+select extensions.ok((select public.collect_sellertray_customer_receivable(tenant_id,order_id,bank_id,200,command_id)
+ @> jsonb_build_object('paymentId',payment_id,'status','confirmed','idempotentReplay',true)
+ from expired_bank),'Expired collection replay reads the verified allocation');
+select extensions.ok((select o.amount_paid=200 and o.fulfilled_at=b.fulfilled_at and o.status='completed'
+ and b.invoice=to_jsonb(d) and (select count(*) from public.inventory_movements m
+ where m.tenant_id=b.tenant_id and m.reference_id=b.order_id::text and m.movement_type='sale')=1
+ and (select count(*) from public.order_payment_events e where e.payment_id=b.payment_id and e.event_type='manual_confirmation')=1
+ from expired_bank b join public.orders o on o.id=b.order_id join public.order_financial_documents d
+ on d.order_id=b.order_id and d.document_type='invoice'),'Verification preserves fulfilment, invoice and single stock posting');
+
+select extensions.ok(not exists(select from sellertray_private.receivable_projection_proof)
+ and not has_table_privilege('authenticated','sellertray_private.receivable_projection_proof','INSERT')
+ and not has_table_privilege('service_role','sellertray_private.receivable_projection_proof','INSERT'),
+ 'Projection proof is consumed once and cannot be supplied by clients or gateway');
+select extensions.throws_ok($q$update public.orders set updated_at=clock_timestamp()
+ where id=(select order_id from expired_bank)$q$,'42501',null,'Direct order edits remain blocked after confirmation');
+select extensions.throws_ok($q$select public.collect_sellertray_customer_receivable(tenant_id,order_id,bank_id,199,command_id)
+ from expired_bank$q$,'23505',null,'Changed collection details conflict even after expiry');
+select set_config('request.jwt.claim.sub',outsider_id::text,true) from expired_bank;
+select extensions.throws_ok($q$select public.collect_sellertray_customer_receivable(tenant_id,order_id,bank_id,200,command_id)
+ from expired_bank$q$,'42501',null,'Knowing a valid command cannot bypass current membership and Branch rights');
 select * from extensions.finish();
 rollback;

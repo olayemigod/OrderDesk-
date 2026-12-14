@@ -108,7 +108,7 @@ select extensions.ok(
 
 select extensions.ok(
   position(
-    'sellertray_user_can_operate_branch' in
+    'sellertray_current_branch_operational_access_internal' in
     pg_get_functiondef(
       'public.resolve_sellertray_customer_order_change(uuid,uuid,text)'::regprocedure
     )

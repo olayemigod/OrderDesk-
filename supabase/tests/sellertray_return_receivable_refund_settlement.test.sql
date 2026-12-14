@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(34);
+select extensions.plan(39);
 
 create temp table return_settlement_fixture (
   tenant_id uuid not null,
@@ -198,6 +198,22 @@ $$;
 select extensions.ok((select staff_cash_refund_rejected from return_settlement_fixture),'delegated Staff cannot complete a return requiring monetary payout');
 select extensions.is((select count(*)::integer from public.sale_returns sr where sr.order_id=(select cash_order_id from return_settlement_fixture)),0,'rejected Staff payout leaves no return effect');
 
+select set_config('request.jwt.claim.sub',owner_user_id::text,true) from return_settlement_fixture;
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.ok((select public.get_sellertray_pos_returnable_items(tenant_id,cash_order_id)
+ @> '{"canCompleteReturn":false,"canCompleteRefund":false}'::jsonb from return_settlement_fixture),
+ 'An uncovered Branch offers neither merchandise return nor payout');
+select extensions.throws_ok($q$select public.return_sellertray_pos_sale(
+ tenant_id,cash_order_id,owner_user_id,'Restricted refund',
+ jsonb_build_array(jsonb_build_object('orderItemId',cash_item_id,'quantity',1)),
+ 'restricted-cash-001','cash') from return_settlement_fixture$q$,
+ '42501','Active Branch access required for stock changes','Active Business cannot authorise an uncovered Branch refund');
+select extensions.throws_ok($q$select public.return_sellertray_pos_cash_sale(
+ tenant_id,cash_order_id,owner_user_id,'Restricted legacy refund') from return_settlement_fixture$q$,
+ '42501','Active Branch access required for stock changes','Legacy cash return reaches the same Branch gate');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 update return_settlement_fixture
 set cash_return=public.return_sellertray_pos_sale(
   tenant_id,cash_order_id,owner_user_id,'Owner completes Cash refund after receivable settlement',
@@ -212,6 +228,13 @@ select extensions.is((select pr.amount from public.payment_refunds pr where pr.i
 select extensions.is((select count(*)::integer from public.sellertray_shift_cash_refunds r where r.refund_id=(select (cash_return->>'refundId')::uuid from return_settlement_fixture)),1,'Cash payout is attributed to the active drawer');
 select extensions.is((select t.expected_cash from public.sellertray_cash_shift_totals((select tenant_id from return_settlement_fixture),(select shift_id from return_settlement_fixture)) t),0::numeric,'Cash refund reduces expected drawer cash by payout');
 
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.throws_ok($q$select public.return_sellertray_pos_sale(
+ tenant_id,cash_order_id,staff_user_id,'Owner completes Cash refund after receivable settlement',
+ jsonb_build_array(jsonb_build_object('orderItemId',cash_item_id,'quantity',1)),
+ 'return-owner-cash-001','cash') from return_settlement_fixture$q$,
+ '42501','Return replay requires the authorised original operator','Staff cannot reuse the Owner payout command');
 update return_settlement_fixture
 set cash_replay=public.return_sellertray_pos_sale(
   tenant_id,cash_order_id,owner_user_id,'Owner completes Cash refund after receivable settlement',
@@ -220,6 +243,10 @@ set cash_replay=public.return_sellertray_pos_sale(
 );
 select extensions.is((select cash_replay->>'refundId' from return_settlement_fixture),(select cash_return->>'refundId' from return_settlement_fixture),'Cash refund retry resolves to original payout evidence');
 
+select extensions.is((select count(*) from public.payment_refunds where order_id=(select cash_order_id from return_settlement_fixture)),1::bigint,
+ 'Original operator retry after restriction preserves one payout');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 -- Bank payout: original collection may be Cash; payout method is selected independently.
 update return_settlement_fixture
 set bank_checkout=public.checkout_sellertray_pos_sale(

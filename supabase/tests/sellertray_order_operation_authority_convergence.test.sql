@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(20);
+select extensions.plan(25);
 
 select extensions.ok(
   to_regprocedure('public.sellertray_user_can_manage_order_operation(uuid,uuid,uuid)') is not null,
@@ -8,7 +8,7 @@ select extensions.ok(
 );
 select extensions.ok(
   position('can_manage_orders' in pg_get_functiondef('public.sellertray_user_can_manage_order_operation(uuid,uuid,uuid)'::regprocedure)) > 0
-  and position('sellertray_user_can_operate_branch' in pg_get_functiondef('public.sellertray_user_can_manage_order_operation(uuid,uuid,uuid)'::regprocedure)) > 0,
+  and position('sellertray_current_branch_operational_access_internal' in pg_get_functiondef('public.sellertray_user_can_manage_order_operation(uuid,uuid,uuid)'::regprocedure)) > 0,
   'order operation authority requires order capability and active Branch operation'
 );
 select extensions.ok(
@@ -102,5 +102,19 @@ select extensions.ok(
   'existing POS draft editing keeps its governed order authority'
 );
 
+select extensions.ok(not has_function_privilege('authenticated','public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text)','EXECUTE')
+ and not has_function_privilege('anon','public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text)','EXECUTE')
+ and has_function_privilege('service_role','public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text)','EXECUTE'),
+ 'Customer confirmation command is service-only');
+select extensions.ok(position('sellertray_current_branch_commercial_access_internal' in pg_get_functiondef('public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text)'::regprocedure))>0
+ and position('sellertray_payment_gate_decision' in pg_get_functiondef('public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text)'::regprocedure))>0,
+ 'Customer confirmation consumes original order commercial access and completion payment gate');
+select extensions.ok(position('for update of o' in pg_get_functiondef('public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text)'::regprocedure))>0
+ and position('commercial_action_ledger' in pg_get_functiondef('public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text)'::regprocedure))>0,
+ 'Delivery mutation and its audit are committed together under an order lock');
+select extensions.ok(position('cardinality(v_ids)>1' in pg_get_functiondef('public.confirm_sellertray_whatsapp_delivery_internal(uuid,uuid,uuid,text)'::regprocedure))>0,
+ 'Ambiguous customer deliveries cannot be silently chosen');
+select extensions.throws_ok(format('select public.confirm_sellertray_whatsapp_delivery_internal(%L,%L,%L,null)',gen_random_uuid(),gen_random_uuid(),gen_random_uuid()),
+ '42501','Invalid WhatsApp delivery confirmation subject','Unknown inbound message/customer/Business cannot confirm delivery');
 select * from extensions.finish();
 rollback;

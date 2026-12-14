@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(40);
+select extensions.plan(46);
 
 create temp table sellertray_stock_transfer_fixture (
   tenant_id uuid not null,
@@ -519,6 +519,68 @@ set create_result=public.create_sellertray_stock_transfer(
 );
 update sellertray_stock_transfer_fixture
 set cancel_transfer_id=(create_result->>'transferId')::uuid;
+
+-- Rehearse expiry and restore the active fixture before ordinary cancellation.
+create function pg_temp.transfer_expiry() returns jsonb language plpgsql as $proof$
+declare
+ f sellertray_stock_transfer_fixture%rowtype;
+ result jsonb:='{}';
+begin
+ select * into strict f from sellertray_stock_transfer_fixture;
+ begin
+   perform set_config('request.jwt.claim.role','service_role',true);
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select true''';
+   begin
+     perform public.dispatch_sellertray_stock_transfer(f.tenant_id,f.cancel_transfer_id,f.staff_user_id);
+   exception when insufficient_privilege then
+     result:=result||jsonb_build_object('term',sqlerrm);
+   end;
+   execute 'create or replace function sellertray_private.management_candidate_enforced()
+     returns boolean language sql immutable security invoker set search_path='''' as ''select false''';
+   update public.tenant_subscriptions set status='suspended' where tenant_id=f.tenant_id;
+   begin
+     perform public.cancel_sellertray_stock_transfer(f.tenant_id,f.cancel_transfer_id,'Recovery',f.staff_user_id);
+   exception when insufficient_privilege then result:=result||'{"suspended":true}'::jsonb;
+   end;
+   update public.tenant_subscriptions set status='grace',grace_ends_at=now()-interval '1 day' where tenant_id=f.tenant_id;
+   begin
+     perform public.cancel_sellertray_stock_transfer(f.tenant_id,f.cancel_transfer_id,'Recovery',f.staff_user_id);
+   exception when insufficient_privilege then result:=result||'{"late":true}'::jsonb;
+   end;
+   update public.tenant_subscriptions set grace_ends_at=now() where tenant_id=f.tenant_id;
+   begin
+     perform public.cancel_sellertray_stock_transfer(f.tenant_id,f.cancel_transfer_id,'Recovery',gen_random_uuid());
+   exception when insufficient_privilege then result:=result||'{"outsider":true}'::jsonb;
+   end;
+   begin
+     perform public.cancel_sellertray_stock_transfer(f.tenant_id,f.transfer_id,'Recovery',f.staff_user_id);
+   exception when check_violation then result:=result||'{"posted":true}'::jsonb;
+   end;
+   result:=result||jsonb_build_object('first',public.cancel_sellertray_stock_transfer(f.tenant_id,f.cancel_transfer_id,'Recovery',f.staff_user_id));
+   result:=result||jsonb_build_object('retry',public.cancel_sellertray_stock_transfer(f.tenant_id,f.cancel_transfer_id,'Recovery',f.staff_user_id));
+   begin
+     perform public.cancel_sellertray_stock_transfer(f.tenant_id,f.cancel_transfer_id,'Changed',f.staff_user_id);
+   exception when check_violation then result:=result||'{"conflict":true}'::jsonb;
+   end;
+   result:=result||jsonb_build_object('neutral',
+     not exists(select from public.inventory_movements where tenant_id=f.tenant_id
+       and reference_type='stock_transfer' and reference_id=f.cancel_transfer_id::text)
+     and exists(select from public.stock_transfers where tenant_id=f.tenant_id and id=f.cancel_transfer_id
+       and status='cancelled' and cancelled_by_user_id=f.staff_user_id and cancel_reason='Recovery'));
+   raise exception 'Restore active fixture' using errcode='ZX901';
+ exception when sqlstate 'ZX901' then return result;
+ end;
+end;
+$proof$;
+create temp table transfer_proof as select pg_temp.transfer_expiry() proof;
+select extensions.is(proof->>'term','Active Branch access required for stock changes', 'Missing Branch term blocks dispatch') from transfer_proof;
+select extensions.ok(proof @> '{"suspended":true,"late":true}', 'Suspension and post-expiry transfer are excluded') from transfer_proof;
+select extensions.ok(proof @> '{"outsider":true}', 'Recovery requires current transfer authority') from transfer_proof;
+select extensions.ok(proof @> '{"posted":true}', 'Posted transfer cannot be cancelled after expiry') from transfer_proof;
+select extensions.ok(proof @> '{"first":{"idempotentReplay":false},"retry":{"idempotentReplay":true}}', 'Eligible transfer cancellation replays once') from transfer_proof;
+select extensions.ok(proof @> '{"conflict":true,"neutral":true}', 'Changed reason rejected and transfer cancellation remains stock-neutral') from transfer_proof;
+
 
 select extensions.is(
   (

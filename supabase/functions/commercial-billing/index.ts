@@ -29,6 +29,7 @@ Deno.serve(async (request) => {
   try { body = JSON.parse(bodyRead.text) as JsonRecord; }
   catch { return json({ error: 'Invalid JSON' }, 400); }
 
+  body = record(body);
   const tenantId = cleanUuid(body.tenantId);
   if (!tenantId) return json({ error: 'Business is required' }, 400);
 
@@ -36,6 +37,31 @@ Deno.serve(async (request) => {
     if (body.action === 'center') {
       const center = await billingCenter(tenantId, userId);
       return json({ ok: true, center });
+    }
+
+    if (body.action === 'recovery_status' || body.action === 'request_recovery') {
+      const orderId = cleanUuid(body.commercialOrderId);
+      if (!orderId) return json({ error: 'Commercial purchase is required' }, 400);
+      const subject = { p_tenant_id: tenantId, p_commercial_order_id: orderId, p_actor_user_id: userId };
+      if (body.action === 'request_recovery') {
+        const commandId = cleanUuid(body.commandId);
+        const requestedAction = body.requestedAction;
+        const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+        if (!commandId || (requestedAction !== 'cancel' && requestedAction !== 'replace') || reason.length < 6 || reason.length > 1000) {
+          return json({ error: 'Select a recovery action and provide a reason of 6 to 1000 characters' }, 400);
+        }
+        // Actor is always the verified JWT subject; SQL independently checks Owner.
+        const result = await rpc<JsonRecord>('request_sellertray_commercial_purchase_recovery_internal', {
+          ...subject, p_command_id: commandId, p_requested_action: requestedAction, p_reason: reason,
+        });
+        return json({ ok: true, request: {
+          requestId: result.requestId, requestedAction: result.requestedAction,
+          requestedAt: result.requestedAt, idempotentReplay: result.idempotentReplay,
+          requiresAuthorizedReview: true,
+        } });
+      }
+      const recovery = await rpc<JsonRecord>('get_sellertray_commercial_recovery_status_internal', { ...subject, p_admin: false });
+      return json({ ok: true, recovery });
     }
 
     if (body.action === 'create_initial_purchase') {
@@ -176,6 +202,8 @@ function safeBillingMessage(error: unknown): string {
     /pre-C2 runtime compatibility state/i,
     /Unsupported installment structure/i,
     /Commercial order reference is already used/i,
+    /^Commercial purchase not found for this Business$/i,
+    /^Recovery request command id already belongs to different facts$/i,
   ];
   return allowed.some((pattern) => pattern.test(raw)) ? raw : 'Unable to update SellerTray billing';
 }

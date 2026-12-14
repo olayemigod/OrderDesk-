@@ -1,6 +1,9 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 select extensions.no_plan();
+-- Rehearse candidate enforcement only inside this rollback transaction.
+create or replace function sellertray_private.management_candidate_enforced()
+returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
 
 -- Fresh pre-C2 Business: the compatibility trial has already ended, but
 -- non-transactional preparation is still required to complete setup.

@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(25);
+select extensions.plan(27);
 
 create temp table sellertray_money_fixture (
   tenant_id uuid not null,
@@ -234,6 +234,20 @@ select extensions.is(
      and c.business_expense_id=((select cash_expense_result->>'expenseId' from sellertray_money_fixture))::uuid),
   1,'Business Expense retry does not duplicate drawer movements'
 );
+
+-- Transaction-local candidate rehearsal. Restore compatibility before the existing tests.
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.throws_ok($q$select public.record_sellertray_business_expense(
+ tenant_id,branch_id,'bank',bank_id,null,'Utilities',200,'DENIED-BANK','Internet subscription',
+ 'money-test:restricted-bank',owner_user_id) from sellertray_money_fixture$q$,'42501',null,
+ 'Bank funding cannot bypass restricted Branch access');
+select extensions.throws_ok($q$select public.record_sellertray_business_expense(
+ tenant_id,branch_id,'cash',null,shift_id,'Utilities',20,'DENIED-CASH','Internet subscription',
+ 'money-test:restricted-cash',owner_user_id) from sellertray_money_fixture$q$,'42501',null,
+ 'Cash funding cannot bypass restricted Branch access');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
 
 update sellertray_money_fixture
 set bank_expense_result=public.record_sellertray_business_expense(

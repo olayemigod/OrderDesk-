@@ -84,6 +84,28 @@ jobs:
             exit 1
           fi
 
+      - name: Provision and verify required Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_version="27.1.12297006"
+          ndk_dir="${ANDROID_HOME:?ANDROID_HOME required}/ndk/$ndk_version"
+          sdkmanager_bin="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          verify_ndk() {
+            test -f "$ndk_dir/source.properties" &&
+              grep -Eq "^Pkg\.Revision[[:space:]]*=[[:space:]]*27\.1\.12297006[[:space:]]*$" "$ndk_dir/source.properties" &&
+              test -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          }
+          if ! verify_ndk; then
+            test -x "$sdkmanager_bin"
+            # This is the disposable GitHub runner's exact NDK directory only.
+            rm -rf -- "$ndk_dir"
+            # One attempt; never suppress sdkmanager failure or loop on quota.
+            "$sdkmanager_bin" "ndk;$ndk_version"
+          fi
+          verify_ndk
+          grep '^Pkg.Revision' "$ndk_dir/source.properties"
+
       - name: Compile Android Kotlin
         run: |
           chmod +x android/gradlew

@@ -26,6 +26,7 @@ import { SellerTrayBrand, SellerTrayMark, NavIcon, ShellIcon } from './merchantS
 import { SellerTraySelect } from './SellerTrayElements';
 import { AVAILABLE_MERCHANT_PORTAL_NAVIGATION, MERCHANT_PORTAL_SECTIONS, type MerchantPortalPage, type MerchantPortalSection } from './portalNavigation';
 import { errorMessage, supabase } from './supabase';
+import { branchAccessLabel, branchRecoveryLabel, useCurrentBranchAccess } from './currentBranchAccess';
 
 type MerchantRole = 'owner' | 'manager' | 'staff';
 type ManagementRole = 'owner' | 'manager';
@@ -114,6 +115,7 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
   const pendingInvitationId = pendingInvitationIdFromBrowser();
   const business = managementBusinesses.find((row) => row.id === businessId) ?? null;
   const branch = branches.find((row) => row.id === branchId) ?? null;
+  const branchAccess = useCurrentBranchAccess(business?.id ?? '',branch?.id ?? '',session?.user.id ?? '');
 
   async function loadBusinesses() {
     setLoading(true); setError(null);
@@ -198,7 +200,7 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
     };
   }, [businessId, loadUnreadCount]);
 
-  async function refresh() { if (businessId) await Promise.all([loadWorkspace(businessId), loadUnreadCount(businessId)]); }
+  async function refresh() { branchAccess.refresh(); if (businessId) await Promise.all([loadWorkspace(businessId), loadUnreadCount(businessId)]); }
   async function signOut() { await supabase.auth.signOut(); }
   function navigate(next: Page) { setPage(next); if (businessId) syncMerchantPageUrl(businessId, next, 'push'); setNavOpen(false); }
   function openBranchPage(next: Page, nextBranchId: string) { setBranchId(nextBranchId); navigate(next); }
@@ -243,7 +245,12 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
       </header>
 
       {error ? <div className="error-banner">{error}<button onClick={() => setError(null)}>Dismiss</button></div> : null}
-      <section className="context-bar" aria-label="Current business context"><Context label="Business code" value={business.merchantCode || '—'} /><Context label="Subscription" value={statusText(business.subscriptionStatus)} /><Context label="Active Branch" value={branch?.name ?? 'No active Branch'} /></section>
+      <section className="context-bar" aria-label="Current business context"><Context label="Business code" value={business.merchantCode || '—'} /><Context label="Branch access" value={branchAccess.loading ? 'Checking access…' : branchAccessLabel(branchAccess.access)} /><Context label="Active Branch" value={branch?.name ?? 'No active Branch'} /></section>
+      {branchAccess.access?.accessMode === 'read_only' ? <section className="context-bar" aria-label="Branch access guidance">
+        <span>{branchAccessLabel(branchAccess.access)}. {branchRecoveryLabel(branchAccess.access)}.</span>
+        {branchAccess.access.recoveryAction === 'review_billing' ? <button className="secondary-button" onClick={() => navigate('sellertray_billing')}>Open Billing</button> : null}
+      </section> : null}
+      {branchAccess.access?.validUntil ? <p className="muted">Current access boundary: {new Date(branchAccess.access.validUntil).toLocaleString()}</p> : null}
       {pendingInvitationId ? <IncomingBusinessInvitations onMembershipChanged={loadBusinesses} /> : null}
       {COMMERCIAL_JOURNEY_PAGES.includes(page) ? <CommercialJourneyNavigation activePage={page} onNavigate={navigate} /> : null}
       {page === 'overview' && <DashboardOverview tenantId={business.id} currency={business.currency} go={navigate} openBranch={openBranchPage} />}
@@ -262,7 +269,7 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
       {page === 'expenses' && <BusinessExpensesManagement tenantId={business.id} currency={business.currency} branches={branches} initialBranchId={branchId} />}
       {page === 'whatsapp' && <WhatsAppManagement tenantId={business.id} role={managementRole} branches={branches} connectionStatusHint={business.whatsappConnectionStatus} />}
       {page === 'reports' && <ReportCenter tenantId={business.id} currency={business.currency} branches={branches} go={navigate} openBranch={openBranchPage} />}
-      {page === 'ai' && <AiInsights tenantId={business.id} />}
+      {page === 'ai' && (branch ? <AiInsights tenantId={business.id} key={JSON.stringify([business.id,branch.id,session?.user.id])} branchId={branch.id} branchName={branch.name} accessRestricted={branchAccess.access?.accessMode === 'read_only'} /> : <p className="muted">Select an available Branch to use Ask SellerTray.</p>)}
       {page === 'purchasing' && <PurchasingManagement tenantId={business.id} currency={business.currency} />}
       {page === 'agreements' && <CommercialAgreementsManagement tenantId={business.id} onContinueToBilling={() => navigate('sellertray_billing')} />}
       {page === 'setup' && <SetupSchedulingManagement key={business.id} tenantId={business.id} />}
@@ -301,4 +308,3 @@ function Status({ title: heading, body, action }: { title: string; body: string;
 function merchantRole(value: unknown): MerchantRole { return value === 'owner' || value === 'manager' || value === 'staff' ? value : 'staff'; }
 function accountInitial(value: string | undefined): string { return value?.trim().charAt(0).toUpperCase() || 'S'; }
 function title(value: string): string { return value ? value[0].toUpperCase() + value.slice(1) : value; }
-function statusText(value: string): string { return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase()); }

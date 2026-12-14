@@ -31,3 +31,13 @@ test('attention drill-down survives focused hash routing', () => {
   assert.match(workspace,/split\('\?'\)\[0\]/);
   assert.match(merchants,/setSelectedId\(merchantFromHash\(\)\)/);
 });
+
+test('commercial dashboard distinguishes gateway, direct, closed and collectible facts', () => {
+ const revenue=read('admin-web/src/RevenueDashboard.tsx');
+ for(const source of [revenue,dashboard]) {
+  assert.match(source,/direct_collections/);
+  assert.match(source,/closed_order_value/);
+  assert.match(source,/collectible/i);
+ }
+ assert.match(revenue,/recognised revenue is not calculated/);
+});

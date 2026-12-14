@@ -4,7 +4,7 @@ description: "Normative extension governing configurable SellerTray installment 
 metadata:
   author: ProcessEdge Solutions Limited
   product: SellerTray
-  version: "0.1.0"
+  version: "0.1.1"
   status: governing-extension
 ---
 
@@ -23,6 +23,14 @@ The core rule is:
 > Installment availability, eligibility and schedule structure are governed commercial configuration. They may be enabled or disabled safely at any time without rewriting accepted agreements, confirmed payments or historical commercial facts.
 
 Commercial flexibility does not permit browser-owned arithmetic, unaudited overrides or destructive history changes. Configuration changes must still preserve one shared commercial, payment, agreement, entitlement and audit authority.
+
+## Owner clarification, 12 December 2026
+
+ProcessEdge Superadmin must be able to create, revise, select, replace or disable installment schedules in Admin Web at any time as company policy changes, without a code change, database migration or client release. Selecting an existing preset alone does not complete this requirement. Use the governed platform administration identity, server-side `admin.installments.manage`, appropriate scope, AAL2 and immutable publication audit. Do not introduce an unrestricted role or grant merchants platform policy control.
+
+The 60:20:20 and 70:30 splits are optional examples. Neither a template name nor a split determines the entitlement lifecycle. Superadmin configures the installment count, allocations, due offsets, qualifying settlement sequence and provisional access duration through versioned templates. Use the contract snapshot for all payment, access, agreement and reporting decisions. A newly published version governs eligible new offers from its effective time. Revalidate unconfirmed offers and supersede affected checkouts. Preserve signed terms, original anniversaries, payment history and earned access unless a governed amendment is explicitly accepted.
+
+Acceptance must include authoring a custom schedule through Admin Web, changing the qualifying installment and duration while retaining the same percentages, and publishing a different split. Prove that new purchases follow each applicable version, earlier signed purchases retain their own terms, and unauthorized users cannot publish changes.
 
 # 1. Installments are configurable policy, not hard-coded product truth
 

@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(12);
+select extensions.plan(30);
 
 create temp table sellertray_branch_customer_payment_fixture (
   tenant_id uuid not null,
@@ -204,5 +204,66 @@ select extensions.is(
   'idempotent replay returns the existing payment after later Branch configuration changes'
 );
 
+-- New remote initiation is distinct from a posted payment or reconciliation.
+update public.sellertray_branch_payment_methods set is_enabled=true
+where tenant_id=(select tenant_id from sellertray_branch_customer_payment_fixture)
+ and payment_method_id=(select assigned_bank_id from sellertray_branch_customer_payment_fixture);
+select extensions.ok((select public.sellertray_whatsapp_order_payment_available_internal(tenant_id,order_id)
+ and not public.sellertray_whatsapp_order_payment_available_internal(gen_random_uuid(),order_id)
+ from sellertray_branch_customer_payment_fixture),'Remote payment access uses the original order Business and Branch');
+select extensions.throws_ok((select format('select public.create_sellertray_order_payment_for_method(%L,%L,%L,%L,null,%L,null)',
+ tenant_id,order_id,card_method_id,'initiated','wa:terminal-test') from sellertray_branch_customer_payment_fixture),
+ '23514','Payment method is not available to remote customers','Canonical remote command cannot select a physical terminal');
+create temp table qa_remote_payment as
+select public.create_sellertray_order_payment_for_method(tenant_id,order_id,assigned_bank_id,'initiated',null,'wa:branch-test',null) id
+from sellertray_branch_customer_payment_fixture;
+select extensions.ok((select public.sellertray_remote_checkout_initialization_allowed_internal(id) from qa_remote_payment),
+ 'Existing enabled remote method passes the shared initiation gate');
+-- Mirror the service-only checkout caller for the entitlement resolver.
+select set_config('request.jwt.claim.role','service_role',true);
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select true$$;
+select extensions.ok((select not public.sellertray_whatsapp_order_payment_available_internal(tenant_id,order_id)
+ from sellertray_branch_customer_payment_fixture),'Uncovered order Branch blocks WhatsApp offers under active Business');
+select extensions.ok((select not public.sellertray_remote_checkout_initialization_allowed_internal(id) from qa_remote_payment),
+ 'Uncovered Branch blocks new WhatsApp gateway initialization');
+select extensions.ok((select not public.sellertray_remote_checkout_initialization_allowed_internal(payment_id)
+ from sellertray_branch_customer_payment_fixture),'Non-WhatsApp checkout rechecks the persisted Branch');
+select extensions.throws_ok((select format('select public.create_sellertray_order_payment_for_method(%L,%L,%L,%L,null,%L,null)',
+ tenant_id,order_id,assigned_bank_id,'initiated','restricted-new') from sellertray_branch_customer_payment_fixture),
+ '42501','Active Branch access required for new payments','Uncovered Branch cannot initiate a new bank payment');
+select extensions.is((select public.create_sellertray_order_payment_for_method(tenant_id,order_id,assigned_bank_id,'initiated',null,'wa:branch-test',null)
+ from sellertray_branch_customer_payment_fixture),(select id from qa_remote_payment),'Exact retry survives loss of Branch coverage');
+select extensions.throws_ok($q$select public.create_sellertray_order_payment(
+ tenant_id,order_id,'cash','pos_cash','initiated',null,'legacy-blocked',null)
+ from sellertray_branch_customer_payment_fixture$q$,'42501','Active Branch access required for new payments',
+ 'Legacy invoice initiation must also check the persisted Branch');
+select extensions.is((select public.create_sellertray_order_payment(p.tenant_id,p.order_id,p.method_type,p.provider,
+ 'initiated',null,p.idempotency_key,null) from public.order_payments p join qa_remote_payment q on q.id=p.id),
+ (select id from qa_remote_payment),'Legacy payment lookup acknowledges the original payment under restriction');
+select extensions.lives_ok($q$select public.mark_sellertray_payment_verified(id,'C2-TXN-1') from qa_remote_payment$q$,
+ 'Verification evidence can arrive after loss of Branch coverage');
+select public.mark_sellertray_payment_verified(id,'C2-TXN-2') from qa_remote_payment;
+select extensions.ok((select p.provider_transaction_id='C2-TXN-1' and p.last_verified_at is not null
+ and p.status='initiated' and not public.sellertray_remote_checkout_initialization_allowed_internal(p.id)
+ from public.order_payments p join qa_remote_payment q on p.id=q.id),
+ 'Reverification preserves first evidence and cannot confirm payment or reopen checkout');
+select extensions.lives_ok($q$select public.apply_sellertray_payment_exception(id,'duplicate_payment','event-test','Existing evidence')
+ from qa_remote_payment$q$,'Existing payment exception remains recordable without new selling');
+select extensions.ok((select exception_state='duplicate_payment' and exception_provider_ref='event-test'
+ from public.order_payments p join qa_remote_payment q using(id)),'Provider event reference remains on the same payment');
+create or replace function sellertray_private.management_candidate_enforced()
+ returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
+update public.tenant_subscriptions s set status='suspended'
+from sellertray_branch_customer_payment_fixture f where s.tenant_id=f.tenant_id;
+select extensions.ok((select not public.sellertray_whatsapp_order_payment_available_internal(tenant_id,order_id)
+ from sellertray_branch_customer_payment_fixture),'Restricted Business cannot offer new remote payment instructions');
+select extensions.throws_ok((select format('select public.create_sellertray_order_payment_for_method(%L,%L,%L,%L,null,%L,null)',
+ tenant_id,order_id,assigned_bank_id,'initiated','wa:restricted-new') from sellertray_branch_customer_payment_fixture),
+ '42501','WhatsApp order Branch payment access is restricted','Canonical remote payment creation blocks restricted Branch');
+select extensions.ok((select not public.sellertray_remote_checkout_initialization_allowed_internal(id) from qa_remote_payment),
+ 'Gateway initialization independently rejects restricted remote payment');
+select extensions.is((select public.create_sellertray_order_payment_for_method(tenant_id,order_id,assigned_bank_id,'initiated',null,'wa:branch-test',null)
+ from sellertray_branch_customer_payment_fixture),(select id from qa_remote_payment),'Exact payment retry preserves existing identity after restriction');
 select * from extensions.finish();
 rollback;

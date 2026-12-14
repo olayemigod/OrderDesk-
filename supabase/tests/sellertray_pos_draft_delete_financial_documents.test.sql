@@ -2,7 +2,7 @@
 -- document table and never bypass permission, stock, or immutable-audit guards.
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(14);
+select extensions.plan(22);
 
 select extensions.has_table('public','order_financial_documents','Invoice and receipt history table exists');
 select extensions.ok(
@@ -94,6 +94,67 @@ select extensions.ok(
           and order_id<>protected_order_id from sellertray_draft_delete_fixture),
   'Two independent POS drafts are created through the governed POS command'
 );
+
+-- Exercise recovery separately from the original active-subscription test.
+create function pg_temp.draft_recovery() returns jsonb language plpgsql as $proof$
+declare
+ f sellertray_draft_delete_fixture%rowtype;
+ outcome jsonb:='{}';
+begin
+ select * into strict f from sellertray_draft_delete_fixture;
+ begin
+   insert into public.order_financial_documents(tenant_id,order_id,document_type,document_reference,currency,amount,status)
+     values(f.tenant_id,f.protected_order_id,'invoice','TEST-'||substr(f.protected_order_id::text,1,8),'NGN',1000,'issued');
+   update public.tenant_subscriptions set status='suspended' where tenant_id=f.tenant_id;
+   begin
+     perform public.delete_sellertray_pos_draft(f.tenant_id,f.order_id,f.actor_id,'Suspended','blocked-0001');
+   exception when insufficient_privilege then outcome:=outcome||'{"suspended":true}'::jsonb;
+   end;
+   update public.tenant_subscriptions set status='grace',grace_ends_at=now()-interval '1 day' where tenant_id=f.tenant_id;
+   begin
+     perform public.delete_sellertray_pos_draft(f.tenant_id,f.order_id,f.actor_id,'Too late','blocked-0002');
+   exception when insufficient_privilege then outcome:=outcome||'{"late":true}'::jsonb;
+   end;
+   update public.tenant_subscriptions set grace_ends_at=now() where tenant_id=f.tenant_id;
+   begin
+     perform public.delete_sellertray_pos_draft(f.tenant_id,f.protected_order_id,f.actor_id,'Invoice','blocked-0003');
+   exception when check_violation then outcome:=outcome||jsonb_build_object('invoice',sqlerrm like '%financial documents%');
+   end;
+   begin
+     update public.orders set deleted_at=now(),deleted_by_user_id=f.actor_id,deletion_reason='Direct',
+       deletion_command_hash=md5('test') where id=f.order_id;
+   exception when insufficient_privilege then outcome:=outcome||'{"direct":true}'::jsonb;
+   end;
+   outcome:=outcome||jsonb_build_object('first',public.delete_sellertray_pos_draft(
+      f.tenant_id,f.order_id,f.actor_id,'Unposted draft','expired-0001'));
+   outcome:=outcome||jsonb_build_object('retry',public.delete_sellertray_pos_draft(
+      f.tenant_id,f.order_id,f.actor_id,'Unposted draft','expired-0001'));
+   begin
+     perform public.delete_sellertray_pos_draft(f.tenant_id,f.order_id,gen_random_uuid(),'Unposted draft','expired-0001');
+   exception when insufficient_privilege then outcome:=outcome||'{"foreign":true}'::jsonb;
+   end;
+   begin
+     perform public.delete_sellertray_pos_draft(f.tenant_id,f.order_id,f.actor_id,'Changed','expired-0001');
+   exception when check_violation then outcome:=outcome||'{"conflict":true}'::jsonb;
+   end;
+   outcome:=outcome||jsonb_build_object('consumed',not exists(select from sellertray_private.draft_deletion_proof
+     where tenant_id=f.tenant_id) and not exists(select from public.inventory_movements where tenant_id=f.tenant_id
+       and reference_type='order' and reference_id=f.order_id::text));
+   raise exception 'Restore drafts' using errcode='ZX904';
+ exception when sqlstate 'ZX904' then return outcome;
+ end;
+end;
+$proof$;
+create temp table draft_result as select pg_temp.draft_recovery() proof;
+select extensions.ok(proof @> '{"suspended":true}', 'Suspension prevents cancellation') from draft_result;
+select extensions.ok(proof @> '{"late":true}', 'A post-expiry draft cannot use recovery') from draft_result;
+select extensions.ok(proof @> '{"invoice":true}', 'Financial documents prevent cancellation after expiry') from draft_result;
+select extensions.ok(proof @> '{"direct":true}', 'Direct tombstone updates are denied') from draft_result;
+select extensions.ok(proof @> '{"first":{"deleted":true,"idempotentReplay":false},"retry":{"idempotentReplay":true}}',
+ 'Historical draft cancellation is idempotent') from draft_result;
+select extensions.ok(proof @> '{"foreign":true}', 'A retry requires current management rights') from draft_result;
+select extensions.ok(proof @> '{"conflict":true}', 'A retry cannot change the audit reason') from draft_result;
+select extensions.ok(proof @> '{"consumed":true}', 'No residual authorization or stock movement') from draft_result;
 
 update sellertray_draft_delete_fixture f
 set deleted=public.delete_sellertray_pos_draft(

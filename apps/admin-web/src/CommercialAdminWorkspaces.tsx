@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Session } from '@supabase/supabase-js';
+import AdminBranchAccess from './AdminBranchAccess';
 import {
   invokeCommercialAdmin,
   invokeCommercialPriceLifecycle,
@@ -306,6 +307,7 @@ export function BranchReadinessAdministration({ session, tenantId }: { session: 
   const { state, loading, error, reload } = useOverviewWorkspace(session, tenantId);
   const readyCount = state?.branchSetup.filter((row) => row.ready).length ?? 0;
   return <WorkspaceState loading={loading} error={error} onReload={reload}>
+    {tenantId ? <AdminBranchAccess key={JSON.stringify([tenantId,session.user.id])} session={session} tenantId={tenantId} /> : null}
     {state ? <>
       <section className="workspace-panel">
         <PanelHeading title="Branch readiness" description="Readiness is an immutable fact tied to the exact commercial order + Branch + Branch setup obligation." />

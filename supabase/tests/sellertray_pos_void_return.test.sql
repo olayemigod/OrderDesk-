@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(28);
+select extensions.plan(31);
 
 create temp table sellertray_pos_return_fixture (
   tenant_id uuid not null,
@@ -119,6 +119,23 @@ select extensions.ok(
   'POS void and return commands remain server-only'
 );
 
+savepoint invoice_protection;
+insert into public.order_financial_documents(tenant_id,order_id,document_type,document_reference,currency,amount,status)
+ select tenant_id,void_order_id,'invoice','VOID-'||substr(void_order_id::text,1,8),'NGN',1000,'issued' from sellertray_pos_return_fixture;
+do $test$
+begin
+ begin
+   perform public.void_sellertray_pos_draft(tenant_id,void_order_id,actor_user_id,'Invoice exists') from sellertray_pos_return_fixture;
+   raise exception 'Voided a documented draft';
+ exception when check_violation then
+   if sqlerrm<>'Only an unposted unpaid draft can be voided' then raise; end if;
+ end;
+end;
+$test$;
+rollback to invoice_protection;
+select extensions.ok((select status='draft' from public.orders where id=(select void_order_id from sellertray_pos_return_fixture)),
+ 'Invoice protection rehearsal leaves the draft intact');
+
 update sellertray_pos_return_fixture
 set void_result=public.void_sellertray_pos_draft(
   tenant_id,void_order_id,actor_user_id,'Customer changed their mind before payment'
@@ -143,6 +160,10 @@ select extensions.is(
   0,'voiding a draft creates no stock effect'
 );
 
+select extensions.throws_ok($q$select public.void_sellertray_pos_draft(tenant_id,void_order_id,gen_random_uuid(),'Retry') from sellertray_pos_return_fixture$q$,
+ '42501',null,'A void retry requires current Branch access');
+select extensions.ok((select status_reason='Customer changed their mind before payment' from public.orders
+ where id=(select void_order_id from sellertray_pos_return_fixture)), 'Denied retry preserves the original void reason');
 update sellertray_pos_return_fixture
 set void_replay=public.void_sellertray_pos_draft(
   tenant_id,void_order_id,actor_user_id,'Repeated void request'

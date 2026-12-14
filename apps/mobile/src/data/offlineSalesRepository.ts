@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { assertCachedOperationalAccess } from './operationalAccessCache';
+import { isLikelyConnectivityError } from './connectivityError';
+export { isLikelyConnectivityError } from './connectivityError';
 
 import type { CommerceProduct, PosPaymentMethod, PosPaymentMethodType } from './commerceRepository';
 import { PosDraftRequestError } from './commerceRepository';
@@ -133,10 +135,14 @@ export async function queueOfflinePosSale(input: {
   bankPayment?: OfflineBankPaymentEvidence | null;
   paymentPlan?: OfflinePaymentPlan | null;
 }): Promise<OfflinePosSale> {
+  return withOutbox(async () => {
   const rows = await readOutbox();
   const existing = rows.find((row) => row.clientReference === input.clientReference);
-  if (existing) return existing;
-  await assertCachedOperationalAccess(input.tenantId, input.actorUserId);
+  if (existing) {
+    if (existing.actorUserId !== input.actorUserId || existing.tenantId !== input.tenantId || existing.branchId !== input.branchId) throw new Error('Offline sale reference belongs to a different access scope.');
+    return existing;
+  }
+  await assertCachedOperationalAccess(input.tenantId, input.branchId, input.actorUserId);
   if (rows.filter((row) => row.status !== 'synced').length >= MAX_OPEN_INTENTS) {
     throw new Error('Sync older offline sales before recording another one.');
   }
@@ -217,6 +223,7 @@ export async function queueOfflinePosSale(input: {
   await writeOutbox(pruneSynced([next, ...rows]));
   if (shouldReserveCachedStock(next)) await reserveCachedStock(next);
   return next;
+  });
 }
 
 export async function loadOfflinePosSales(actorUserId?: string | null): Promise<OfflinePosSale[]> {
@@ -224,58 +231,93 @@ export async function loadOfflinePosSales(actorUserId?: string | null): Promise<
   return actorUserId ? rows.filter((row) => row.actorUserId === actorUserId) : rows;
 }
 
+// Serialize local storage transactions, not network calls.
+const activeReplay = new Set<string>();
+let outboxTail: Promise<void> = Promise.resolve();
+function withOutbox<T>(operation: () => Promise<T>): Promise<T> {
+  const result = outboxTail.then(operation);
+  outboxTail = result.then(() => undefined, () => undefined);
+  return result;
+}
+
 export async function syncOfflinePosSales(actorUserId: string, executor: OfflineSaleExecutor): Promise<OfflineSyncSummary> {
-  let rows = pruneSynced(await readOutbox());
-  const candidates = rows.filter((row) => row.actorUserId === actorUserId && (row.status === 'pending' || row.status === 'failed'));
-  let synced = 0;
-
-  for (const candidate of candidates) {
-    const startedAt = new Date().toISOString();
-    rows = replaceIntent(rows, candidate.clientReference, { ...candidate, status: 'syncing', attempts: candidate.attempts + 1, lastAttemptAt: startedAt, updatedAt: startedAt, lastError: null });
-    await writeOutbox(rows);
-    try {
-      const orderId = await executor(candidate);
-      const completedAt = new Date().toISOString();
-      rows = replaceIntent(rows, candidate.clientReference, { ...candidate, status: 'synced', attempts: candidate.attempts + 1, lastAttemptAt: startedAt, updatedAt: completedAt, lastError: null, orderId });
-      synced += 1;
-    } catch (error) {
-      const failedAt = new Date().toISOString();
-      const classified = classifySyncFailure(error);
-      rows = replaceIntent(rows, candidate.clientReference, { ...candidate, status: classified.status, attempts: candidate.attempts + 1, lastAttemptAt: startedAt, updatedAt: failedAt, lastError: classified.message, orderId: candidate.orderId });
-      await writeOutbox(rows);
-      if (classified.status === 'pending') break;
-      continue;
+  if (activeReplay.has(actorUserId)) return summarizeOfflineSync(await loadOfflinePosSales(actorUserId), 0, 0);
+  activeReplay.add(actorUserId);
+  try {
+    // A persisted syncing row without a live replay is an interrupted attempt.
+    const candidates = await withOutbox(async () => {
+      const rows = pruneSynced(await readOutbox());
+      return rows.filter(row => row.actorUserId === actorUserId &&
+        (row.status === 'pending' || row.status === 'failed' || row.status === 'syncing'));
+    });
+    let attempted = 0;
+    let synced = 0;
+    for (const candidate of candidates) {
+      const started = await withOutbox(async () => {
+        const rows = await readOutbox();
+        const current = rows.find(row => row.clientReference === candidate.clientReference && row.actorUserId === actorUserId);
+        if (!current || !['pending', 'failed', 'syncing'].includes(current.status)) return null;
+        const now = new Date().toISOString();
+        const next: OfflinePosSale = {...current, status:'syncing', attempts:current.attempts+1, lastAttemptAt:now, updatedAt:now, lastError:null};
+        await writeOutbox(replaceIntent(rows,current.clientReference,next));
+        return next;
+      });
+      if (!started) continue;
+      attempted += 1;
+      let outcome: Partial<OfflinePosSale>;
+      try {
+        const orderId = await executor(started);
+        outcome = {status:'synced',orderId,lastError:null};
+      } catch (error) {
+        const classified = classifySyncFailure(error);
+        outcome = {status:classified.status,lastError:classified.message};
+      }
+      await withOutbox(async () => {
+        const rows = await readOutbox();
+        const current = rows.find(row => row.clientReference === started.clientReference && row.actorUserId === actorUserId);
+        if (!current || current.status !== 'syncing' || current.attempts !== started.attempts) throw new Error('Offline replay state changed unexpectedly.');
+        await writeOutbox(replaceIntent(rows,current.clientReference,{...current,...outcome,updatedAt:new Date().toISOString()}));
+      });
+      if (outcome.status === 'synced') synced += 1;
+      if (outcome.status === 'pending') break;
     }
-    await writeOutbox(rows);
+    return summarizeOfflineSync(await loadOfflinePosSales(actorUserId), attempted, synced);
+  } finally {
+    activeReplay.delete(actorUserId);
   }
+}
 
-  rows = pruneSynced(rows);
-  await writeOutbox(rows);
-  const mine = rows.filter((row) => row.actorUserId === actorUserId);
+function summarizeOfflineSync(mine: OfflinePosSale[], attempted: number, synced: number): OfflineSyncSummary {
   return {
-    attempted: candidates.length,
-    synced,
-    pending: mine.filter((row) => row.status === 'pending' || row.status === 'syncing').length,
-    needsReview: mine.filter((row) => row.status === 'needs_review').length,
-    failed: mine.filter((row) => row.status === 'failed').length,
+    attempted, synced,
+    pending: mine.filter(row => row.status === 'pending' || row.status === 'syncing').length,
+    needsReview: mine.filter(row => row.status === 'needs_review').length,
+    failed: mine.filter(row => row.status === 'failed').length,
   };
 }
 
 export async function retryOfflinePosSale(clientReference: string, actorUserId: string): Promise<void> {
-  const rows = await readOutbox();
-  const row = rows.find((item) => item.clientReference === clientReference && item.actorUserId === actorUserId);
-  if (!row || row.status === 'synced' || row.status === 'needs_review') return;
-  const now = new Date().toISOString();
-  await writeOutbox(replaceIntent(rows, clientReference, { ...row, status: 'pending', updatedAt: now, lastError: null }));
+  await withOutbox(async () => {
+    const rows = await readOutbox();
+    const row = rows.find(item => item.clientReference === clientReference && item.actorUserId === actorUserId);
+    if (!row || row.status === 'synced' || row.status === 'needs_review' || row.status === 'syncing') return;
+    await writeOutbox(replaceIntent(rows,clientReference,{...row,status:'pending',updatedAt:new Date().toISOString(),lastError:null}));
+  });
 }
 
 export async function discardOfflinePosSale(clientReference: string, actorUserId: string): Promise<void> {
-  const rows = await readOutbox();
-  const row = rows.find((item) => item.clientReference === clientReference && item.actorUserId === actorUserId);
-  if (row && row.completionIntent !== 'draft') {
-    throw new Error('An offline sale with payment intent cannot be discarded. Sync or review it instead.');
-  }
-  await writeOutbox(rows.filter((item) => item.clientReference !== clientReference || item.actorUserId !== actorUserId));
+  await withOutbox(async () => {
+    const rows = await readOutbox();
+    const row = rows.find(item => item.clientReference === clientReference && item.actorUserId === actorUserId);
+    if (!row) return;
+    if (row.completionIntent !== 'draft') {
+      throw new Error('An offline sale with payment intent cannot be discarded. Sync or review it instead.');
+    }
+    if (row.status === 'syncing' || row.attempts > 0 || row.status === 'synced') {
+      throw new Error('An attempted offline sale cannot be discarded locally. Sync or review it instead.');
+    }
+    await writeOutbox(rows.filter(item => item.clientReference !== clientReference || item.actorUserId !== actorUserId));
+  });
 }
 
 export async function saveCommerceProductCache(tenantId: string, rows: CommerceProduct[]): Promise<void> { await writeCache(`${CATALOG_KEY_PREFIX}${tenantId}`, rows); }
@@ -290,14 +332,6 @@ export async function saveCustomerCache(tenantId: string, rows: MerchantCustomer
 export async function loadCustomerCache(tenantId: string): Promise<OfflineCache<MerchantCustomer[]> | null> { return readCache(`${CUSTOMER_KEY_PREFIX}${tenantId}`); }
 export async function saveTaxContextCache(tenantId: string, context: SellerTrayTaxContext): Promise<void> { await writeCache(`${TAX_KEY_PREFIX}${tenantId}`, context); }
 export async function loadTaxContextCache(tenantId: string): Promise<OfflineCache<SellerTrayTaxContext> | null> { return readCache(`${TAX_KEY_PREFIX}${tenantId}`); }
-
-export function isLikelyConnectivityError(error: unknown): boolean {
-  if (error instanceof PosDraftRequestError) return error.kind === 'network';
-  if (error instanceof TypeError) return true;
-  const message = error instanceof Error ? error.message : error && typeof error === 'object' && 'message' in error && typeof (error as { message?: unknown }).message === 'string' ? String((error as { message: string }).message) : String(error ?? '');
-  if (/network request failed|failed to fetch|fetch failed|networkerror|unknownhost|unable to resolve host|connection.*failed|failed to send a request to the edge function/i.test(message)) return true;
-  return false;
-}
 
 function shouldReserveCachedStock(sale: OfflinePosSale): boolean {
   if (sale.completionIntent === 'cash') return true;
@@ -335,7 +369,7 @@ function classifySyncFailure(error: unknown): { status: 'pending' | 'needs_revie
     return { status: 'failed', message: error.message || 'SellerTray could not sync this offline sale.' };
   }
   if (isLikelyConnectivityError(error)) return { status: 'pending', message: 'Waiting for a connection.' };
-  const message = error instanceof Error && error.message ? error.message : 'SellerTray could not sync this offline sale.';
+  const message = error instanceof Error && error.message ? error.message : error && typeof error === 'object' && 'message' in error && typeof error.message === 'string' ? error.message : 'SellerTray could not sync this offline sale.';
   if (/permission|access|stock|price|unit|uom|branch|shift|register|read-only|customer|override|tax|bank|card|terminal|payment|evidence|reference|verification/i.test(message)) return { status: 'needs_review', message };
   return { status: 'failed', message };
 }
