@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(41);
+select extensions.plan(47);
 
 create temp table sellertray_pos_cash_fixture (
   tenant_id uuid not null,
@@ -372,11 +372,16 @@ select extensions.ok(
 -- finalizer. First commit a normal checkout, then restrict candidate access.
 alter table sellertray_pos_cash_fixture add column allocation_order_id uuid,
  add column allocation_command_id uuid, add column allocation_result jsonb,
- add column allocation_replay jsonb;
+ add column allocation_replay jsonb,
+ add column allocation_client_reference uuid, add column allocation_lines jsonb;
 update sellertray_pos_cash_fixture set allocation_command_id=gen_random_uuid(),
- allocation_order_id=public.create_sellertray_pos_order_atomic(
- tenant_id,branch_id,null,null,'Allocation replay fixture',
- jsonb_build_array(jsonb_build_object('catalog_item_id',product_id,'uom_id',pack_uom_id,'quantity',1)));
+ allocation_client_reference=gen_random_uuid(),
+ allocation_lines=jsonb_build_array(jsonb_build_object(
+ 'catalog_item_id',product_id,'uom_id',pack_uom_id,'quantity',1,
+ 'expected_selling_price',1050,'expected_conversion_factor',12));
+update sellertray_pos_cash_fixture set allocation_order_id=public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Allocation replay fixture',
+ allocation_lines,allocation_client_reference);
 select public.set_sellertray_pos_operator_snapshot(tenant_id,allocation_order_id,actor_user_id)
  from sellertray_pos_cash_fixture;
 update sellertray_pos_cash_fixture set allocation_result=public.checkout_sellertray_pos_sale(
@@ -417,6 +422,40 @@ select extensions.throws_ok($q$select public.checkout_sellertray_pos_sale(
  false,actor_user_id,gen_random_uuid()) from sellertray_pos_cash_fixture$q$,
  '42501','Active Branch access required for this operation',
  'A new allocation checkout still fails when candidate access is restricted');
+
+-- Reuse the actual committed draft fingerprint while the candidate Branch
+-- has no operational entitlement and its remaining stock is now zero.
+select extensions.is((select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Allocation replay fixture',
+ allocation_lines,allocation_client_reference) from sellertray_pos_cash_fixture),
+ (select allocation_order_id from sellertray_pos_cash_fixture),
+ 'Restricted draft reference retry returns the previously committed order');
+select extensions.throws_ok($q$select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Changed sale note',
+ allocation_lines,allocation_client_reference) from sellertray_pos_cash_fixture$q$,
+ '23505','Sale reference was reused with different details',
+ 'Changed draft fingerprint is rejected rather than rewritten');
+select extensions.throws_ok($q$select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,gen_random_uuid(),null,null,null,'Allocation replay fixture',
+ allocation_lines,allocation_client_reference) from sellertray_pos_cash_fixture$q$,
+ '42501','Current original cashier access required for saved sale acknowledgement',
+ 'An unrelated actor cannot recover a committed draft reference');
+select extensions.throws_ok($q$select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Allocation replay fixture',
+ allocation_lines,gen_random_uuid()) from sellertray_pos_cash_fixture$q$,
+ '42501','Active Branch access required for this operation',
+ 'A new draft reference still requires operational entitlement');
+select extensions.is((select count(*)::integer from public.sellertray_pos_draft_requests r
+ join sellertray_pos_cash_fixture f on r.tenant_id=f.tenant_id
+ where r.client_reference=f.allocation_client_reference and r.order_id=f.allocation_order_id),
+ 1,'Historical retry retains exactly one original registry entry');
+update public.tenant_subscriptions set status='suspended'
+ where tenant_id=(select tenant_id from sellertray_pos_cash_fixture);
+select extensions.throws_ok($q$select public.create_sellertray_pos_order_idempotent(
+ tenant_id,branch_id,actor_user_id,null,null,null,'Allocation replay fixture',
+ allocation_lines,allocation_client_reference) from sellertray_pos_cash_fixture$q$,
+ '42501','Current original cashier access required for saved sale acknowledgement',
+ 'Suspended Business cannot use historical draft acknowledgement');
 
 select * from extensions.finish();
 rollback;
