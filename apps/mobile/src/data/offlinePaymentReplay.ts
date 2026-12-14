@@ -23,7 +23,7 @@ export function offlinePaymentReplayConflict(
   // Match each captured allocation once, including repeated methods and amounts.
   const remaining = [...result.payments];
   let confirmed = 0;
-  for (const allocation of allocations) {
+  for (const allocation of [...allocations].sort((a, b) => Number(b.confirmNow) - Number(a.confirmNow))) {
     const index = remaining.findIndex(payment =>
       payment.paymentMethodId === allocation.paymentMethodId &&
       payment.methodType === allocation.methodSnapshot.methodType &&
