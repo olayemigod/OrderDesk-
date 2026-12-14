@@ -11,6 +11,7 @@ import {
   type OfflinePosSale,
 } from '../data/offlineSalesRepository';
 import { checkoutPosPaymentAllocations } from '../data/posPaymentRepository';
+import { offlinePaymentReplayConflict } from '../data/offlinePaymentReplay';
 import { loadSellerTrayTaxQuote } from '../data/taxRepository';
 import { supabase } from '../lib/supabase';
 import { assertOfflineActor } from '../data/operationalAccessCache';
@@ -142,17 +143,11 @@ export function useOfflineSalesSync() {
           offlineCapturedAt: evidence.capturedAt,
         }],
       });
-      const bankPayment = result.payments.find((payment) => payment.paymentMethodId === evidence.paymentMethodId);
-      if (
-        result.status !== 'awaiting_payment_confirmation'
-        || result.paymentStatus !== 'verification_required'
-        || !bankPayment
-        || bankPayment.methodType !== 'bank_transfer'
-        || bankPayment.status !== 'pending_verification'
-        || result.inventoryMovementCount !== 0
-      ) {
-        throw new PosDraftRequestError('Offline Bank payment did not enter governed verification. Review this queued sale.', 'conflict', 409);
-      }
+      const conflict = offlinePaymentReplayConflict(orderId, sale.total, false, [{
+        paymentMethodId: evidence.paymentMethodId, amount: sale.total, confirmNow: false,
+        methodSnapshot: evidence.methodSnapshot,
+      }], result);
+      if (conflict) throw new PosDraftRequestError(conflict, 'conflict', 409);
     } else if (sale.completionIntent === 'payment') {
       const plan = sale.paymentPlan;
       if (!plan) {
@@ -174,56 +169,8 @@ export function useOfflineSalesSync() {
         })),
       });
 
-      const allocated = roundMoney(plan.allocations.reduce((sum, allocation) => sum + allocation.amount, 0));
-      const confirmedAllocated = roundMoney(plan.allocations.reduce(
-        (sum, allocation) => sum + (allocation.confirmNow ? allocation.amount : 0),
-        0,
-      ));
-      const isPartial = allocated > PAYMENT_EPSILON && allocated < sale.total - PAYMENT_EPSILON;
-      const shouldFinalize = plan.payLater
-        || (isPartial && confirmedAllocated > PAYMENT_EPSILON)
-        || (allocated >= sale.total - PAYMENT_EPSILON && confirmedAllocated >= sale.total - PAYMENT_EPSILON);
-      const expectedAmountPaid = roundMoney(Math.min(confirmedAllocated, sale.total));
-      const expectedOutstanding = roundMoney(Math.max(sale.total - expectedAmountPaid, 0));
-
-      if (Math.abs(result.amountPaid - expectedAmountPaid) > PAYMENT_EPSILON) {
-        throw new PosDraftRequestError('Offline payment replay changed the confirmed amount paid. Review this queued sale.', 'conflict', 409);
-      }
-      if (Math.abs(result.outstandingAmount - expectedOutstanding) > PAYMENT_EPSILON) {
-        throw new PosDraftRequestError('Offline payment replay changed the outstanding customer balance. Review this queued sale.', 'conflict', 409);
-      }
-      const paymentIds = result.payments.map((payment) => payment.paymentId);
-      if (new Set(paymentIds).size !== paymentIds.length) {
-        throw new PosDraftRequestError('Offline payment replay returned duplicate payment allocations. Review this queued sale.', 'conflict', 409);
-      }
-      if (result.idempotentReplay && result.payments.length !== plan.allocations.length) {
-        throw new PosDraftRequestError('Offline payment replay duplicated or lost a governed payment allocation. Review this queued sale.', 'conflict', 409);
-      }
-
-      if (shouldFinalize) {
-        if (result.status !== 'completed' || result.inventoryMovementCount < 1) {
-          throw new PosDraftRequestError('Offline payment replay did not follow the governed POS completion policy. Review this queued sale.', 'conflict', 409);
-        }
-      } else if (result.status !== 'awaiting_payment_confirmation' || result.inventoryMovementCount !== 0) {
-        throw new PosDraftRequestError('Offline payment replay finalized before the governed payment policy allowed it. Review this queued sale.', 'conflict', 409);
-      }
-
-      if (plan.payLater && result.paymentTerms !== 'pay_later') {
-        throw new PosDraftRequestError('Offline Pay later terms changed during replay. Review this queued sale.', 'conflict', 409);
-      }
-      if (isPartial && result.paymentTerms !== 'partial') {
-        throw new PosDraftRequestError('Offline Partial payment terms changed during replay. Review this queued sale.', 'conflict', 409);
-      }
-
-      for (const allocation of plan.allocations) {
-        const payment = result.payments.find((entry) => entry.paymentMethodId === allocation.paymentMethodId);
-        if (!payment || payment.methodType !== allocation.methodSnapshot.methodType) {
-          throw new PosDraftRequestError('Offline payment method changed during replay. Review this queued sale.', 'conflict', 409);
-        }
-        if (!allocation.confirmNow && payment.status !== 'pending_verification') {
-          throw new PosDraftRequestError('Offline non-cash payment did not enter governed verification. Review this queued sale.', 'conflict', 409);
-        }
-      }
+      const conflict = offlinePaymentReplayConflict(orderId, sale.total, plan.payLater, plan.allocations, result);
+      if (conflict) throw new PosDraftRequestError(conflict, 'conflict', 409);
     }
     return orderId;
   }, []);
@@ -321,6 +268,3 @@ export function useOfflineSalesSync() {
   return { actorUserId, sales, syncing, lastSyncAt, connectionState, backendReachable, openCount, refresh, syncNow, discard, probeReachability };
 }
 
-function roundMoney(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
