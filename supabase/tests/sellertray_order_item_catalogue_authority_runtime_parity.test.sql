@@ -88,7 +88,7 @@ select extensions.ok(
   'one-off approval authorizes the owning order id'
 );
 select extensions.ok(
-  position('v_rolenotin(''owner'',''manager'')' in replace(pg_get_functiondef('public.sellertray_keep_order_item_one_off(uuid,uuid,numeric,text)'::regprocedure),' ',''))>0,
+  position($check$coalesce(v_role,'')notin('owner','manager')$check$ in replace(pg_get_functiondef('public.sellertray_keep_order_item_one_off(uuid,uuid,numeric,text)'::regprocedure),' ',''))>0,
   'one-off price approval preserves the existing Owner or Manager restriction'
 );
 select extensions.ok(
@@ -130,11 +130,13 @@ select extensions.ok(
 );
 
 select extensions.ok(
-  position('commercial_action_ledger' in pg_get_functiondef('public.sellertray_add_catalogue_order_item(uuid,uuid,uuid,numeric)'::regprocedure))>0
-  and position('commercial_action_ledger' in pg_get_functiondef('public.sellertray_match_order_item_to_catalogue(uuid,uuid,uuid,boolean)'::regprocedure))>0
-  and position('commercial_action_ledger' in pg_get_functiondef('public.sellertray_keep_order_item_one_off(uuid,uuid,numeric,text)'::regprocedure))>0
-  and position('commercial_action_ledger' in pg_get_functiondef('public.sellertray_create_catalogue_from_order_item(uuid,uuid,text,numeric,text,text,boolean)'::regprocedure))>0,
-  'all catalogue-review mutations retain commercial audit history'
+  exists(select 1 from pg_trigger where tgrelid='public.order_items'::regclass
+    and tgfoid='public.audit_sellertray_order_item_commercial_change()'::regprocedure
+    and tgenabled in ('O','A') and (tgtype::int & 29)=29)
+  and position('catalogue_item_added_to_order' in pg_get_functiondef('public.audit_sellertray_order_item_commercial_change()'::regprocedure))>0
+  and position('catalogue_alias_learned' in pg_get_functiondef('public.sellertray_match_order_item_to_catalogue(uuid,uuid,uuid,boolean)'::regprocedure))>0
+  and position('catalogue_item_created_from_order' in pg_get_functiondef('public.sellertray_create_catalogue_from_order_item(uuid,uuid,text,numeric,text,text,boolean)'::regprocedure))>0,
+  'Shared item trigger covers insert/update/delete and independent alias and creation evidence'
 );
 
 select * from extensions.finish();
