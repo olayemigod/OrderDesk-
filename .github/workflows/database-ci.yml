@@ -117,7 +117,15 @@ jobs:
           supabase start --debug
           -x gotrue,realtime,storage-api,imgproxy,kong,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
 
+      - name: Qualify the frozen Method B candidate in disposable CI
+        if: github.ref == 'refs/heads/fix/oa5-c2-audit-v3-20261216'
+        run: |
+          python3 scripts/qa/c2-method-b-ledger.py
+          supabase db reset --local --no-seed
+          python3 scripts/qa/c2-method-b-ledger.py --readback
+
       - name: Replay all migrations
+        if: github.ref != 'refs/heads/fix/oa5-c2-audit-v3-20261216'
         run: supabase db reset
 
       - name: Run SellerTray database tests

@@ -192,7 +192,7 @@ select extensions.ok(
 );
 
 -- Test actual transitions, including a repeated transition after a reversal.
-do $
+do $fixture$
 declare
   item public.order_items%rowtype;
   product uuid := gen_random_uuid();
@@ -213,7 +213,7 @@ begin
     update public.order_items set unit_price=25,match_source='merchant_match' where id=item.id;
     update public.order_items set catalog_item_id=null,match_source='one_off',unit_price=20 where id=item.id;
   end loop;
-end $;
+end $fixture$;
 create temp view audit_transitions as select * from public.commercial_action_ledger
  where target_order_id=current_setting('test.audit_order')::uuid and metadata->>'event_kind'='item_transition';
 select extensions.is((select count(*) from audit_transitions),4::bigint,'No-op updates add no transition');
