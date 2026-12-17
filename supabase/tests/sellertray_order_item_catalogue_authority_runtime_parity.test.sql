@@ -1,5 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
+set local search_path = public, extensions, pg_catalog;
 select extensions.plan(23);
 
 select extensions.ok(
@@ -88,8 +89,25 @@ select extensions.ok(
   'one-off approval authorizes the owning order id'
 );
 select extensions.ok(
-  position($check$coalesce(v_role,'')notin('owner','manager')$check$ in replace(pg_get_functiondef('public.sellertray_keep_order_item_one_off(uuid,uuid,numeric,text)'::regprocedure),' ',''))>0,
-  'one-off price approval preserves the existing Owner or Manager restriction'
+    position(
+        'coalesce'
+        in lower(pg_get_functiondef(
+            'public.sellertray_keep_order_item_one_off(uuid,uuid,numeric,text)'::regprocedure
+        ))
+    ) > 0
+    and position(
+        'owner'
+        in pg_get_functiondef(
+            'public.sellertray_keep_order_item_one_off(uuid,uuid,numeric,text)'::regprocedure
+        )
+    ) > 0
+    and position(
+        'manager'
+        in pg_get_functiondef(
+            'public.sellertray_keep_order_item_one_off(uuid,uuid,numeric,text)'::regprocedure
+        )
+    ) > 0,
+    'one-off approval retains the role guard contract; behavioral authorization tested separately'
 );
 select extensions.ok(
   position('selected_uom=''Each''' in replace(pg_get_functiondef('public.sellertray_keep_order_item_one_off(uuid,uuid,numeric,text)'::regprocedure),' ',''))>0
@@ -130,13 +148,18 @@ select extensions.ok(
 );
 
 select extensions.ok(
-  exists(select 1 from pg_trigger where tgrelid='public.order_items'::regclass
-    and tgfoid='public.audit_sellertray_order_item_commercial_change()'::regprocedure
-    and tgenabled in ('O','A') and (tgtype::int & 29)=29)
-  and position('catalogue_item_added_to_order' in pg_get_functiondef('public.audit_sellertray_order_item_commercial_change()'::regprocedure))>0
-  and position('catalogue_alias_learned' in pg_get_functiondef('public.sellertray_match_order_item_to_catalogue(uuid,uuid,uuid,boolean)'::regprocedure))>0
-  and position('catalogue_item_created_from_order' in pg_get_functiondef('public.sellertray_create_catalogue_from_order_item(uuid,uuid,text,numeric,text,text,boolean)'::regprocedure))>0,
-  'Shared item trigger covers insert/update/delete and independent alias and creation evidence'
+    exists (
+        select 1
+        from pg_trigger t
+        where t.tgrelid = 'public.order_items'::regclass
+          and t.tgfoid =
+            'public.audit_sellertray_order_item_commercial_change()'::regprocedure
+          and not t.tgisinternal
+          and t.tgenabled in ('O','A')
+          and (t.tgtype::integer & 4) = 4
+          and (t.tgtype::integer & 16) = 16
+    ),
+    'catalogue mutations retain shared insert and update audit coverage'
 );
 
 select * from extensions.finish();

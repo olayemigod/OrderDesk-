@@ -10,6 +10,7 @@ permissions:
 on:
   pull_request:
     paths:
+      - 'supabase/tests/c2_audit_v3_*.test.sql'
       - 'package.json'
       - 'supabase/functions/**'
       - 'supabase/migrations/**'
@@ -34,6 +35,7 @@ on:
       - 'feat/oa5-*'
       - 'fix/oa5-*'
     paths:
+      - 'supabase/tests/c2_audit_v3_*.test.sql'
       - 'package.json'
       - 'supabase/functions/**'
       - 'supabase/migrations/**'

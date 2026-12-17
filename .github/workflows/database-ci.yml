@@ -128,7 +128,12 @@ jobs:
         if: github.ref != 'refs/heads/fix/oa5-c2-audit-v3-20261216'
         run: supabase db reset
 
+      - name: Run the seven Audit V3 plans
+        id: audit_v3
+        run: python3 scripts/qa/c2-audit-v3-targeted.py
+
       - name: Run SellerTray database tests
+        if: success() || failure() && steps.audit_v3.outcome == 'failure'
         run: supabase test db
 
       - name: Inventory C2 nested authority dependencies (local catalog only)

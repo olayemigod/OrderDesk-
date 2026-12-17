@@ -4,7 +4,9 @@ on:
   push:
     branches:
       - feat/sellertray-merchant-web-v1
+      - fix/oa5-c2-audit-v3-20261216
     paths:
+      - 'supabase/tests/c2_audit_v3_*.test.sql'
       - 'package.json'
       - 'apps/merchant-web/**'
       - 'supabase/functions/team-management/**'
@@ -13,6 +15,7 @@ on:
       - '.github/workflows/merchant-web-ci.yml'
   pull_request:
     paths:
+      - 'supabase/tests/c2_audit_v3_*.test.sql'
       - 'package.json'
       - 'apps/merchant-web/**'
       - 'supabase/functions/team-management/**'

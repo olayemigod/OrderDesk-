@@ -3,6 +3,7 @@ name: Admin Web CI
 on:
   push:
     paths:
+      - 'supabase/tests/c2_audit_v3_*.test.sql'
       - 'package.json'
       - 'apps/admin-web/**'
       - 'scripts/check-internal-authority-rpc-boundary.mjs'
@@ -16,6 +17,7 @@ on:
       - '.github/workflows/admin-web-ci.yml'
   pull_request:
     paths:
+      - 'supabase/tests/c2_audit_v3_*.test.sql'
       - 'package.json'
       - 'apps/admin-web/**'
       - 'scripts/check-internal-authority-rpc-boundary.mjs'
