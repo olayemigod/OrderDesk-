@@ -67,8 +67,8 @@ if __name__ == '__main__':
     print('VERIFIED_SOURCES', len(expected))
     if sys.argv[1:] == ['--readback']:
         actual = verify_rows(expected, read_local())
-    print('LEDGER_SHA256', actual)
-    require(actual == '1f4204c94725bd8cfb4749f05392e30c470753dd3fcbfe546852647693314055',
+        print('LEDGER_SHA256', actual)
+        require(actual == '1f4204c94725bd8cfb4749f05392e30c470753dd3fcbfe546852647693314055',
             'CLI statement ledger differs from the verified clean replay')
     else:
         require(not sys.argv[1:], 'Unsupported arguments')

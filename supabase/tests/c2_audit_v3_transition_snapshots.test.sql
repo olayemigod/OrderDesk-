@@ -1,7 +1,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 set local search_path=public,extensions,pg_catalog;
-select extensions.plan(4);
+select extensions.plan(5);
 do $$
 declare
   v_tenant_id uuid := gen_random_uuid();
@@ -70,5 +70,7 @@ select extensions.is((select count(*) from audit_transitions),4::bigint,'No-op u
 select extensions.is((select count(distinct action_key) from audit_transitions where action_type='order_item_matched_to_catalogue'),2::bigint,'Repeated matches retain separate events');
 select extensions.is((select count(*) from audit_transitions where action_type='order_item_kept_one_off' and financial_impact=-5 and before_state->>'match_source'='merchant_match' and after_state->>'match_source'='one_off'),2::bigint,'One-off events retain financial impact and both snapshots');
 select extensions.is((select count(*) from audit_transitions where actor_user_id=current_setting('test.audit_actor')::uuid and metadata->>'actor_role'='owner'),4::bigint,'Every transition retains the actor');
+select extensions.is((select sum(financial_impact) from audit_transitions),20::numeric,
+ 'Net ledger impact equals the final one-off total after reversals and retries');
 select * from extensions.finish();
 rollback;
