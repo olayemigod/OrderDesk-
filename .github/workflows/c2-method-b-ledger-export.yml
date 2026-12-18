@@ -34,6 +34,7 @@ jobs:
 
       - name: Start disposable database-only stack
         run: |
+          if [ ! -f supabase/config.toml ]; then supabase init; fi
           sed -i -E 's/^project_id = ".*"$/project_id = "sellertray-ci"/' supabase/config.toml
           grep -q '^project_id = "sellertray-ci"$' supabase/config.toml
           supabase start -x gotrue,realtime,storage-api,imgproxy,kong,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
