@@ -1,0 +1,98 @@
+name: Method B exact statement ledger export
+
+on:
+  push:
+    branches:
+      - fix/oa5-c2-audit-v3-20261216
+    paths:
+      - .github/workflows/c2-method-b-ledger-export.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c2-method-b-ledger-export-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  export:
+    if: github.ref == 'refs/heads/fix/oa5-c2-audit-v3-20261216'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify candidate source corpus
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/qa/c2-method-b-ledger.py
+
+      - name: Setup the already-qualified Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: 2.117.0
+
+      - name: Start disposable database-only stack
+        run: |
+          sed -i -E 's/^project_id = ".*"$/project_id = "sellertray-ci"/' supabase/config.toml
+          grep -q '^project_id = "sellertray-ci"$' supabase/config.toml
+          supabase start -x gotrue,realtime,storage-api,imgproxy,kong,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+
+      - name: Generate native statement ledger (no seed or hosted access)
+        run: |
+          supabase db reset --local --no-seed
+          python3 scripts/qa/c2-method-b-ledger.py --readback
+          umask 077
+          mkdir -p "$RUNNER_TEMP/c2-ledger"
+          psql -XqAtw -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 54322 -U postgres -d postgres -c "SELECT jsonb_agg(to_jsonb(m) ORDER BY version)::text FROM supabase_migrations.schema_migrations m" > "$RUNNER_TEMP/c2-ledger/statement-ledger.json"
+          cp scripts/qa/c2-method-b-568.manifest "$RUNNER_TEMP/c2-ledger/source.manifest"
+          printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/c2-ledger/source-commit.txt"
+        env:
+          PGPASSWORD: postgres
+
+      - name: Inventory transaction and scheduler statement candidates
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re
+          p = pathlib.Path(os.environ['RUNNER_TEMP']) / 'c2-ledger'
+          ledger = json.loads((p / 'statement-ledger.json').read_text())
+          assert len(ledger) == 568
+          assert all(row['statements'] and all(isinstance(s, str) for s in row['statements']) for row in ledger)
+          records = []
+          for row in ledger:
+              for i, sql in enumerate(row['statements']):
+                  head = re.sub(r'^(?:\s+|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*', '', sql)
+                  kinds = []
+                  if re.match(r'(?i)^(?:begin\b|start\s+transaction\b|commit\b|end\b|rollback\b|savepoint\b|release\s+savepoint\b)', head):
+                      kinds.append('transaction_control')
+                  if re.match(r'(?i)^set\s+(?:local\b|transaction\b)', head):
+                      kinds.append('transaction_scoped_setting')
+                  if re.match(r'(?is)^(?:create\s+(?:unique\s+)?index\s+concurrently\b|reindex\b|vacuum\b|create\s+database\b|alter\s+system\b|create\s+tablespace\b|drop\s+database\b)', head):
+                      kinds.append('transaction_restriction_candidate')
+                  if re.match(r'(?is)^alter\s+type\b.*\badd\s+value\b', head):
+                      kinds.append('enum_value_visibility_candidate')
+                  if re.search(r'(?i)\bcron\s*\.\s*(?:schedule|schedule_in_database|alter_job|unschedule)\s*\(', sql):
+                      kinds.append('scheduler_reference_candidate')
+                  if kinds:
+                      records.append({'version': row['version'], 'name': row['name'], 'statement_index': i, 'kinds': kinds})
+          summary = {'migration_count': len(ledger), 'statement_count': sum(len(r['statements']) for r in ledger), 'candidates': records,
+                     'ledger_file_sha256': hashlib.sha256((p / 'statement-ledger.json').read_bytes()).hexdigest()}
+          (p / 'statement-inventory.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('MIGRATIONS', summary['migration_count'], 'STATEMENTS', summary['statement_count'])
+          print('CANDIDATES', len(records))
+          print('NATIVE_STATEMENT_LEDGER_EXPORT=PASS')
+          PY
+          cd "$RUNNER_TEMP/c2-ledger"
+          sha256sum statement-ledger.json source.manifest source-commit.txt statement-inventory.json > SHA256SUMS
+
+      - name: Save the source-derived ledger and inventory only
+        uses: actions/upload-artifact@v4
+        with:
+          name: sellertray-c2-native-statement-ledger
+          path: ${{ runner.temp }}/c2-ledger/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Stop disposable stack
+        if: always()
+        run: supabase stop --no-backup
