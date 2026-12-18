@@ -1,0 +1,54 @@
+name: Method B atomic replay feasibility
+
+on:
+  push:
+    branches:
+      - fix/oa5-c2-audit-v3-20261216
+    paths:
+      - .github/workflows/c2-method-b-atomic-qualification.yml
+      - scripts/qa/c2-method-b-atomic-qualify.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  atomic:
+    if: github.ref == 'refs/heads/fix/oa5-c2-audit-v3-20261216'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify frozen migration source
+        run: python3 scripts/qa/c2-method-b-ledger.py
+      - name: Fetch the verified native statement artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17275549715/zip" \
+            -o "$RUNNER_TEMP/native-ledger.zip"
+          echo "956f71aa5d8c9e7b533b1297c56ff517177e9aaf9a5f4d5658e6400a90619626  $RUNNER_TEMP/native-ledger.zip" | sha256sum -c
+          mkdir "$RUNNER_TEMP/native-ledger"
+          unzip -q "$RUNNER_TEMP/native-ledger.zip" -d "$RUNNER_TEMP/native-ledger"
+          (cd "$RUNNER_TEMP/native-ledger"; sha256sum -c SHA256SUMS)
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.117.0
+      - name: Start fresh managed database without application migrations
+        run: |
+          if [ ! -f supabase/config.toml ]; then supabase init; fi
+          sed -i -E 's/^project_id = ".*"$/project_id = "sellertray-ci"/' supabase/config.toml
+          sed -i -E '/^\[db.seed\]/,/^\[/ s/^enabled = true$/enabled = false/' supabase/config.toml
+          mv supabase/migrations "$RUNNER_TEMP/c2-migrations"
+          mkdir supabase/migrations
+          supabase start --debug -x gotrue,realtime,storage-api,imgproxy,kong,mailpit,postgrest,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+          rmdir supabase/migrations
+          mv "$RUNNER_TEMP/c2-migrations" supabase/migrations
+      - name: Test atomic failure rollback and exact statement ledger replay
+        run: python3 scripts/qa/c2-method-b-atomic-qualify.py --artifact "$RUNNER_TEMP/native-ledger"
+      - name: Stop disposable stack
+        if: always()
+        run: supabase stop --no-backup
