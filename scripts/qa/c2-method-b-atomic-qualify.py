@@ -19,6 +19,10 @@ LEDGER_PIN = '7b133745ee0854d489a9e2bd3f942b67318ac6f0224285bb5a340640f777278f'
 FINAL_PIN = '1f4204c94725bd8cfb4749f05392e30c470753dd3fcbfe546852647693314055'
 MANIFEST_PIN = '6fb52811f3cac2f0ea1e72aa913a1848ce755fa1e0138b514f4ffe0c78097c6e'
 TX_VERSIONS = 396
+EXPLICIT_CONSTRAINT_MODES = {
+    '20261023160000': 'set constraints validate_sellertray_installment_template_header, validate_sellertray_installment_template_line immediate',
+    '20261212210000': 'set constraints validate_sellertray_installment_template_header, validate_sellertray_installment_template_line immediate',
+}
 ROOT = Path(__file__).resolve().parents[2]
 APP_EMPTY = """NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname IN ('public','sellertray_private') AND c.relkind IN ('r','p','v','m','S','f'))
@@ -62,6 +66,7 @@ def read_ledger(artifact):
 def execution_statements(rows):
     wrapped = 0
     result = []
+    explicit_modes = {}
     transaction = re.compile(r'^(?:begin\b|start\s+transaction\b|commit\b|end\b|rollback\b|savepoint\b|release\s+savepoint\b)', re.I)
     for row in rows:
         statements = row['statements']
@@ -72,10 +77,14 @@ def execution_statements(rows):
             wrapped += 1
             statements = statements[1:-1]
         for s in statements:
+            if re.match(r'(?i)^set\s+constraints\b', head(s)):
+                require(row['version'] not in explicit_modes, 'Unexpected repeated constraint mode')
+                explicit_modes[row['version']] = ' '.join(head(s).lower().split())
             require(not re.match(r'(?i)^(?:create\s+(?:unique\s+)?index\s+concurrently\b|vacuum\b|alter\s+system\b|create\s+database\b|drop\s+database\b|prepare\s+transaction\b)', head(s)), 'Unreviewed atomic restriction')
             require(not re.match(r'(?m)^\\', head(s)), 'Unexpected psql metacommand')
         result.append((row,statements))
     require(wrapped == TX_VERSIONS, 'Transaction-wrapper inventory mismatch')
+    require(explicit_modes == EXPLICIT_CONSTRAINT_MODES, 'Unreviewed constraint-mode statement')
     return result
 
 
@@ -103,6 +112,46 @@ def scheduler_guard():
     END $c2$;\n"""
 
 
+def migration_boundary(version):
+    # Native commits validate deferred constraints and reset SET CONSTRAINTS
+    # modes. Preserve those checks at the same boundaries without committing.
+    # Never use SET CONSTRAINTS ALL: it could change the mode of subsequently
+    # created constraints. Qualify each catalog name and reject mixed defaults.
+    checks = ''
+    if version in EXPLICIT_CONSTRAINT_MODES:
+        checks = """
+      IF (SELECT count(*) FROM pg_catalog.pg_constraint c
+          WHERE c.connamespace='public'::regnamespace
+            AND c.condeferrable AND c.condeferred
+            AND ((c.conname='validate_sellertray_installment_template_header'
+                  AND c.conrelid='public.sellertray_installment_schedule_templates'::regclass)
+              OR (c.conname='validate_sellertray_installment_template_line'
+                  AND c.conrelid='public.sellertray_installment_schedule_template_lines'::regclass))) <> 2
+      THEN RAISE EXCEPTION 'Installment validation default changed'; END IF;
+"""
+    return """DO $c2_boundary$
+    DECLARE r record;
+    BEGIN
+""" + checks + """
+      FOR r IN
+        SELECT n.nspname, c.conname,
+               bool_and(c.condeferrable AND c.condeferred) AS compatible
+        FROM pg_catalog.pg_constraint c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.connamespace
+        GROUP BY n.nspname, c.conname
+        HAVING bool_or(c.condeferrable AND c.condeferred)
+        ORDER BY n.nspname COLLATE "C",c.conname COLLATE "C"
+      LOOP
+        IF NOT r.compatible THEN
+          RAISE EXCEPTION 'Ambiguous deferrable constraint name %.%',r.nspname,r.conname;
+        END IF;
+        EXECUTE format('SET CONSTRAINTS %I.%I IMMEDIATE',r.nspname,r.conname);
+        EXECUTE format('SET CONSTRAINTS %I.%I DEFERRED',r.nspname,r.conname);
+      END LOOP;
+    END $c2_boundary$;
+"""
+
+
 def render(rows, fail_after=0):
     require(fail_after in (0,284), 'Unsupported fault injection point')
     yield 'BEGIN ISOLATION LEVEL REPEATABLE READ;\nSET LOCAL lock_timeout=\'2s\';\nSET LOCAL statement_timeout=\'120s\';\n'
@@ -111,6 +160,7 @@ def render(rows, fail_after=0):
         yield f"\\echo C2_MIGRATION {n} {row['version']}\n"
         for s in statements:
             yield s+'\n;\n'
+        yield migration_boundary(row['version'])
         if row['version'] in {'20260910234500','20260913002145','20260913023000','20261026073126'}:
             yield scheduler_guard()
         yield ledger_insert(row)
