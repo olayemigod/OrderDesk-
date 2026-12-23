@@ -119,6 +119,10 @@ Deno.serve(async (request) => {
       return json({ ok: true, result, center });
     }
 
+    if (jwtAal(token) !== 'aal2') {
+      return json({ error: 'MFA verification is required for this legal/commercial administrator action' }, 403);
+    }
+
     if (action === 'admin_get') {
       const tenantId = optionalUuid(body.tenantId);
       if (body.tenantId !== null && body.tenantId !== undefined && body.tenantId !== '' && !tenantId) {
@@ -126,10 +130,6 @@ Deno.serve(async (request) => {
       }
       const overview = await adminOverview(userId, tenantId);
       return json({ ok: true, overview });
-    }
-
-    if (jwtAal(token) !== 'aal2') {
-      return json({ error: 'MFA verification is required for this legal/commercial administrator action' }, 403);
     }
 
     if (action === 'admin_get_document') {
@@ -152,6 +152,9 @@ Deno.serve(async (request) => {
         return json({ error: 'Business, commercial order and reconciliation reason are required' }, 400);
       }
 
+      // Prove the caller can read the selected Business before any mutation. SQL
+      // independently checks the scoped recovery and read capabilities.
+      await adminOverview(userId, tenantId);
       const result = await rpc<JsonRecord>('reconcile_sellertray_agreement_package_admin', {
         p_tenant_id: tenantId,
         p_commercial_order_id: commercialOrderId,
@@ -172,6 +175,7 @@ Deno.serve(async (request) => {
       if (!family || !versionCode || !title || !contentBody || !effectiveFrom || !reason) {
         return json({ error: 'Order Form family, version, title, content, effective time and publication reason are required' }, 400);
       }
+      await adminOverview(userId, optionalUuid(body.tenantId));
       const templateVersionId = await rpc<string>('publish_sellertray_order_form_template_admin', {
         p_agreement_family: family,
         p_version_code: versionCode,
@@ -199,11 +203,14 @@ Deno.serve(async (request) => {
       const pdfBytes = decodeBase64Pdf(pdfBase64);
       if (!pdfBytes || pdfBytes.byteLength > MAX_PDF_BYTES) return json({ error: 'Reviewed Master Agreement PDF must be 8 MB or smaller' }, 413);
 
+      const access = await adminOverview(userId, optionalUuid(body.tenantId));
+      if (access.canPublish !== true) return json({ error: 'Agreement publication capability required' }, 403);
       const inspected = await inspectUploadedMasterPdf(pdfBytes);
       const storagePath = `master-sources/${commandId}/source.pdf`;
-      const createdStorageObject = await uploadSourcePdf(storagePath, pdfBytes, inspected.pdfSha256);
-      try {
-        const agreementVersionId = await rpc<string>('publish_sellertray_master_agreement_pdf_admin', {
+      // Keep the command-keyed PDF on an ambiguous RPC failure; a retry verifies
+      // the same bytes. Never delete an artifact that a committed version may reference.
+      await uploadSourcePdf(storagePath, pdfBytes, inspected.pdfSha256);
+      const agreementVersionId = await rpc<string>('publish_sellertray_master_agreement_pdf_admin', {
           p_version_code: versionCode,
           p_title: title,
           p_content_body: inspected.text,
@@ -216,34 +223,12 @@ Deno.serve(async (request) => {
           p_source_storage_path: storagePath,
           p_command_id: commandId,
           p_actor_user_id: userId,
-        });
-        const overview = await adminOverview(userId, optionalUuid(body.tenantId));
-        return json({ ok: true, agreementVersionId, sourcePdfSha256: inspected.pdfSha256, overview }, 201);
-      } catch (error) {
-        if (createdStorageObject) await admin.storage.from(AGREEMENT_BUCKET).remove([storagePath]).catch(() => undefined);
-        throw error;
-      }
+      });
+      const overview = await adminOverview(userId, optionalUuid(body.tenantId));
+      return json({ ok: true, agreementVersionId, sourcePdfSha256: inspected.pdfSha256, overview }, 201);
     }
 
-    const versionCode = cleanText(body.versionCode, 64);
-    const title = cleanText(body.title, 200);
-    const contentBody = cleanRawText(body.contentBody, 200_000);
-    const effectiveFrom = cleanIsoTimestamp(body.effectiveFrom);
-    const reason = cleanReason(body.reason);
-    if (!versionCode || !title || !contentBody || !effectiveFrom || !reason) {
-      return json({ error: 'Version, title, agreement content, effective time and publication reason are required' }, 400);
-    }
-
-    const agreementVersionId = await rpc<string>('publish_sellertray_master_agreement_admin', {
-      p_version_code: versionCode,
-      p_title: title,
-      p_content_body: contentBody,
-      p_effective_from: effectiveFrom,
-      p_reason: reason,
-      p_actor_user_id: userId,
-    });
-    const overview = await adminOverview(userId, optionalUuid(body.tenantId));
-    return json({ ok: true, agreementVersionId, overview }, 201);
+    return json({ error: 'Reviewed Master Agreement PDF publication is required' }, 409);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Master Agreement request failed';
     return json({ error: message }, statusForError(message));
@@ -267,12 +252,13 @@ async function ensureAgreementArtifact(input: {
   if (!admin) throw new Error('Server configuration error');
 
   const currentMasterId = await rpc<string | null>('resolve_sellertray_master_agreement_version_id', { p_as_of: new Date().toISOString() });
-  if (!currentMasterId) throw new Error('SellerTray Master Agreement is not yet published');
-
   const { data: form, error: formError } = await admin.from('sellertray_commercial_order_forms')
-    .select('id,tenant_id,commercial_order_id,order_form_template_version_id,template_version_code,order_form_reference,rendered_content,commercial_snapshot,commercial_snapshot_sha256,content_sha256,issued_at')
+    .select('id,tenant_id,commercial_order_id,order_form_template_version_id,template_version_code,order_form_reference,rendered_content,commercial_snapshot,commercial_snapshot_sha256,content_sha256,issued_at,required_master_agreement_version_id')
     .eq('tenant_id', input.tenantId).eq('id', input.orderFormId).single();
   if (formError || !form) throw new Error(formError?.message ?? 'Order Form not found');
+  const pinnedMasterId = cleanUuid(form.required_master_agreement_version_id);
+  const requiredMasterId = pinnedMasterId ?? currentMasterId;
+  if (!requiredMasterId) throw new Error('SellerTray Master Agreement is not yet published');
 
   const { data: confirmation } = await admin.from('sellertray_order_form_confirmations')
     .select('id,agreement_package_id,confirmed_legal_name,confirmed_role,confirmed_at,confirmed_by_user_id,package_fingerprint')
@@ -280,7 +266,7 @@ async function ensureAgreementArtifact(input: {
 
   const { data: currentAcceptance } = await admin.from('sellertray_master_agreement_acceptances')
     .select('id,agreement_version_id,accepted_legal_name,accepted_role,accepted_at,accepted_by_user_id,request_evidence')
-    .eq('tenant_id', input.tenantId).eq('agreement_version_id', currentMasterId).maybeSingle();
+    .eq('tenant_id', input.tenantId).eq('agreement_version_id', requiredMasterId).maybeSingle();
 
   let packageId: string | null = null;
   if (!input.preferCurrentMaster && currentAcceptance) {
@@ -290,20 +276,24 @@ async function ensureAgreementArtifact(input: {
       const { data: evidencePackage } = await admin.from('sellertray_agreement_packages')
         .select('id,order_form_id,master_agreement_version_id')
         .eq('tenant_id', input.tenantId).eq('id', packageId).maybeSingle();
-      if (!evidencePackage || evidencePackage.order_form_id !== input.orderFormId) packageId = null;
+      if (!evidencePackage || evidencePackage.order_form_id !== input.orderFormId || (pinnedMasterId && evidencePackage.master_agreement_version_id !== pinnedMasterId)) packageId = null;
     }
   }
   if (!packageId && !input.preferCurrentMaster && confirmation?.agreement_package_id) packageId = confirmation.agreement_package_id;
   if (!packageId) packageId = await rpc<string>('create_sellertray_agreement_package', {
     p_tenant_id: input.tenantId,
     p_order_form_id: input.orderFormId,
-    p_master_agreement_version_id: currentMasterId,
+    p_master_agreement_version_id: requiredMasterId,
   });
 
   const { data: packageRow, error: packageError } = await admin.from('sellertray_agreement_packages')
-    .select('id,tenant_id,master_agreement_version_id,package_fingerprint,manifest,created_at')
+    .select('id,tenant_id,order_form_id,master_agreement_version_id,package_fingerprint,manifest,created_at')
     .eq('tenant_id', input.tenantId).eq('id', packageId).single();
   if (packageError || !packageRow) throw new Error(packageError?.message ?? 'Agreement Package not found');
+  if (packageRow.order_form_id !== input.orderFormId) throw new Error('Agreement Package does not match the Order Form');
+  if (pinnedMasterId && packageRow.master_agreement_version_id !== pinnedMasterId) {
+    throw new Error('Agreement Package does not match the pinned Master Agreement');
+  }
 
   const { data: master, error: masterError } = await admin.from('sellertray_master_agreement_versions')
     .select('id,version_code,title,content_body,content_sha256,effective_from')

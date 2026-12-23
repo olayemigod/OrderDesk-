@@ -178,6 +178,111 @@ update c2_legal_proof_fixture f set
 update c2_legal_proof_fixture f set
  wrong_package_id=public.create_sellertray_agreement_package(f.tenant_id,f.form_id,f.later_master_id);
 
+-- Recovery contract: simulate a previously registered zero-touch exception.
+-- No scheduler, provider call, accepted document, or live entitlement is fabricated.
+insert into public.sellertray_agreement_package_processing(
+ tenant_id,commercial_order_id,subject_kind,subject_id,order_form_family,
+ orchestration_actor_user_id,status,attempt_count,last_result_code)
+select tenant_id,(order_result->>'commercialOrderId')::uuid,'commercial_order',
+ (order_result->>'commercialOrderId')::uuid,'subscription_order',admin_id,
+ 'retryable',1,'master_agreement_missing'
+from c2_legal_proof_fixture;
+
+select extensions.ok(
+ not has_function_privilege('anon','public.get_sellertray_order_forms_admin(uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.get_sellertray_order_forms_admin(uuid,uuid)','EXECUTE')
+ and has_function_privilege('service_role','public.get_sellertray_order_forms_admin(uuid,uuid)','EXECUTE'),
+ 'Agreement admin overview is service-only');
+select extensions.ok(
+ not has_function_privilege('anon','public.reconcile_sellertray_agreement_package_admin(uuid,uuid,uuid,text)','EXECUTE')
+ and not has_function_privilege('authenticated','public.reconcile_sellertray_agreement_package_admin(uuid,uuid,uuid,text)','EXECUTE')
+ and has_function_privilege('service_role','public.reconcile_sellertray_agreement_package_admin(uuid,uuid,uuid,text)','EXECUTE'),
+ 'Agreement recovery mutation is service-only');
+select extensions.ok(
+ not has_function_privilege('anon','public.get_sellertray_agreement_processing_admin(uuid,uuid,text,integer)','EXECUTE')
+ and not has_function_privilege('authenticated','public.get_sellertray_agreement_processing_admin(uuid,uuid,text,integer)','EXECUTE')
+ and not has_function_privilege('anon','public.ensure_sellertray_agreement_package_managed(uuid,uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.ensure_sellertray_agreement_package_managed(uuid,uuid,uuid,uuid)','EXECUTE'),
+ 'Processing state and managed orchestration cannot be invoked directly by browser roles');
+
+select extensions.is((public.get_sellertray_order_forms_admin(f.admin_id,f.tenant_id)
+  ->'agreementProcessing'->'summary'->>'retryable')::integer,1,
+ 'Scoped overview projects one registered exception') from c2_legal_proof_fixture f;
+select extensions.is((public.get_sellertray_order_forms_admin(f.admin_id,f.other_tenant_id)
+  ->'agreementProcessing'->'summary'->>'retryable')::integer,0,
+ 'Another Business does not expose the selected Business exceptions') from c2_legal_proof_fixture f;
+select extensions.throws_ok(
+ format('select public.get_sellertray_order_forms_admin(%L,%L)',owner_id,tenant_id),
+ '42501','Agreement read capability required',
+ 'Merchant owner cannot impersonate a ProcessEdge Admin') from c2_legal_proof_fixture;
+
+-- An explicit scoped grant enables Support read, not mutation or another Business.
+create temp table c2_agreement_support_fixture(id uuid default gen_random_uuid()) on commit drop;
+insert into c2_agreement_support_fixture default values;
+insert into auth.users(id,email,aud,role,created_at,updated_at)
+select id,'c2-agreement-support-'||substr(id::text,1,8)||'@example.com',
+ 'authenticated','authenticated',now(),now() from c2_agreement_support_fixture;
+insert into public.platform_admins(user_id,role)
+select id,'support' from c2_agreement_support_fixture;
+insert into public.platform_admin_capability_grant_versions(
+ grantee_user_id,capability_code,scope_kind,tenant_id,enabled,created_by_user_id,reason)
+select s.id,'admin.agreements.read','tenant',f.tenant_id,true,f.admin_id,'Scoped agreement QA'
+from c2_agreement_support_fixture s cross join c2_legal_proof_fixture f;
+select extensions.ok(
+ (public.get_sellertray_order_forms_admin(s.id,f.tenant_id)->>'canRecoverAgreementPackages')::boolean is false,
+ 'Scoped Agreement read does not grant recovery authority')
+from c2_agreement_support_fixture s cross join c2_legal_proof_fixture f;
+select extensions.throws_ok(
+ format('select public.get_sellertray_order_forms_admin(%L,%L)',s.id,f.other_tenant_id),
+ '42501','Agreement read capability required','Support read does not cross Business scope')
+from c2_agreement_support_fixture s cross join c2_legal_proof_fixture f;
+select extensions.throws_ok(
+ format('select public.reconcile_sellertray_agreement_package_admin(%L,%L,%L,%L)',
+ f.tenant_id,f.order_result->>'commercialOrderId',s.id,'QA recovery attempt'),
+ '42501','Agreement reconciliation capability required','Scoped Support read cannot recover')
+from c2_agreement_support_fixture s cross join c2_legal_proof_fixture f;
+
+-- Deny an invalid reason before touching a registered exception.
+select extensions.throws_ok(
+ format('select public.reconcile_sellertray_agreement_package_admin(%L,%L,%L,%L)',
+ tenant_id,order_result->>'commercialOrderId',admin_id,'bad'),
+ '22023','Agreement reconciliation reason must be between 6 and 1000 characters',
+ 'Recovery requires an auditable reason') from c2_legal_proof_fixture;
+
+select extensions.is(
+ (public.reconcile_sellertray_agreement_package_admin(
+ tenant_id,(order_result->>'commercialOrderId')::uuid,admin_id,'QA recover existing exception')
+ ->>'agreementPackageId')::uuid,reviewed_package_id,
+ 'Recovery reuses the exact package pinned to the issued C2 Order Form')
+from c2_legal_proof_fixture;
+select extensions.is(
+ (select status from public.sellertray_agreement_package_processing p
+   where p.tenant_id=f.tenant_id and p.commercial_order_id=(f.order_result->>'commercialOrderId')::uuid),
+ 'resolved','Recovery clears the exception only after canonical package readiness')
+from c2_legal_proof_fixture f;
+select extensions.throws_ok(
+ format('select public.reconcile_sellertray_agreement_package_admin(%L,%L,%L,%L)',
+ tenant_id,order_result->>'commercialOrderId',admin_id,'QA recover existing exception'),
+ 'P0002','No zero-touch Agreement Package exception is registered for this commercial order',
+ 'Replay of a resolved exception cannot introduce another recovery mutation')
+from c2_legal_proof_fixture;
+select extensions.is(
+ (select count(*)::integer from public.platform_admin_audit a where
+   a.tenant_id=f.tenant_id and a.actor_user_id=f.admin_id
+   and a.action='sellertray_agreement_package_reconciled'
+   and a.detail->>'commercialOrderId'=f.order_result->>'commercialOrderId'),
+ 1,'Recovery writes exactly one attributed audit event for the resolved exception')
+from c2_legal_proof_fixture f;
+select extensions.is(
+ (select count(*)::integer from public.sellertray_agreement_packages p
+  where p.tenant_id=f.tenant_id and p.order_form_id=f.form_id),2,
+ 'Recovery does not create a duplicate package or rewrite historical package evidence')
+from c2_legal_proof_fixture f;
+select extensions.is(
+ (select count(*)::integer from public.sellertray_branch_subscriptions p where p.tenant_id=f.tenant_id),
+ 0,'Agreement recovery alone does not register or activate subscriptions')
+from c2_legal_proof_fixture f;
+
 select extensions.is(
  (select public.resolve_sellertray_master_agreement_version_id(now()) from c2_legal_proof_fixture),
  (select later_master_id from c2_legal_proof_fixture),
