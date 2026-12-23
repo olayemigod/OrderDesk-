@@ -103,3 +103,25 @@ test('pre-C2 device preparation never broadens commerce subscription write permi
   assert.match(oa5PreactivationRepair, /t\.retired_at is null/);
   assert.doesNotMatch(oa5PreactivationRepair, /create or replace function public\.orderdesk_subscription_can_write/);
 });
+
+
+test('Master Agreement Admin reads require AAL2 before overview and never call deprecated text publisher', () => {
+  const aalGate = masterGateway.indexOf("if (jwtAal(token) !== 'aal2')");
+  const adminRead = masterGateway.indexOf("if (action === 'admin_get')");
+  assert.ok(aalGate >= 0 && adminRead > aalGate);
+  assert.doesNotMatch(masterGateway, /rpc<string>\('publish_sellertray_master_agreement_admin'/);
+  assert.match(masterGateway, /access\.canPublish !== true/);
+});
+
+test('C2 PDF recovery uses the Order Form pinned required Master instead of today’s version', () => {
+  assert.match(masterGateway, /required_master_agreement_version_id/);
+  assert.match(masterGateway, /const requiredMasterId = pinnedMasterId \?\? currentMasterId/);
+  assert.match(masterGateway, /p_master_agreement_version_id: requiredMasterId/);
+  assert.match(masterGateway, /packageRow\.master_agreement_version_id !== pinnedMasterId/);
+});
+
+
+test('Reviewed PDF publication never removes the command-keyed artifact after an ambiguous publication result', () => {
+  assert.match(masterGateway, /await uploadSourcePdf\(storagePath, pdfBytes, inspected\.pdfSha256\)/);
+  assert.doesNotMatch(masterGateway, /remove\(\[storagePath\]\)/);
+});
