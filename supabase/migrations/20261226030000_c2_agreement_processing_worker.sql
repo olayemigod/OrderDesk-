@@ -1938,6 +1938,7 @@ declare
   v_policy_id uuid;
   v_prior public.sellertray_branch_subscriptions%rowtype;
   v_prior_price uuid;
+  v_eligibility_at timestamptz;
 begin
   if p_tenant_id is null or p_branch_id is null or p_command_id is null
      or p_actor_user_id is null or jsonb_typeof(p_offer) is distinct from 'object' then
@@ -1997,11 +1998,15 @@ begin
     select s.* into v_prior from public.sellertray_branch_subscriptions s
       where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.id=p_predecessor_id
       for share;
+    -- Recheck elapsed entitlement time after acquiring the predecessor lock.
+    -- The transaction start can precede a settlement in this transaction;
+    -- pricing/order snapshots still use the canonical creator's own clock.
+    v_eligibility_at:=clock_timestamp();
     if not found or v_prior.lifecycle_status is distinct from 'active'
       or v_prior.provenance_kind is distinct from 'commercial_order'
       or v_prior.fully_settled_at is null or v_prior.entitlement_period_end is null
-      or v_prior.entitlement_period_end<=now() or v_prior.entitlement_period_start is null
-      or v_prior.entitlement_period_start>now() then
+      or v_prior.entitlement_period_end<=v_eligibility_at or v_prior.entitlement_period_start is null
+      or v_prior.entitlement_period_start>v_eligibility_at then
       raise exception 'Renewal requires the exact active fully settled Branch subscription' using errcode='23514';
     end if;
     select l.source_price_version_id into v_prior_price
@@ -2031,7 +2036,7 @@ begin
       or exists(select 1 from public.sellertray_branch_subscriptions s
         where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id
           and s.id<>p_predecessor_id and s.lifecycle_status in ('pending','provisional','active')
-          and (s.entitlement_period_end is null or s.entitlement_period_end>now())) then
+          and (s.entitlement_period_end is null or s.entitlement_period_end>v_eligibility_at)) then
       raise exception 'This Branch already has a pending renewal or overlapping subscription' using errcode='23514';
     end if;
   end if;
