@@ -251,6 +251,22 @@ select extensions.is(
   'test starts with 70% installment rounded to 700.01'
 ) from discount_guard_fixture f;
 
+-- Historical order_kind can be NULL. Preserve its confirmed whole-order
+-- legal subject and exact legacy installment, not a new C2/legacy inference.
+select extensions.ok(
+ (select o.order_kind is null from public.sellertray_commercial_orders o where o.id=f.order_id)
+ and public.get_sellertray_agreement_subject_readiness_service(f.tenant_id,f.order_id,f.obligation_id)
+   @> jsonb_build_object('orderFormState','confirmed','orderFormId',f.original_form_id),
+ 'Confirmed historical whole-order Form remains payable for a nullable legacy order kind')
+from discount_guard_fixture f;
+
+select extensions.ok(
+ public.get_sellertray_commercial_settlement_detail_internal(f.tenant_id,f.order_id)
+ @> jsonb_build_object('installmentObligationId',f.obligation_id,'orderFormState','confirmed')
+ and public.get_sellertray_commercial_settlement_detail_internal(f.tenant_id,f.order_id)->'billingState' <> 'null'::jsonb,
+ 'Billing preserves the exact legacy obligation and confirmation for historical orders')
+from discount_guard_fixture f;
+
 -- Reserve and initialize through the real Paystack checkout state machine.
 -- The BEFORE INSERT payment guard does not permit directly inserting an
 -- initialized Paystack URL; a production checkout must begin as preparing.
@@ -299,6 +315,20 @@ select extensions.is(
   )->>'status'),'superseded'::text,
   'old checkout command replay does not resurrect a superseded payment URL'
 ) from discount_guard_fixture f;
+
+-- The old committed checkout replays above, but a fresh command must
+-- still fail until the superseding exact current Form is confirmed.
+select extensions.ok(
+ public.get_sellertray_agreement_subject_readiness_service(f.tenant_id,f.order_id,f.obligation_id)
+ ->>'orderFormState' in ('ready_for_review','preparing'),
+ 'Superseding discount Form is not inferred confirmed from the historical signature')
+from discount_guard_fixture f;
+select extensions.throws_ok(format(
+ 'select public.reserve_sellertray_installment_checkout(%L,%L,%L,%L,%L)',
+ f.tenant_id,f.schedule_id,gen_random_uuid(),f.actor_id,
+ 'discount-gate-'||left(f.actor_id::text,8)||'@example.com'),
+ '23514',null,'A fresh checkout cannot bypass the unconfirmed discount Form')
+from discount_guard_fixture f;
 
 do $$
 declare f discount_guard_fixture%rowtype;

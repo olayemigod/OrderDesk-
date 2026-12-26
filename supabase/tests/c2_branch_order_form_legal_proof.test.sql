@@ -1628,9 +1628,9 @@ select extensions.ok((select f.legacy_before is not distinct from (select to_jso
 select extensions.ok((select jsonb_array_length(d->'branchObligations')=2
  and d->>'orderFormState'='confirmed' and d->>'orderFormId'=x.form_id::text
  and d->'installmentObligationId'='null'::jsonb and d->'billingState'='null'::jsonb
- and (select count(distinct b->>'installmentObligationId')=2
-      and bool_and((b->>'outstandingAmount')::numeric=0)
-      from jsonb_array_elements(d->'branchObligations') b)
+ and (select count(distinct obligation.state->>'installmentObligationId')=2
+      and bool_and((obligation.state->>'outstandingAmount')::numeric=0)
+      from jsonb_array_elements(d->'branchObligations') as obligation(state))
  from expansion x cross join lateral
  (select public.get_sellertray_commercial_settlement_detail_internal(x.tenant_id,x.purchase) d) q),
  'Merchant billing projects the whole-order confirmation and both exact Branch settlements without a legacy billing reader');

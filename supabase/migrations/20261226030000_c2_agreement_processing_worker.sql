@@ -542,7 +542,7 @@ begin
     and not exists(select 1 from public.sellertray_commercial_order_forms r
       where r.tenant_id=f.tenant_id and r.supersedes_order_form_id=f.id)
   order by f.issued_at desc,f.created_at desc,f.id desc limit 1;
-  if v_form.id is null and v_kind<>'branch_commercial_v2' and v_subject is not null
+  if v_form.id is null and v_kind is distinct from 'branch_commercial_v2' and v_subject is not null
       and v_processing_status is null then
     select f.* into v_form from public.sellertray_commercial_order_forms f
     where f.tenant_id=p_tenant_id and f.commercial_order_id=p_order_id
@@ -720,7 +720,7 @@ begin
   where s.tenant_id=p_tenant_id and s.commercial_order_id=p_commercial_order_id and s.line_type='subscription'
   order by s.line_no limit 1;
 
-  if v_order.order_kind<>'branch_commercial_v2' then
+  if v_order.order_kind is distinct from 'branch_commercial_v2' then
     select io.id into v_obligation_id
     from public.sellertray_commercial_installment_obligations io
     where io.tenant_id=p_tenant_id and io.commercial_order_id=p_commercial_order_id
