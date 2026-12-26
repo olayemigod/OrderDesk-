@@ -39,6 +39,23 @@ Deno.serve(async (request) => {
       return json({ ok: true, center });
     }
 
+    if (body.action === 'select_payment_method') {
+      const obligationId = cleanUuid(body.installmentObligationId);
+      const methodVersionId = cleanUuid(body.paymentMethodVersionId);
+      const commandId = cleanUuid(body.commandId);
+      if (!obligationId || !methodVersionId || !commandId) {
+        return json({ error: 'Branch installment, payment method and command are required' }, 400);
+      }
+      const selectionId = await rpc<string>('select_sellertray_commercial_payment_method_merchant', {
+        p_tenant_id: tenantId,
+        p_installment_obligation_id: obligationId,
+        p_payment_method_version_id: methodVersionId,
+        p_command_id: commandId,
+        p_actor_user_id: userId,
+      });
+      return json({ ok: true, selectionId });
+    }
+
     if (body.action === 'recovery_status' || body.action === 'request_recovery') {
       const orderId = cleanUuid(body.commercialOrderId);
       if (!orderId) return json({ error: 'Commercial purchase is required' }, 400);
@@ -184,6 +201,13 @@ function safeBillingMessage(error: unknown): string {
     /Commercial order reference is already used/i,
     /^Commercial purchase not found for this Business$/i,
     /^Recovery request command id already belongs to different facts$/i,
+    /^Branch commercial obligation not found for this Business$/i,
+    /^This SellerTray purchase is no longer payable$/i,
+    /^Review and confirm this SellerTray Order Form before selecting payment$/i,
+    /^No payable Branch installment remains$/i,
+    /^Selected commercial payment method is not currently available$/i,
+    /^Resolve the existing secure checkout before changing payment method$/i,
+    /^Commercial payment-method selection command is already used for different facts$/i,
   ];
   return allowed.some((pattern) => pattern.test(raw)) ? raw : 'Unable to update SellerTray billing';
 }

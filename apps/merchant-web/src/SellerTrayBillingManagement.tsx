@@ -29,10 +29,14 @@ type HistoryRow = {
   approvedAt?: string;
   recordedAt?: string;
 };
+type PaymentMethodOption = { id: string; displayName: string; onlineCheckout: boolean; instructions: string | null };
 type BranchSettlement = SettlementState & {
   obligationId: string;
   branchName: string;
   methodName: string | null;
+  selectedMethodId: string | null;
+  availablePaymentMethods: PaymentMethodOption[];
+  paymentMethodChangeBlocked: boolean;
   paymentCheckoutAvailable: boolean;
 };
 type CommercialOrder = {
@@ -72,12 +76,17 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
   const [centerPayload, setCenterPayload] = useState<unknown | null>(null);
   const [loading, setLoading] = useState(true);
   const [payingOrderId, setPayingOrderId] = useState<string | null>(null);
+  const [methodDrafts, setMethodDrafts] = useState<Record<string, string>>({});
+  const [selectingMethod, setSelectingMethod] = useState<string | null>(null);
+  const selectionInFlight = useRef(false);
+  const currentTenant = useRef(tenantId);
+  currentTenant.current = tenantId;
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const loadSequence = useRef(0);
 
-  useEffect(() => { void load(); }, [tenantId]);
+  useEffect(() => { setMethodDrafts({}); setCenter(null); setCenterPayload(null); void load(); }, [tenantId]);
 
   async function load() {
     const sequence = ++loadSequence.current;
@@ -88,7 +97,7 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
       if (sequence !== loadSequence.current) return;
       const rawCenter = record(data).center;
       const parsedCenter = parseCenter(rawCenter);
-      if (!parsedCenter.tenantId) throw new Error('SellerTray billing details were unavailable.');
+      if (parsedCenter.tenantId !== tenantId) throw new Error('SellerTray billing details were unavailable.');
       setCenterPayload(rawCenter);
       setCenter(parsedCenter);
     } catch {
@@ -99,7 +108,50 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
     } finally { if (sequence === loadSequence.current) setLoading(false); }
   }
 
+  async function selectPaymentMethod(order: CommercialOrder, branch: BranchSettlement) {
+    const methodVersionId = methodDrafts[branch.obligationId];
+    if (selectionInFlight.current || payingOrderId || loading || center?.tenantId !== tenantId || !center.canPay
+      || order.purchaseDisposition !== 'open' || order.orderFormState !== 'confirmed'
+      || branch.paymentMethodChangeBlocked || branch.outstandingAmount < 0.005 || !branch.nextInstallmentScheduleId
+      || !branch.availablePaymentMethods.some((method) => method.id === methodVersionId)
+      || methodVersionId === branch.selectedMethodId) return;
+    selectionInFlight.current = true;
+    setSelectingMethod(branch.obligationId); setError(null); setMessage(null);
+    try {
+      const { data: authData, error: authError } = await supabase.auth.getSession();
+      const actorId = authData.session?.user.id;
+      if (authError || !actorId) throw new Error('Sign in again before selecting payment.');
+      if (currentTenant.current !== tenantId) return;
+      const storageKey = 'sellertray:commercial-method:' + actorId + ':' + tenantId + ':' + branch.obligationId + ':' + methodVersionId;
+      const saved = safeSessionStorageGet(storageKey);
+      const commandId = isUuid(saved) ? saved : crypto.randomUUID();
+      // Persist the exact intent before sending; a failed/ambiguous response
+      // must be retried with the same command, not a new selection event.
+      window.sessionStorage.setItem(storageKey, commandId);
+      const { data, error: functionError } = await supabase.functions.invoke('commercial-billing', {
+        body: { action: 'select_payment_method', tenantId, installmentObligationId: branch.obligationId,
+          paymentMethodVersionId: methodVersionId, commandId },
+      });
+      if (functionError) throw functionError;
+      const result = record(data);
+      if (result.ok !== true || !isUuid(stringOrNull(result.selectionId))) throw new Error('Payment selection could not be verified.');
+      safeSessionStorageRemove(storageKey);
+      if (currentTenant.current !== tenantId) return;
+      setMethodDrafts((current) => { const next = { ...current }; delete next[branch.obligationId]; return next; });
+      setMessage('Payment method recorded. No payment has been confirmed.');
+      await load();
+    } catch (cause) {
+      if (currentTenant.current === tenantId) {
+        setError(errorMessage(cause, 'Unable to verify the payment-method selection. Refresh or retry the same selection.'));
+      }
+    } finally {
+      selectionInFlight.current = false;
+      setSelectingMethod(null);
+    }
+  }
+
   async function pay(order: CommercialOrder, branch?: BranchSettlement) {
+    if (selectionInFlight.current || loading || center?.tenantId !== tenantId) return;
     if (order.isBranchPurchase && (!branch || !order.branchObligations.some((item) =>
       item.obligationId === branch.obligationId && item.nextInstallmentScheduleId === branch.nextInstallmentScheduleId
       && item.paymentCheckoutAvailable))) return;
@@ -196,11 +248,29 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
               <Fact label="Outstanding" value={money(branch.outstandingAmount, order.currency)} />
               <Fact label="Amount due now" value={money(branch.nextPayableAmount, order.currency)} />
             </div>
-            {!closed && paymentReady && branch.outstandingAmount >= 0.005 ? <div className="access-card">
-              <span style={{ flex: 1 }}>{branch.paymentCheckoutAvailable ? 'Pay the current Branch installment.' : 'An eligible online payment method must be selected for this Branch before online checkout.'}</span>
-              {center.canPay && branch.paymentCheckoutAvailable && branch.nextInstallmentScheduleId
-                ? <button type="button" className="primary-button" disabled={payingOrderId !== null} onClick={() => void pay(order, branch)}>{payingOrderId === branch.obligationId ? 'Opening secure payment…' : 'Pay Branch installment'}</button>
-                : null}
+            {!closed && paymentReady && branch.outstandingAmount >= 0.005 ? <div className="page-stack">
+              {center.canPay && branch.availablePaymentMethods.length > 0 && !branch.paymentMethodChangeBlocked ? <div className="access-card">
+                <label style={{ flex: 1 }}>Payment method for {branch.branchName}
+                  <select value={methodDrafts[branch.obligationId] ?? (branch.availablePaymentMethods.some((method) => method.id === branch.selectedMethodId) ? branch.selectedMethodId ?? '' : '')}
+                    disabled={loading || selectingMethod !== null || payingOrderId !== null}
+                    onChange={(event) => setMethodDrafts((current) => ({ ...current, [branch.obligationId]: event.target.value }))}>
+                    <option value="">Choose a payment method</option>
+                    {branch.availablePaymentMethods.map((method) => <option key={method.id} value={method.id}>{method.displayName}</option>)}
+                  </select>
+                </label>
+                <button type="button" className="secondary-button"
+                  disabled={loading || selectingMethod !== null || payingOrderId !== null || !methodDrafts[branch.obligationId] || methodDrafts[branch.obligationId] === branch.selectedMethodId}
+                  onClick={() => void selectPaymentMethod(order, branch)}>{selectingMethod === branch.obligationId ? 'Saving…' : 'Save payment method'}</button>
+              </div> : null}
+              {branch.paymentMethodChangeBlocked ? <p className="muted">An existing secure checkout is open. Complete or resolve it before changing payment method.</p> : null}
+              {branch.availablePaymentMethods.find((method) => method.id === branch.selectedMethodId)?.instructions
+                ? <div className="governance-note"><strong>Payment instructions</strong><p style={{ whiteSpace: 'pre-wrap' }}>{branch.availablePaymentMethods.find((method) => method.id === branch.selectedMethodId)?.instructions}</p><p>Payment remains outstanding until ProcessEdge verifies and confirms it.</p></div> : null}
+              <div className="access-card">
+                <span style={{ flex: 1 }}>{branch.paymentCheckoutAvailable ? 'Pay the current Branch installment.' : !branch.availablePaymentMethods.length ? 'No supported payment method is currently available. Contact SellerTray support.' : 'Online checkout requires a saved eligible online payment method.'}</span>
+                {center.canPay && branch.paymentCheckoutAvailable && branch.nextInstallmentScheduleId
+                  ? <button type="button" className="primary-button" disabled={loading || payingOrderId !== null || selectingMethod !== null || Boolean(methodDrafts[branch.obligationId] && methodDrafts[branch.obligationId] !== branch.selectedMethodId)} onClick={() => void pay(order, branch)}>{payingOrderId === branch.obligationId ? 'Opening secure payment…' : 'Pay Branch installment'}</button>
+                  : null}
+              </div>
             </div> : null}
           </div>)}
         </div> : null}
@@ -261,6 +331,13 @@ function parseCenter(value: unknown): BillingCenter {
         || !stringOrNull(item.branchId)) return [];
       return [{ ...parseSettlement(item), obligationId, branchName: stringOrNull(item.branchName) ?? 'Branch',
         methodName: stringOrNull(record(item.paymentMethodSelection).displayName),
+        selectedMethodId: stringOrNull(record(item.paymentMethodSelection).paymentMethodVersionId),
+        availablePaymentMethods: Array.isArray(item.availablePaymentMethods) ? item.availablePaymentMethods.flatMap((rawMethod) => {
+          const method = record(rawMethod); const id = stringOrNull(method.id); const name = stringOrNull(method.displayName);
+          if (!isUuid(id) || !name) return [];
+          return [{ id, displayName: name, onlineCheckout: method.onlineCheckout === true, instructions: stringOrNull(method.instructions) }];
+        }) : [],
+        paymentMethodChangeBlocked: item.paymentMethodChangeBlocked === true,
         paymentCheckoutAvailable: item.paymentCheckoutAvailable === true }];
     }) : [];
     const rawOrderFormState = String(row.orderFormState ?? '');

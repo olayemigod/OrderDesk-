@@ -590,6 +590,107 @@ from public,anon,authenticated;
 grant execute on function public.get_sellertray_agreement_subject_readiness_service(uuid,uuid,uuid)
 to service_role;
 
+-- Expose only explicitly published merchant-facing methods supported by the
+-- current transport. Choose the latest effective version per active method,
+-- never an older version after a new one disables a supported transport.
+-- Do not project provider configuration, internal reasons or credentials.
+create or replace function sellertray_private.merchant_commercial_payment_options_internal()
+returns jsonb language sql stable set search_path='' as $options$
+  with latest as (
+    select distinct on (m.id) m.code,v.id,v.display_name,v.method_type,v.confirmation_mode,v.instructions
+    from public.sellertray_commercial_payment_methods m
+    join public.sellertray_commercial_payment_method_versions v on v.payment_method_id=m.id
+    where m.status='active' and v.effective_from<=now()
+      and (v.effective_until is null or v.effective_until>now())
+    order by m.id,v.effective_from desc,v.version desc,v.id desc
+  )
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'id',id,'displayName',display_name,
+    'onlineCheckout',code='paystack' and method_type='paystack' and confirmation_mode='automatic',
+    'instructions',case when code='bank_transfer' and method_type='bank_transfer'
+      and confirmation_mode in ('manual_verification','manual_confirmation') then instructions else null end
+  ) order by display_name,id),'[]'::jsonb)
+  from latest
+  where (code='paystack' and method_type='paystack' and confirmation_mode='automatic')
+    or (code='bank_transfer' and method_type='bank_transfer'
+      and confirmation_mode in ('manual_verification','manual_confirmation')
+      and nullif(btrim(coalesce(instructions,'')),'') is not null);
+$options$;
+revoke all on function sellertray_private.merchant_commercial_payment_options_internal()
+from public,anon,authenticated,service_role;
+
+-- New merchant entry point; the qualified internal command remains shared
+-- by existing Admin/system callers. Replay is authorized on every request.
+create or replace function public.select_sellertray_commercial_payment_method_merchant(
+  p_tenant_id uuid,p_installment_obligation_id uuid,p_payment_method_version_id uuid,
+  p_command_id uuid,p_actor_user_id uuid
+) returns uuid language plpgsql security definer set search_path='' as $merchant_selection$
+declare
+  v_obligation public.sellertray_commercial_installment_obligations%rowtype;
+  v_existing public.sellertray_commercial_payment_method_selections%rowtype;
+  v_state jsonb;
+begin
+  if p_tenant_id is null or p_installment_obligation_id is null
+    or p_payment_method_version_id is null or p_command_id is null or p_actor_user_id is null then
+    raise exception 'Business, commercial obligation, payment method and command are required' using errcode='22023';
+  end if;
+  if not exists(select 1 from public.tenant_members tm
+      join public.tenants t on t.id=tm.tenant_id and t.retired_at is null
+      where tm.tenant_id=p_tenant_id and tm.user_id=p_actor_user_id and tm.role='owner') then
+    raise exception 'Only the Business Owner can select a commercial payment method' using errcode='42501';
+  end if;
+  -- Same lock order as the underlying selection command: command, then order.
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+    'sellertray-commercial-payment-selection|'||p_tenant_id::text||'|'||p_command_id::text,0));
+  select s.* into v_existing from public.sellertray_commercial_payment_method_selections s
+    where s.tenant_id=p_tenant_id and s.command_id=p_command_id;
+  if found then
+    return public.select_sellertray_commercial_payment_method(p_tenant_id,p_installment_obligation_id,
+      p_payment_method_version_id,p_command_id,p_actor_user_id);
+  end if;
+  select io.* into v_obligation from public.sellertray_commercial_installment_obligations io
+  join public.sellertray_commercial_orders o on o.tenant_id=io.tenant_id and o.id=io.commercial_order_id
+  where io.tenant_id=p_tenant_id and io.id=p_installment_obligation_id
+    and io.obligation_scope='branch_subscription' and o.order_kind='branch_commercial_v2';
+  if not found then
+    raise exception 'Branch commercial obligation not found for this Business' using errcode='42501';
+  end if;
+  perform public.lock_sellertray_commercial_order(p_tenant_id,v_obligation.commercial_order_id);
+  if exists(select 1 from public.sellertray_commercial_purchase_cancellations c
+    where c.tenant_id=p_tenant_id and c.commercial_order_id=v_obligation.commercial_order_id) then
+    raise exception 'This SellerTray purchase is no longer payable' using errcode='23514';
+  end if;
+  if sellertray_private.get_agreement_subject_readiness_internal(p_tenant_id,
+      v_obligation.commercial_order_id,p_installment_obligation_id)->>'orderFormState' is distinct from 'confirmed' then
+    raise exception 'Review and confirm this SellerTray Order Form before selecting payment' using errcode='23514';
+  end if;
+  v_state:=public.get_sellertray_commercial_obligation_settlement_state(p_tenant_id,p_installment_obligation_id);
+  if coalesce((v_state->>'outstandingAmount')::numeric,0)<0.005
+    or nullif(v_state->>'nextInstallmentScheduleId','') is null then
+    raise exception 'No payable Branch installment remains' using errcode='23514';
+  end if;
+  if not exists(select 1 from jsonb_array_elements(
+      sellertray_private.merchant_commercial_payment_options_internal()) a
+      where a->>'id'=p_payment_method_version_id::text) then
+    raise exception 'Selected commercial payment method is not currently available' using errcode='23514';
+  end if;
+  -- An already opened provider checkout may still collect money. Do not
+  -- switch its payment route until the existing governed checkout is resolved.
+  if exists(select 1 from public.billing_checkout_sessions s
+    where s.tenant_id=p_tenant_id and s.installment_obligation_id=p_installment_obligation_id
+      and s.checkout_kind='installment' and s.status in ('preparing','initialized')
+      and s.commercial_payment_method_version_id is distinct from p_payment_method_version_id) then
+    raise exception 'Resolve the existing secure checkout before changing payment method' using errcode='23514';
+  end if;
+  return public.select_sellertray_commercial_payment_method(p_tenant_id,p_installment_obligation_id,
+    p_payment_method_version_id,p_command_id,p_actor_user_id);
+end;
+$merchant_selection$;
+revoke all on function public.select_sellertray_commercial_payment_method_merchant(uuid,uuid,uuid,uuid,uuid)
+from public,anon,authenticated;
+grant execute on function public.select_sellertray_commercial_payment_method_merchant(uuid,uuid,uuid,uuid,uuid)
+to service_role;
+
 CREATE OR REPLACE FUNCTION public.get_sellertray_commercial_settlement_detail_internal(p_tenant_id uuid, p_commercial_order_id uuid)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -635,6 +736,10 @@ begin
   if v_order.order_kind='branch_commercial_v2' then
     select coalesce(jsonb_agg(x.state || jsonb_build_object(
       'branchName',b.name,
+      'availablePaymentMethods',sellertray_private.merchant_commercial_payment_options_internal(),
+      'paymentMethodChangeBlocked',exists(select 1 from public.billing_checkout_sessions s
+        where s.tenant_id=p_tenant_id and s.installment_obligation_id=(x.state->>'installmentObligationId')::uuid
+          and s.checkout_kind='installment' and s.status in ('preparing','initialized')),
       'paymentCheckoutAvailable',exists(
         select 1 from public.sellertray_commercial_payment_method_versions mv
         join public.sellertray_commercial_payment_methods m on m.id=mv.payment_method_id
@@ -715,7 +820,7 @@ begin
     'orderKind',v_order.order_kind,'branchObligations',v_branch_obligations
   ) || sellertray_private.get_agreement_subject_readiness_internal(p_tenant_id,p_commercial_order_id,v_obligation_id);
 end;
-$function$
+$function$;
 
 CREATE OR REPLACE FUNCTION public.get_sellertray_installment_contract_checkout_policy(p_tenant_id uuid, p_installment_obligation_id uuid, p_as_of timestamp with time zone DEFAULT now())
  RETURNS jsonb
@@ -792,7 +897,7 @@ begin
       else true end
   );
 end;
-$function$
+$function$;
 
 CREATE OR REPLACE FUNCTION public.reserve_sellertray_installment_checkout(p_tenant_id uuid, p_installment_schedule_id uuid, p_command_id uuid, p_actor_user_id uuid, p_billing_email text)
  RETURNS jsonb
@@ -985,6 +1090,6 @@ begin
     'needsProviderInitialization',true
   );
 end;
-$function$
+$function$;
 
 commit;

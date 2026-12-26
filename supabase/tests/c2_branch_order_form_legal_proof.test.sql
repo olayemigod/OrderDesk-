@@ -1501,6 +1501,75 @@ select extensions.ok((select accepted=(select count(*) from public.sellertray_ma
 select public.select_sellertray_commercial_payment_method(s.tenant_id,s.installment_obligation_id,e.method,gen_random_uuid(),e.admin_id)
  from expansion_terms s cross join earned e;
 
+-- The Owner's exact payment-method command is a selection only. The existing
+-- expansion fixture already has confirmed Forms and manual selections.
+select extensions.ok(
+ has_function_privilege('service_role','public.select_sellertray_commercial_payment_method_merchant(uuid,uuid,uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.select_sellertray_commercial_payment_method_merchant(uuid,uuid,uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.select_sellertray_commercial_payment_method_merchant(uuid,uuid,uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('service_role','sellertray_private.merchant_commercial_payment_options_internal()','EXECUTE'),
+ 'Merchant commercial method command is service-only and catalogue helper stays private');
+
+select extensions.throws_ok(format(
+ 'select public.select_sellertray_commercial_payment_method_merchant(%L,%L,%L,%L,%L)',
+ f.tenant_id,s.installment_obligation_id,f.paystack_checkout_method_id,gen_random_uuid(),f.outsider_id),
+ '42501','Only the Business Owner can select a commercial payment method','Other Business Owner cannot choose a Branch payment method')
+from c2_legal_proof_fixture f join expansion x on x.tenant_id=f.tenant_id
+join expansion_terms s on s.branch_id=x.a;
+
+create function pg_temp.prove_merchant_method_selection() returns jsonb language plpgsql as $proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ x expansion%rowtype;
+ v_a uuid;
+ v_b uuid;
+ v_cmd uuid:=gen_random_uuid();
+ v_first uuid;
+ v_replay uuid;
+ v_before jsonb;
+ v_after jsonb;
+ v_result jsonb;
+ v_conflict boolean:=false;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select * into strict x from expansion;
+ select installment_obligation_id into strict v_a from expansion_terms where branch_id=x.a;
+ select installment_obligation_id into strict v_b from expansion_terms where branch_id=x.b;
+ begin
+   v_before:=public.get_sellertray_commercial_obligation_settlement_state(f.tenant_id,v_b);
+   v_first:=public.select_sellertray_commercial_payment_method_merchant(f.tenant_id,v_a,
+     f.paystack_checkout_method_id,v_cmd,f.owner_id);
+   v_replay:=public.select_sellertray_commercial_payment_method_merchant(f.tenant_id,v_a,
+     f.paystack_checkout_method_id,v_cmd,f.owner_id);
+   begin
+     perform public.select_sellertray_commercial_payment_method_merchant(f.tenant_id,v_b,
+       f.paystack_checkout_method_id,v_cmd,f.owner_id);
+   exception when unique_violation then v_conflict:=true;
+   end;
+   v_after:=public.get_sellertray_commercial_obligation_settlement_state(f.tenant_id,v_a);
+   v_result:=jsonb_build_object(
+     'sameSelection',v_first=v_replay,
+     'oneCommand',(select count(*)=1 from public.sellertray_commercial_payment_method_selections
+       where tenant_id=f.tenant_id and command_id=v_cmd),
+     'conflictDenied',v_conflict,
+     'exactBranch',v_after#>>'{paymentMethodSelection,paymentMethodVersionId}'=f.paystack_checkout_method_id::text,
+     'otherBranchUnchanged',v_before=public.get_sellertray_commercial_obligation_settlement_state(f.tenant_id,v_b),
+     'notPaid',(v_after->>'totalConfirmedPaymentAmount')::numeric=0,
+     'noCheckout',not exists(select 1 from public.billing_checkout_sessions
+        where tenant_id=f.tenant_id and installment_obligation_id=v_a),
+     'noPrivateConfig',not exists(select 1 from jsonb_array_elements(
+        sellertray_private.merchant_commercial_payment_options_internal()) m
+        where m ? 'configuration' or m ? 'providerCode' or m ? 'changeReason')
+   );
+   raise exception 'Rollback merchant selection proof' using errcode='ZX911';
+ exception when sqlstate 'ZX911' then return v_result;
+ end;
+end;
+$proof$;
+select extensions.ok(pg_temp.prove_merchant_method_selection() @>
+ '{"sameSelection":true,"oneCommand":true,"conflictDenied":true,"exactBranch":true,"otherBranchUnchanged":true,"notPaid":true,"noCheckout":true,"noPrivateConfig":true}',
+ 'Owner selection is exact, isolated, replay-safe and creates no payment or checkout');
+
 create function pg_temp.expansion_setup(which_branch uuid,tag text) returns jsonb language plpgsql as $setup$
 declare f c2_legal_proof_fixture%rowtype;
 begin

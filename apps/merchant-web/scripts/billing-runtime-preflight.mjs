@@ -56,6 +56,16 @@ expect(billing.includes('pay(order, branch)') && billing.includes('branch.paymen
 expect(billing.includes("rawOrderFormState === 'legacy' && !isBranchPurchase")
   && billing.includes("item.commercialOrderId !== commercialOrderId"),
   'A native purchase or mismatched obligation must never become a legacy checkout');
+const workerMigration = await readFile(path.resolve(root, '../../supabase/migrations/20261226030000_c2_agreement_processing_worker.sql'), 'utf8');
+const commercialGateway = await readFile(path.resolve(root, '../../supabase/functions/commercial-billing/index.ts'), 'utf8');
+expect(!/^\$function\$$/m.test(workerMigration) && !/^as \$$/im.test(workerMigration),
+  'Every copied PostgreSQL function definition must retain its terminating semicolon and valid dollar quote');
+expect(billing.includes("action: 'select_payment_method'") && billing.includes('window.sessionStorage.setItem(storageKey, commandId)')
+  && billing.includes('branch.paymentMethodChangeBlocked') && billing.includes('branch.availablePaymentMethods'),
+  'Branch payment selection uses server-published methods and stable command identities');
+expect(commercialGateway.includes('select_sellertray_commercial_payment_method_merchant')
+  && commercialGateway.includes('p_actor_user_id: userId'),
+  'The merchant selection gateway passes only the verified actor to the scoped command');
 if (failures.length) {
   console.error('SellerTray billing runtime preflight failed:');
   for (const failure of failures) console.error(`- ${failure}`);
