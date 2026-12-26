@@ -242,6 +242,163 @@ select extensions.throws_ok(
  '42501','Agreement reconciliation capability required','Scoped Support read cannot recover')
 from c2_agreement_support_fixture s cross join c2_legal_proof_fixture f;
 
+
+-- Subject-specific recovery: the exact processing identity and command receipt
+-- remain independent of the merchant's agreement, payment and entitlement facts.
+select extensions.ok(
+ not has_function_privilege('anon','public.reconcile_sellertray_agreement_processing_subject_admin(uuid,uuid,uuid,text,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.reconcile_sellertray_agreement_processing_subject_admin(uuid,uuid,uuid,text,uuid)','EXECUTE')
+ and has_function_privilege('service_role','public.reconcile_sellertray_agreement_processing_subject_admin(uuid,uuid,uuid,text,uuid)','EXECUTE')
+ and not has_table_privilege('anon','public.sellertray_agreement_recovery_commands','SELECT')
+ and not has_table_privilege('authenticated','public.sellertray_agreement_recovery_commands','INSERT')
+ and not has_table_privilege('service_role','public.sellertray_agreement_recovery_commands','INSERT'),
+ 'Subject recovery is service-only and its command evidence is not directly writable');
+
+select extensions.is(
+ (public.get_sellertray_order_forms_admin(f.admin_id,f.tenant_id)
+ ->'agreementProcessing'->'items'->0->>'orderReference'),
+ (f.order_result->>'orderReference'),
+ 'Exception projection identifies the governed purchase reference')
+from c2_legal_proof_fixture f;
+
+select extensions.throws_ok(
+ format('select public.reconcile_sellertray_agreement_processing_subject_admin(%L,%L,%L,%L,%L)',
+ f.tenant_id,p.id,s.id,'QA subject recovery',gen_random_uuid()),
+ '42501','Agreement reconciliation capability required','Read-only Support cannot recover an exact subject')
+from c2_legal_proof_fixture f cross join c2_agreement_support_fixture s
+join public.sellertray_agreement_package_processing p on p.tenant_id=f.tenant_id;
+
+select extensions.throws_ok(
+ format('select public.reconcile_sellertray_agreement_processing_subject_admin(%L,%L,%L,%L,%L)',
+ f.other_tenant_id,p.id,f.admin_id,'QA cross-Business recovery',gen_random_uuid()),
+ 'P0002','Agreement Package exception not found for this Business',
+ 'Exact processing identity cannot be recovered through another Business')
+from c2_legal_proof_fixture f
+join public.sellertray_agreement_package_processing p on p.tenant_id=f.tenant_id;
+
+-- Subtransaction preserves the original v1 compatibility recovery test below.
+create function pg_temp.prove_subject_recovery_replay()
+returns jsonb language plpgsql as $proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ p public.sellertray_agreement_package_processing%rowtype;
+ v_command uuid := gen_random_uuid();
+ v_first jsonb;
+ v_replay jsonb;
+ v_proof jsonb;
+ v_changed_denied boolean := false;
+ v_new_command_denied boolean := false;
+ v_immutable boolean := false;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select * into strict p from public.sellertray_agreement_package_processing q
+ where q.tenant_id=f.tenant_id and q.commercial_order_id=(f.order_result->>'commercialOrderId')::uuid;
+ begin
+   v_first:=public.reconcile_sellertray_agreement_processing_subject_admin(
+     f.tenant_id,p.id,f.admin_id,'QA exact subject recovery',v_command);
+   v_replay:=public.reconcile_sellertray_agreement_processing_subject_admin(
+     f.tenant_id,p.id,f.admin_id,'QA exact subject recovery',v_command);
+   begin
+     perform public.reconcile_sellertray_agreement_processing_subject_admin(
+       f.tenant_id,p.id,f.admin_id,'QA changed command facts',v_command);
+   exception when unique_violation then v_changed_denied:=true;
+   end;
+   begin
+     perform public.reconcile_sellertray_agreement_processing_subject_admin(
+       f.tenant_id,p.id,f.admin_id,'QA new command after resolution',gen_random_uuid());
+   exception when sqlstate 'P0002' then v_new_command_denied:=true;
+   end;
+   begin
+     update public.sellertray_agreement_recovery_commands set reason='QA changed audit evidence'
+     where command_id=v_command;
+   exception when sqlstate '55000' then v_immutable:=true;
+   end;
+   select jsonb_build_object(
+     'pinned',v_first->>'agreementPackageId'=f.reviewed_package_id::text,
+     'resolved',v_first->>'processingStatus'='resolved',
+     'sameResult',v_first-'idempotentReplay'=v_replay-'idempotentReplay',
+     'replay',v_first->>'idempotentReplay'='false' and v_replay->>'idempotentReplay'='true',
+     'oneAttempt',(select attempt_count=p.attempt_count+1 from public.sellertray_agreement_package_processing where id=p.id),
+     'oneAudit',(select count(*)=1 from public.platform_admin_audit a
+       where a.tenant_id=f.tenant_id and a.actor_user_id=f.admin_id
+         and a.detail->>'commandId'=v_command::text),
+     'oneReceipt',(select count(*)=1 from public.sellertray_agreement_recovery_commands where command_id=v_command),
+     'changedDenied',v_changed_denied,'newCommandDenied',v_new_command_denied,
+     'immutable',v_immutable,
+     'noSubscription',(select count(*)=0 from public.sellertray_branch_subscriptions where tenant_id=f.tenant_id)
+   ) into v_proof;
+   raise exception 'Rollback subject recovery proof' using errcode='ZX908';
+ exception when sqlstate 'ZX908' then return v_proof;
+ end;
+end;
+$proof$;
+create temp table c2_subject_recovery_proof as select pg_temp.prove_subject_recovery_replay() as proof;
+select extensions.ok(proof @> '{"pinned":true,"resolved":true,"sameResult":true,"replay":true,"oneAttempt":true,"oneAudit":true,"oneReceipt":true,"noSubscription":true}',
+ 'Exact subject recovery returns the pinned evidence, and replay does not repeat attempt or audit') from c2_subject_recovery_proof;
+select extensions.ok(proof @> '{"changedDenied":true,"newCommandDenied":true,"immutable":true}',
+ 'Command fact changes, new commands on resolved subjects and receipt mutation fail closed') from c2_subject_recovery_proof;
+
+-- Real managed orchestration error injection: a package insert fails, the
+-- existing retryable projection is persisted, and a command that also fails
+-- is still replay-safe. Roll back the separate order, trigger and all evidence.
+create function pg_temp.c2_recovery_package_failure() returns trigger language plpgsql as $failure$
+begin
+ raise exception 'Synthetic Agreement Package insert failure' using errcode='23514';
+end;
+$failure$;
+create function pg_temp.prove_unresolved_subject_replay()
+returns jsonb language plpgsql as $proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ v_order uuid;
+ v_form uuid;
+ v_processing uuid;
+ v_command uuid := gen_random_uuid();
+ v_initial jsonb;
+ v_first jsonb;
+ v_replay jsonb;
+ v_proof jsonb;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ begin
+   v_order:=(public.create_sellertray_c2_branch_commercial_order(
+     f.tenant_id,'NGN',jsonb_build_array(jsonb_build_object(
+       'branchId',f.branch_id,'planProfileVersionId',f.plan_version_id,
+       'billingCycle','yearly','setupRequired',true)),
+     'c2-recovery-retry-'||left(f.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)->>'commercialOrderId')::uuid;
+   v_form:=public.issue_sellertray_commercial_order_form_admin(
+     f.tenant_id,v_order,null,f.template_id,'retry-proof-'||left(f.tenant_id::text,8),
+     null,'Synthetic recovery proof',f.admin_id);
+   create trigger c2_qa_recovery_package_failure before insert on public.sellertray_agreement_packages
+     for each row execute function pg_temp.c2_recovery_package_failure();
+   v_initial:=public.ensure_sellertray_agreement_package_managed(f.tenant_id,v_order,null,f.admin_id);
+   select id into strict v_processing from public.sellertray_agreement_package_processing
+   where tenant_id=f.tenant_id and commercial_order_id=v_order;
+   v_first:=public.reconcile_sellertray_agreement_processing_subject_admin(
+     f.tenant_id,v_processing,f.admin_id,'QA retry unresolved package',v_command);
+   v_replay:=public.reconcile_sellertray_agreement_processing_subject_admin(
+     f.tenant_id,v_processing,f.admin_id,'QA retry unresolved package',v_command);
+   select jsonb_build_object(
+     'initialRetryable',v_initial->>'processingStatus'='retryable',
+     'stillRetryable',v_first->>'processingStatus'='retryable',
+     'sameResult',v_first-'idempotentReplay'=v_replay-'idempotentReplay',
+     'replay',v_first->>'idempotentReplay'='false' and v_replay->>'idempotentReplay'='true',
+     'twoAttempts',(select attempt_count=2 from public.sellertray_agreement_package_processing where id=v_processing),
+     'oneAudit',(select count(*)=1 from public.platform_admin_audit where tenant_id=f.tenant_id and detail->>'commandId'=v_command::text),
+     'oneReceipt',(select count(*)=1 from public.sellertray_agreement_recovery_commands where command_id=v_command),
+     'noPackage',(select count(*)=0 from public.sellertray_agreement_packages where tenant_id=f.tenant_id and order_form_id=v_form),
+     'noConfirmation',(select count(*)=0 from public.sellertray_order_form_confirmations where tenant_id=f.tenant_id and order_form_id=v_form)
+   ) into v_proof;
+   raise exception 'Rollback unresolved subject proof' using errcode='ZX909';
+ exception when sqlstate 'ZX909' then return v_proof;
+ end;
+end;
+$proof$;
+create temp table c2_unresolved_subject_proof as select pg_temp.prove_unresolved_subject_replay() as proof;
+select extensions.ok(proof @> '{"initialRetryable":true,"stillRetryable":true,"sameResult":true,"replay":true,"twoAttempts":true,"oneAudit":true,"oneReceipt":true,"noPackage":true,"noConfirmation":true}',
+ 'Unresolved managed failure has one command receipt and exact replay cannot increment its attempt or fabricate legal evidence')
+from c2_unresolved_subject_proof;
+
 -- Deny an invalid reason before touching a registered exception.
 select extensions.throws_ok(
  format('select public.reconcile_sellertray_agreement_package_admin(%L,%L,%L,%L)',

@@ -146,20 +146,26 @@ Deno.serve(async (request) => {
 
     if (action === 'admin_reconcile_agreement_package') {
       const tenantId = cleanUuid(body.tenantId);
-      const commercialOrderId = cleanUuid(body.commercialOrderId);
+      const processingId = cleanUuid(body.processingId);
+      const commandId = cleanUuid(body.commandId);
       const reason = cleanReason(body.reason);
-      if (!tenantId || !commercialOrderId || !reason) {
-        return json({ error: 'Business, commercial order and reconciliation reason are required' }, 400);
+      if (!tenantId || !processingId || !commandId || !reason) {
+        return json({ error: 'Business, Agreement Package exception, command and reconciliation reason are required' }, 400);
       }
 
-      // Prove the caller can read the selected Business before any mutation. SQL
-      // independently checks the scoped recovery and read capabilities.
-      await adminOverview(userId, tenantId);
-      const result = await rpc<JsonRecord>('reconcile_sellertray_agreement_package_admin', {
+      // AAL2 was verified above. Never resolve an order-only request to an
+      // arbitrary installment obligation. Authorization is repeated in SQL,
+      // including when returning a previously committed command receipt.
+      const access = await adminOverview(userId, tenantId);
+      if (access.canRecoverAgreementPackages !== true) {
+        return json({ error: 'Agreement reconciliation capability required' }, 403);
+      }
+      const result = await rpc<JsonRecord>('reconcile_sellertray_agreement_processing_subject_admin', {
         p_tenant_id: tenantId,
-        p_commercial_order_id: commercialOrderId,
+        p_processing_id: processingId,
         p_actor_user_id: userId,
         p_reason: reason,
+        p_command_id: commandId,
       });
       const overview = await adminOverview(userId, tenantId);
       return json({ ok: true, result, overview });

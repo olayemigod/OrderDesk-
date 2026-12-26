@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { invokeJson } from './supabase';
+import AgreementPackageRecovery from './AgreementPackageRecovery';
 
 type AgreementVersion = {
   id: string;
@@ -37,6 +38,8 @@ type TenantState = {
 type AgreementOverview = {
   actorRole: string;
   canPublish: boolean;
+  canRecoverAgreementPackages: boolean;
+  agreementProcessing: unknown;
   versions: AgreementVersion[];
   acceptedVersionIds: string[];
   tenantState: TenantState | null;
@@ -197,6 +200,14 @@ export default function AgreementLifecycleManagement({ session, tenantId }: { se
       </div>
     </article> : null}
 
+    {tenantId && state?.canRecoverAgreementPackages ? <AgreementPackageRecovery
+      key={session.user.id + ':' + tenantId}
+      session={session}
+      tenantId={tenantId}
+      processing={state.agreementProcessing}
+      onRefresh={() => load()}
+    /> : null}
+
     <div className="workspace-grid two admin-agreement-history-grid">
       <article className="workspace-panel">
         <div className="workspace-panel-heading">
@@ -346,6 +357,8 @@ function parseOverview(value: unknown): AgreementOverview {
   return {
     actorRole: String(root.actorRole ?? ''),
     canPublish: root.canPublish === true,
+    canRecoverAgreementPackages: root.canRecoverAgreementPackages === true,
+    agreementProcessing: root.agreementProcessing,
     versions,
     acceptedVersionIds: Array.isArray(root.acceptedVersionIds)
       ? root.acceptedVersionIds.filter((id): id is string => typeof id === 'string')

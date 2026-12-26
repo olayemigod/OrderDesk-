@@ -8,6 +8,8 @@ const workspace = read('admin-web/src/AdminWorkspace.tsx');
 const selector = read('admin-web/src/MerchantSelector.tsx');
 const commercial = read('admin-web/src/CommercialAdminWorkspaces.tsx');
 const lifecycle = read('admin-web/src/AgreementLifecycleManagement.tsx');
+const recovery = read('admin-web/src/AgreementPackageRecovery.tsx');
+const subjectRecovery = read('../supabase/migrations/20261226020000_c2_agreement_subject_recovery.sql');
 const masterGateway = read('../supabase/functions/master-agreements/index.ts');
 const masterAuthority = read('../supabase/migrations/20261026060117_universal_master_agreement_authority.sql');
 const pdfOnlyPublication = read('../supabase/migrations/20261030233000_master_agreement_pdf_only_publication.sql');
@@ -124,4 +126,53 @@ test('C2 PDF recovery uses the Order Form pinned required Master instead of toda
 test('Reviewed PDF publication never removes the command-keyed artifact after an ambiguous publication result', () => {
   assert.match(masterGateway, /await uploadSourcePdf\(storagePath, pdfBytes, inspected\.pdfSha256\)/);
   assert.doesNotMatch(masterGateway, /remove\(\[storagePath\]\)/);
+});
+
+
+test('only scoped recovery access mounts the selected Business exception workspace', () => {
+  assert.match(lifecycle, /tenantId && state\?\.canRecoverAgreementPackages/);
+  assert.match(lifecycle, /key=\{session\.user\.id \+ ':' \+ tenantId\}/);
+  assert.match(lifecycle, /canRecoverAgreementPackages: root\.canRecoverAgreementPackages === true/);
+  assert.match(recovery, /row\.tenantId !== tenantId/);
+  assert.match(recovery, /row\.status === 'retryable' \|\| row\.status === 'manual_attention'/);
+  assert.doesNotMatch(recovery, /admin_publish|admin_issue|merchant_confirm_package|merchant_accept|billing-checkout/);
+});
+
+test('Admin recovery requires AAL2, exact processing ID, command ID and independently checked capability', () => {
+  const action = masterGateway.indexOf("if (action === 'admin_reconcile_agreement_package')");
+  const aal = masterGateway.indexOf("if (jwtAal(token) !== 'aal2')");
+  assert.ok(aal >= 0 && action > aal);
+  const body = masterGateway.slice(action, masterGateway.indexOf("if (action === 'admin_publish_order_form_template')"));
+  assert.match(body, /cleanUuid\(body\.processingId\)/);
+  assert.match(body, /cleanUuid\(body\.commandId\)/);
+  assert.match(body, /access\.canRecoverAgreementPackages !== true/);
+  assert.match(body, /reconcile_sellertray_agreement_processing_subject_admin/);
+  assert.match(body, /p_actor_user_id: userId/);
+  assert.doesNotMatch(body, /p_commercial_order_id|reconcile_sellertray_agreement_package_admin/);
+});
+
+test('Admin recovery retains and reuses the exact browser request after an ambiguous result', () => {
+  assert.match(recovery, /sessionStorage\.setItem\(storageKey, JSON\.stringify\(request\)\)/);
+  assert.match(recovery, /const request = pending \?\?/);
+  assert.match(recovery, /processingId: request\.processingId,/);
+  assert.match(recovery, /commandId: request\.commandId,/);
+  assert.ok(recovery.indexOf('sessionStorage.setItem(storageKey') < recovery.indexOf("invokeJson<RecoveryResponse>('master-agreements'"));
+  assert.match(recovery, /result\.processingId !== request\.processingId/);
+  assert.match(recovery, /typeof result\.idempotentReplay !== 'boolean'/);
+  assert.match(recovery, /disabled=\{busy \|\| Boolean\(pending\)\}/);
+  assert.match(recovery, /Retry same request/);
+});
+
+test('subject recovery is an immutable service-only receipt and exact replay precedes a new attempt', () => {
+  assert.match(subjectRecovery, /alter table public\.sellertray_agreement_recovery_commands enable row level security/);
+  assert.match(subjectRecovery, /revoke all on table public\.sellertray_agreement_recovery_commands from public,anon,authenticated,service_role/);
+  assert.match(subjectRecovery, /before update or delete on public\.sellertray_agreement_recovery_commands/);
+  assert.match(subjectRecovery, /pg_advisory_xact_lock/);
+  assert.ok(subjectRecovery.indexOf('return v_existing.result') < subjectRecovery.indexOf('v_result := public.ensure_sellertray_agreement_package_managed'));
+  assert.match(subjectRecovery, /v_existing\.tenant_id<>p_tenant_id or v_existing\.processing_id<>p_processing_id/);
+  assert.match(subjectRecovery, /v_existing\.actor_user_id<>p_actor_user_id or v_existing\.reason<>v_reason/);
+  assert.match(subjectRecovery, /v_processing\.installment_obligation_id,v_processing\.orchestration_actor_user_id/);
+  assert.match(subjectRecovery, /p\.tenant_id=p_tenant_id and p\.id=p_processing_id/);
+  assert.match(subjectRecovery, /insert into public\.platform_admin_audit/);
+  assert.doesNotMatch(subjectRecovery, /cron\.schedule|net\.http_post|create trigger[^;]*sellertray_commercial_orders/i);
 });
