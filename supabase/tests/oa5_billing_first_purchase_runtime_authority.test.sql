@@ -179,6 +179,19 @@ set purchase=public.create_sellertray_initial_installment_purchase_merchant(
   f.purchase_command_id,
   f.owner_user_id
 );
+-- Real Merchant first-purchase entry now owns automatic exact registration
+-- and one managed preparation pass. Its result is independent of acceptance
+-- and payment. A missing template is a recoverable exception, not legacy.
+select extensions.ok(
+ (select count(*)=1 and bool_and(p.subject_kind='installment_obligation'
+   and p.subject_id=(f.purchase->>'installmentObligationId')::uuid
+   and p.orchestration_actor_user_id=f.owner_user_id
+   and p.status in ('resolved','retryable','manual_attention'))
+  from public.sellertray_agreement_package_processing p
+  where p.tenant_id=f.tenant_id and p.commercial_order_id=(f.purchase->>'commercialOrderId')::uuid),
+ 'Fresh Owner purchase automatically registers and attempts its exact installment document')
+from oa5_billing_runtime_fixture f;
+
 
 select extensions.ok(
   (select purchase->>'commercialOrderId' is not null

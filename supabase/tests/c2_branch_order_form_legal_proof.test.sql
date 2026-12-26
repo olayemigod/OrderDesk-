@@ -178,6 +178,18 @@ update c2_legal_proof_fixture f set
 update c2_legal_proof_fixture f set
  wrong_package_id=public.create_sellertray_agreement_package(f.tenant_id,f.form_id,f.later_master_id);
 
+-- Completed native creation must already have one durable whole-order
+-- registration, even before any template or Master is available.
+select extensions.ok(
+ (select count(*)=1 and bool_and(p.subject_kind='commercial_order'
+    and p.subject_id=(f.order_result->>'commercialOrderId')::uuid
+    and p.installment_obligation_id is null and p.status='pending' and p.attempt_count=0
+    and p.orchestration_actor_user_id=f.admin_id)
+  from public.sellertray_agreement_package_processing p
+  where p.tenant_id=f.tenant_id and p.commercial_order_id=(f.order_result->>'commercialOrderId')::uuid),
+ 'Completed C2 creation registers exactly one whole-order processing subject')
+from c2_legal_proof_fixture f;
+
 -- Private producer/worker proof. Keep this separate from the original
 -- manually registered exception so the existing compatibility assertions
 -- remain unchanged. No scheduler or hosted test identities are used.
@@ -275,13 +287,11 @@ select extensions.ok(
 
 -- Recovery contract: simulate a previously registered zero-touch exception.
 -- No scheduler, provider call, accepted document, or live entitlement is fabricated.
-insert into public.sellertray_agreement_package_processing(
- tenant_id,commercial_order_id,subject_kind,subject_id,order_form_family,
- orchestration_actor_user_id,status,attempt_count,last_result_code)
-select tenant_id,(order_result->>'commercialOrderId')::uuid,'commercial_order',
- (order_result->>'commercialOrderId')::uuid,'subscription_order',admin_id,
- 'retryable',1,'master_agreement_missing'
-from c2_legal_proof_fixture;
+update public.sellertray_agreement_package_processing p
+set status='retryable',attempt_count=1,last_result_code='master_agreement_missing'
+from c2_legal_proof_fixture f
+where p.tenant_id=f.tenant_id and p.commercial_order_id=(f.order_result->>'commercialOrderId')::uuid
+  and p.subject_kind='commercial_order' and p.installment_obligation_id is null;
 
 select extensions.ok(
  not has_function_privilege('anon','public.get_sellertray_order_forms_admin(uuid,uuid)','EXECUTE')
@@ -1477,6 +1487,16 @@ update expansion x set purchase=(public.create_sellertray_c2_branch_commercial_o
  'installmentTemplateId',(select id from public.sellertray_installment_schedule_templates where template_code='custom_c2_payment_proof'))),
  'expansion-'||left(x.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)->>'commercialOrderId')::uuid
  from c2_legal_proof_fixture f;
+select extensions.ok(
+ (select count(*)=1 and bool_and(p.subject_id=x.purchase and p.installment_obligation_id is null
+    and p.status='pending' and p.attempt_count=0)
+  from public.sellertray_agreement_package_processing p
+  where p.tenant_id=x.tenant_id and p.commercial_order_id=x.purchase)
+ and (select count(*)=2 from public.sellertray_branch_commercial_order_subjects b
+  where b.tenant_id=x.tenant_id and b.commercial_order_id=x.purchase),
+ 'Multi-Branch purchase registers one complete legal subject, not one per schedule or Branch')
+from expansion x;
+
 update expansion x set form_id=public.issue_sellertray_commercial_order_form_admin(
  x.tenant_id,x.purchase,null,f.template_id,'expansion-form-'||left(x.tenant_id::text,8),null,
  'Expansion Branch purchase',f.admin_id) from c2_legal_proof_fixture f;
