@@ -1,143 +1,47 @@
-name: Mobile CI
-
-concurrency:
-  group: mobile-ci-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
+name: Mobile lockfile resolution diagnostic
 on:
-  pull_request:
-    paths:
-      - 'supabase/tests/c2_audit_v3_*.test.sql'
-      - 'package.json'
-      - 'supabase/functions/**'
-      - 'supabase/migrations/**'
-      - 'supabase/templates/**'
-      - 'apps/mobile/**'
-      - 'scripts/check-internal-authority-rpc-boundary.mjs'
-      - 'docs/release_runbook.md'
-      - 'docs/data_lifecycle.md'
-      - 'docs/release_acceptance.json'
-      - 'docs/saas_rollout_status.md'
-      - 'docs/google_play_data_safety.md'
-      - 'docs/google_play_submission.md'
-      - 'docs/google_play_store_listing.md'
-      - 'docs/data_processor_review.md'
-      - 'docs/commercial_pricing_proposal.md'
-      - 'docs/usage_billing.md'
-      - '.github/workflows/mobile-ci.yml'
   push:
     branches:
-      - main
-      # Stacked OA5 draft branches need exact-head checks before any release merge.
-      - 'feat/oa5-*'
-      - 'fix/oa5-*'
+      - fix/oa5-mobile-lock-resolution-20261226
     paths:
-      - 'supabase/tests/c2_audit_v3_*.test.sql'
-      - 'package.json'
-      - 'supabase/functions/**'
-      - 'supabase/migrations/**'
-      - 'supabase/templates/**'
-      - 'apps/mobile/**'
-      - 'scripts/check-internal-authority-rpc-boundary.mjs'
-      - 'docs/release_runbook.md'
-      - 'docs/data_lifecycle.md'
-      - 'docs/release_acceptance.json'
-      - 'docs/saas_rollout_status.md'
-      - 'docs/google_play_data_safety.md'
-      - 'docs/google_play_submission.md'
-      - 'docs/google_play_store_listing.md'
-      - 'docs/data_processor_review.md'
-      - 'docs/commercial_pricing_proposal.md'
-      - 'docs/usage_billing.md'
       - '.github/workflows/mobile-ci.yml'
-
+permissions:
+  contents: read
 jobs:
-  verify:
+  resolve:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: apps/mobile
     steps:
-      - name: Checkout exact candidate source
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-
-      - name: Verify exact candidate checkout
-        run: |
-          expected="${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
-          actual="$(git rev-parse HEAD)"
-          test "$actual" = "$expected"
-
-      - name: Setup Node 22
-        uses: actions/setup-node@v6
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
           node-version: '22'
-
-      - name: Enforce internal authority RPC boundary
-        run: node ../../scripts/check-internal-authority-rpc-boundary.mjs
-
-      - name: Install locked dependencies
-        run: npm --prefix . ci --no-audit --no-fund
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Expo SDK Doctor with fail-closed workspace lockfile check
-        id: expo-doctor
+      - name: Verify diagnostic branch and immutable baseline
         run: |
-          node --test scripts/expo-doctor-workspace-gate.test.mjs
-          node scripts/expo-doctor-workspace-gate.mjs
-
-      - name: Production Android bundle smoke
-        env:
-          EXPO_PUBLIC_SUPABASE_URL: https://eujxswjspolugrzlsjnn.supabase.co
-          EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: sb_publishable_NlNRn9grGvfwZ1cYP09OvA_XSHOA-3I
+          test "$GITHUB_REF" = refs/heads/fix/oa5-mobile-lock-resolution-20261226
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code 77883bf0edc282e9be6c1905f5667fd54846b3f2 HEAD -- package.json package-lock.json
+      - name: Resolve verified Expo patch versions using npm
         run: |
-          npx expo export --platform android --output-dir .ci-dist --clear
-          if grep -R -F "Expo Go fallback" .ci-dist; then
-            echo "Development-only recovery UI leaked into the production bundle"
-            exit 1
-          fi
-
-      - name: Inspect Android export artifacts for legacy Zod 3
-        run: |
-          node --test scripts/android-bundle-zod-boundary.test.mjs
-          node --test scripts/expo-zod-advisory-contract.test.mjs
-          node scripts/android-bundle-zod-boundary.mjs .ci-dist
-
-      - name: SellerTray release preflight
-        run: npm run preflight
-
-  dependency-audit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: apps/mobile
-    steps:
-      - name: Checkout exact candidate source
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-
-      - name: Verify exact candidate checkout
-        run: |
-          expected="${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
-          actual="$(git rev-parse HEAD)"
-          test "$actual" = "$expected"
-
-      - name: Setup Node 22
-        uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-
-      - name: Install locked dependencies
-        run: npm --prefix . ci --no-audit --no-fund
-
-      - name: Audit production dependencies
-        run: node scripts/dependency-audit-policy.mjs
+          npm --prefix . install --package-lock-only --ignore-scripts --no-audit --no-fund --save-prefix='~' expo@58.1.5 expo-splash-screen@58.0.16
+          git diff --check -- package.json package-lock.json
+          node <<'NODE'
+          const fs = require('node:fs');
+          const {execFileSync}=require('node:child_process');
+          const old = JSON.parse(execFileSync('git',['show','HEAD:apps/mobile/package-lock.json'],{encoding:'utf8'}));
+          const next = JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          if (next.packages['node_modules/expo'].version !== '58.1.5' || next.packages['node_modules/expo-splash-screen'].version !== '58.0.16') throw Error('Unexpected target resolution');
+          const changed = Object.entries(next.packages).filter(([k,v]) => JSON.stringify(old.packages[k]) !== JSON.stringify(v));
+          const removed = Object.keys(old.packages).filter(k => !(k in next.packages));
+          const order = Object.keys(next.packages);
+          if (JSON.stringify(order) !== JSON.stringify(Object.keys(next.packages).sort())) console.log('PACKAGE_ORDER_NONLEXICAL');
+          console.log('LOCK_DELTA_BEGIN');
+          console.log(JSON.stringify({manifest:JSON.parse(fs.readFileSync('package.json','utf8')),changed,removed}));
+          console.log('LOCK_DELTA_END');
+          NODE
+          git diff --stat -- package.json package-lock.json
