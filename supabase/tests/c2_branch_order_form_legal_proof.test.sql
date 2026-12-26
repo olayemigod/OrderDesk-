@@ -178,6 +178,73 @@ update c2_legal_proof_fixture f set
 update c2_legal_proof_fixture f set
  wrong_package_id=public.create_sellertray_agreement_package(f.tenant_id,f.form_id,f.later_master_id);
 
+-- Private producer/worker proof. Keep this separate from the original
+-- manually registered exception so the existing compatibility assertions
+-- remain unchanged. No scheduler or hosted test identities are used.
+select extensions.ok(
+ not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
+   where has_function_privilege(role_name,'sellertray_private.register_agreement_processing_internal(uuid,uuid,uuid)','EXECUTE')
+      or has_function_privilege(role_name,'sellertray_private.process_next_agreement_package_internal(uuid)','EXECUTE')),
+ 'Agreement registration and worker are owner-only');
+
+create function pg_temp.prove_agreement_queue_worker() returns jsonb language plpgsql as $proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ v_id uuid;
+ v_pending uuid;
+ v_order uuid;
+ v_first jsonb;
+ v_wait jsonb;
+ v_proof jsonb;
+ v_wrong_subject boolean:=false;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ begin
+   v_order:=(f.order_result->>'commercialOrderId')::uuid;
+   begin
+     perform sellertray_private.register_agreement_processing_internal(f.tenant_id,v_order,
+       (f.order_result->'subjects'->0->>'installmentObligationId')::uuid);
+   exception when check_violation then v_wrong_subject:=true;
+   end;
+   v_id:=sellertray_private.register_agreement_processing_internal(f.tenant_id,v_order,null);
+   v_first:=sellertray_private.process_next_agreement_package_internal(f.tenant_id);
+   select jsonb_build_object(
+     'exactSubject',v_wrong_subject and (select count(*)=1 from public.sellertray_agreement_package_processing where tenant_id=f.tenant_id and commercial_order_id=v_order),
+     'pinned',v_first->>'agreementPackageId'=f.reviewed_package_id::text,
+     'resolved',v_first->>'processingStatus'='resolved',
+     'registrationReplay',v_id=sellertray_private.register_agreement_processing_internal(f.tenant_id,v_order,null),
+     'oneAttempt',(select attempt_count=1 from public.sellertray_agreement_package_processing where id=v_id),
+     'noSecondWork',sellertray_private.process_next_agreement_package_internal(f.tenant_id) @> '{"processed":0}',
+     'isolated',sellertray_private.process_next_agreement_package_internal(f.other_tenant_id) @> '{"processed":0}'
+   ) into v_proof;
+
+   v_order:=(public.create_sellertray_c2_branch_commercial_order(
+     f.tenant_id,'NGN',jsonb_build_array(jsonb_build_object(
+       'branchId',f.branch_id,'planProfileVersionId',f.plan_version_id,
+       'billingCycle','yearly','setupRequired',true)),
+     'c2-worker-wait-'||left(f.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)->>'commercialOrderId')::uuid;
+   v_pending:=sellertray_private.register_agreement_processing_internal(f.tenant_id,v_order,null);
+   v_wait:=sellertray_private.process_next_agreement_package_internal(f.tenant_id);
+   v_proof:=v_proof||jsonb_build_object(
+     'waitMaster',v_wait @> '{"processingStatus":"retryable","status":"master_acceptance_required"}',
+     'noForm',not exists(select 1 from public.sellertray_commercial_order_forms where tenant_id=f.tenant_id and commercial_order_id=v_order),
+     'noAttempt',(select attempt_count=0 and next_retry_at>now() from public.sellertray_agreement_package_processing where id=v_pending),
+     'notDue',sellertray_private.process_next_agreement_package_internal(f.tenant_id) @> '{"processed":0}',
+     'noSubscription',not exists(select 1 from public.sellertray_branch_subscriptions where tenant_id=f.tenant_id)
+   );
+   raise exception 'Rollback queue worker proof' using errcode='ZX910';
+ exception when sqlstate 'ZX910' then return v_proof;
+ end;
+end;
+$proof$;
+create temp table c2_queue_worker_proof as select pg_temp.prove_agreement_queue_worker() proof;
+select extensions.ok(proof @> '{"exactSubject":true,"pinned":true,"resolved":true,"registrationReplay":true,"oneAttempt":true,"noSecondWork":true,"isolated":true}',
+ 'Private worker resolves the exact C2 whole order without duplicate attempts or another Business effect')
+from c2_queue_worker_proof;
+select extensions.ok(proof @> '{"waitMaster":true,"noForm":true,"noAttempt":true,"notDue":true,"noSubscription":true}',
+ 'Missing current Master acceptance waits without manufacturing legal evidence or consuming a preparation attempt')
+from c2_queue_worker_proof;
+
 -- Recovery contract: simulate a previously registered zero-touch exception.
 -- No scheduler, provider call, accepted document, or live entitlement is fabricated.
 insert into public.sellertray_agreement_package_processing(
