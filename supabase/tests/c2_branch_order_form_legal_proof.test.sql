@@ -195,6 +195,10 @@ declare
  v_order uuid;
  v_first jsonb;
  v_wait jsonb;
+ v_manual jsonb;
+ v_replay jsonb;
+ v_direct jsonb;
+ v_cmd uuid:=gen_random_uuid();
  v_proof jsonb;
  v_wrong_subject boolean:=false;
 begin
@@ -225,7 +229,16 @@ begin
      'c2-worker-wait-'||left(f.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)->>'commercialOrderId')::uuid;
    v_pending:=sellertray_private.register_agreement_processing_internal(f.tenant_id,v_order,null);
    v_wait:=sellertray_private.process_next_agreement_package_internal(f.tenant_id);
+   v_direct:=public.ensure_sellertray_agreement_package_for_commercial_order(f.tenant_id,v_order,null,f.admin_id);
+   v_manual:=public.reconcile_sellertray_agreement_processing_subject_admin(
+     f.tenant_id,v_pending,f.admin_id,'QA recovery waits for Master',v_cmd);
+   v_replay:=public.reconcile_sellertray_agreement_processing_subject_admin(
+     f.tenant_id,v_pending,f.admin_id,'QA recovery waits for Master',v_cmd);
    v_proof:=v_proof||jsonb_build_object(
+     'directWait',v_direct @> '{"status":"master_acceptance_required","ready":false}',
+     'manualWait',v_manual @> '{"status":"master_acceptance_required","processingStatus":"retryable","idempotentReplay":false}',
+     'manualReplay',v_replay @> '{"idempotentReplay":true}' and v_manual-'idempotentReplay'=v_replay-'idempotentReplay',
+     'oneManualAudit',(select count(*)=1 from public.platform_admin_audit where tenant_id=f.tenant_id and detail->>'commandId'=v_cmd::text),
      'waitMaster',v_wait @> '{"processingStatus":"retryable","status":"master_acceptance_required"}',
      'noForm',not exists(select 1 from public.sellertray_commercial_order_forms where tenant_id=f.tenant_id and commercial_order_id=v_order),
      'noAttempt',(select attempt_count=0 and next_retry_at>now() from public.sellertray_agreement_package_processing where id=v_pending),
@@ -241,7 +254,7 @@ create temp table c2_queue_worker_proof as select pg_temp.prove_agreement_queue_
 select extensions.ok(proof @> '{"exactSubject":true,"pinned":true,"resolved":true,"registrationReplay":true,"oneAttempt":true,"noSecondWork":true,"isolated":true}',
  'Private worker resolves the exact C2 whole order without duplicate attempts or another Business effect')
 from c2_queue_worker_proof;
-select extensions.ok(proof @> '{"waitMaster":true,"noForm":true,"noAttempt":true,"notDue":true,"noSubscription":true}',
+select extensions.ok(proof @> '{"waitMaster":true,"directWait":true,"manualWait":true,"manualReplay":true,"oneManualAudit":true,"noForm":true,"noAttempt":true,"notDue":true,"noSubscription":true}',
  'Missing current Master acceptance waits without manufacturing legal evidence or consuming a preparation attempt')
 from c2_queue_worker_proof;
 
