@@ -193,6 +193,86 @@ set master_acceptance_id=public.accept_sellertray_master_agreement(
  jsonb_build_object('authority_confirmed',true,'channel','merchant_web'),
  gen_random_uuid(),f.owner_id);
 
+-- Roll back the staged merchant command proof so neither the existing legal
+-- lifecycle nor the committed two-session dispatcher fixture is altered.
+create function pg_temp.prove_merchant_branch_purchase() returns jsonb language plpgsql as $merchant_proof$
+declare
+  f c2_legal_proof_fixture%rowtype;
+  v_branch uuid:=gen_random_uuid();
+  v_cmd uuid:=gen_random_uuid();
+  v_offer jsonb;
+  v_first jsonb;
+  v_replay jsonb;
+  v_result jsonb;
+  v_owner_denied boolean:=false;
+  v_stale_denied boolean:=false;
+  v_conflict_denied boolean:=false;
+  v_duplicate_denied boolean:=false;
+  v_master_denied boolean:=false;
+begin
+  select * into strict f from c2_legal_proof_fixture;
+  begin
+    insert into public.branches(id,tenant_id,code,name,is_default,is_active)
+    values(v_branch,f.tenant_id,'MBP','Merchant Branch proof',false,true);
+    select a into strict v_offer from jsonb_array_elements(
+      public.get_sellertray_branch_purchase_preview_service(f.tenant_id,v_branch,f.owner_id)->'options') a
+      where a->>'planVersionId'=f.plan_version_id::text and a->>'currency'='NGN'
+        and a->>'isDefault'='true';
+    begin
+      perform sellertray_private.create_merchant_branch_purchase_internal(f.tenant_id,v_branch,v_offer,v_cmd,f.outsider_id);
+    exception when insufficient_privilege then v_owner_denied:=true;
+    end;
+    begin
+      perform sellertray_private.create_merchant_branch_purchase_internal(f.tenant_id,v_branch,
+        v_offer||'{"totalAmount":1}'::jsonb,v_cmd,f.owner_id);
+    exception when check_violation then v_stale_denied:=true;
+    end;
+    v_first:=sellertray_private.create_merchant_branch_purchase_internal(f.tenant_id,v_branch,v_offer,v_cmd,f.owner_id);
+    v_replay:=sellertray_private.create_merchant_branch_purchase_internal(f.tenant_id,v_branch,v_offer,v_cmd,f.owner_id);
+    begin
+      perform sellertray_private.create_merchant_branch_purchase_internal(f.tenant_id,v_branch,
+        v_offer||'{"totalAmount":1}'::jsonb,v_cmd,f.owner_id);
+    exception when unique_violation then v_conflict_denied:=true;
+    end;
+    begin
+      perform sellertray_private.create_merchant_branch_purchase_internal(f.tenant_id,v_branch,v_offer,gen_random_uuid(),f.owner_id);
+    exception when check_violation then v_duplicate_denied:=true;
+    end;
+    begin
+      perform sellertray_private.create_merchant_branch_purchase_internal(f.other_tenant_id,
+        (select id from public.branches where tenant_id=f.other_tenant_id and is_default),v_offer,gen_random_uuid(),f.outsider_id);
+    exception when check_violation then v_master_denied:=true;
+    end;
+    v_result:=jsonb_build_object(
+      'ownerDenied',v_owner_denied,'staleDenied',v_stale_denied,'conflictDenied',v_conflict_denied,
+      'duplicateDenied',v_duplicate_denied,'masterDenied',v_master_denied,
+      'exactReplay',v_first->>'commercialOrderId'=v_replay->>'commercialOrderId'
+        and v_first->>'idempotentReplay'='false' and v_replay->>'idempotentReplay'='true',
+      'total',v_first->>'totalGrossAmount'=v_offer->>'totalAmount'
+        or (v_first->>'totalGrossAmount')::numeric=(v_offer->>'totalAmount')::numeric,
+      'oneOrder',(select count(*)=1 from public.sellertray_branch_commercial_order_subjects
+        where tenant_id=f.tenant_id and branch_id=v_branch),
+      'oneRegistration',(select count(*)=1 and bool_and(status='pending' and attempt_count=0)
+        from public.sellertray_agreement_package_processing where tenant_id=f.tenant_id
+          and commercial_order_id=(v_first->>'commercialOrderId')::uuid),
+      'noTerm',not exists(select 1 from public.sellertray_branch_subscriptions where tenant_id=f.tenant_id and branch_id=v_branch),
+      'noPayment',not exists(select 1 from public.sellertray_commercial_installment_payment_confirmations
+        where tenant_id=f.tenant_id and commercial_order_id=(v_first->>'commercialOrderId')::uuid),
+      'noLegacyChange',f.legacy_before=(select to_jsonb(s) from public.tenant_subscriptions s where s.tenant_id=f.tenant_id)
+    );
+    raise exception 'Rollback merchant Branch purchase proof' using errcode='ZX912';
+  exception when sqlstate 'ZX912' then return v_result;
+  end;
+end;
+$merchant_proof$;
+select extensions.ok(pg_temp.prove_merchant_branch_purchase() @>
+ '{"ownerDenied":true,"staleDenied":true,"conflictDenied":true,"duplicateDenied":true,"masterDenied":true,"exactReplay":true,"total":true,"oneOrder":true,"oneRegistration":true,"noTerm":true,"noPayment":true,"noLegacyChange":true}',
+ 'Staged merchant Branch purchase binds reviewed terms, prevents duplicate commitments and preserves legal/payment/runtime separation');
+select extensions.ok(
+ not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.create_merchant_branch_purchase_internal(uuid,uuid,jsonb,uuid,uuid)','EXECUTE')),
+ 'Native merchant purchase command is owner-only until approved entry cutover');
+
 update c2_legal_proof_fixture f set
  reviewed_package_id=public.create_sellertray_agreement_package(f.tenant_id,f.form_id,f.master_id),
  later_master_id=public.publish_sellertray_master_agreement_admin(

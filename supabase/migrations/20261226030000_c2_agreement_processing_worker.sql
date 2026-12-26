@@ -1880,6 +1880,8 @@ begin
     'planVersionId',plan_id,'planName',display_name,'summary',merchant_summary,
     'billingCycle',cycle,'currency',currency,'subscriptionAmount',subscription_amount,
     'setupAmount',setup_amount,'totalAmount',total_amount,'templateId',template_id,
+    'subscriptionPriceVersionId',price_id,'setupPriceVersionId',setup_id,
+    'installmentPolicyVersionId',policy->'policyVersionId',
     'templateName',template_name,'isDefault',is_default,'installments',installments
   ) order by display_name,cycle,currency,is_default desc,template_name,template_id),'[]'::jsonb)
   into v_options from offers;
@@ -1891,5 +1893,115 @@ $preview$;
 revoke all on function public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid)
 from public,anon,authenticated;
 grant execute on function public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid) to service_role;
+
+-- Staged merchant purchase command. No public RPC, gateway route, scheduler
+-- or runtime switch invokes it. Qualify the commercial mutation independently
+-- before an approved cutover. First commitment only; renewal is a separate
+-- governed path with explicit subscriber-treatment policy.
+create or replace function sellertray_private.create_merchant_branch_purchase_internal(
+  p_tenant_id uuid,p_branch_id uuid,p_offer jsonb,p_command_id uuid,p_actor_user_id uuid
+) returns jsonb language plpgsql set search_path='' as $merchant_branch$
+declare
+  v_commitment jsonb;
+  v_reference text;
+  v_preview jsonb;
+  v_master uuid;
+  v_result jsonb;
+  v_order_id uuid;
+  v_obligation_id uuid;
+  v_actual_schedule jsonb;
+  v_price_id uuid;
+  v_setup_price_id uuid;
+  v_policy_id uuid;
+begin
+  if p_tenant_id is null or p_branch_id is null or p_command_id is null
+     or p_actor_user_id is null or jsonb_typeof(p_offer) is distinct from 'object' then
+    raise exception 'Business, Branch, reviewed offer and purchase command are required' using errcode='22023';
+  end if;
+  -- Same Business lock as the existing first-purchase entry. Recheck
+  -- membership after acquiring it; no concurrent merchant entry may create
+  -- a second commitment for the same Branch.
+  perform 1 from public.tenants t where t.id=p_tenant_id and t.retired_at is null for update;
+  if not found or not exists(select 1 from public.tenant_members m
+      where m.tenant_id=p_tenant_id and m.user_id=p_actor_user_id and m.role='owner')
+    or not public.sellertray_user_can_read_branch(p_tenant_id,p_branch_id,p_actor_user_id) then
+    raise exception 'Only the Business Owner can prepare this Branch purchase' using errcode='42501';
+  end if;
+  v_reference:='ST-BRANCH-'||upper(replace(p_tenant_id::text,'-',''))||'-'||upper(replace(p_command_id::text,'-',''));
+  -- Bind reviewed offer, including exact effective price/policy identities,
+  -- to the existing canonical creation fingerprint. These extra facts are
+  -- not pricing inputs; the canonical creator still resolves its own facts.
+  v_commitment:=jsonb_build_array(jsonb_build_object(
+    'branchId',p_branch_id,'planProfileVersionId',p_offer->'planVersionId',
+    'billingCycle',p_offer->'billingCycle','installmentTemplateId',p_offer->'templateId',
+    'setupRequired',nullif(p_offer->>'setupPriceVersionId','') is not null,
+    'reviewedOffer',p_offer));
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+    'sellertray-c2-commercial-order|'||p_tenant_id::text||'|'||p_command_id::text,0));
+  if exists(select 1 from public.sellertray_commercial_orders o
+    where o.tenant_id=p_tenant_id and o.creation_command_id=p_command_id) then
+    -- Do not reprice, reissue, or reopen a cancelled purchase on exact replay.
+    return public.create_sellertray_c2_branch_commercial_order(
+      p_tenant_id,p_offer->>'currency',v_commitment,v_reference,p_command_id,'merchant',p_actor_user_id);
+  end if;
+  v_master:=public.resolve_sellertray_master_agreement_version_id(now());
+  if v_master is null or not exists(select 1 from public.sellertray_master_agreement_acceptances a
+    where a.tenant_id=p_tenant_id and a.agreement_version_id=v_master) then
+    raise exception 'Accept the current SellerTray Master Agreement before preparing this purchase' using errcode='23514';
+  end if;
+  -- No assumption about grandfathering or renewal. Existing terms and
+  -- historical Branch commitments require the dedicated renewal/recovery path.
+  if exists(select 1 from public.sellertray_branch_subscriptions s
+      where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id)
+    or exists(select 1 from public.sellertray_commercial_order_price_snapshots l
+      where l.tenant_id=p_tenant_id and l.branch_id=p_branch_id
+        and l.line_type in ('branch_subscription','branch_setup')
+        and not exists(select 1 from public.sellertray_commercial_purchase_cancellations c
+          where c.tenant_id=l.tenant_id and c.commercial_order_id=l.commercial_order_id)) then
+    raise exception 'This Branch already has a commercial commitment; use its existing purchase or governed renewal' using errcode='23514';
+  end if;
+  v_preview:=public.get_sellertray_branch_purchase_preview_service(p_tenant_id,p_branch_id,p_actor_user_id);
+  if not exists(select 1 from jsonb_array_elements(v_preview->'options') a where a=p_offer) then
+    raise exception 'Branch offer has changed; refresh and review current commercial terms' using errcode='23514';
+  end if;
+  v_result:=public.create_sellertray_c2_branch_commercial_order(
+    p_tenant_id,p_offer->>'currency',v_commitment,v_reference,p_command_id,'merchant',p_actor_user_id);
+  v_order_id:=(v_result->>'commercialOrderId')::uuid;
+  v_obligation_id:=(v_result->'subjects'->0->>'installmentObligationId')::uuid;
+  select l.source_price_version_id into strict v_price_id
+    from public.sellertray_commercial_order_price_snapshots l
+    where l.tenant_id=p_tenant_id and l.commercial_order_id=v_order_id
+      and l.branch_id=p_branch_id and l.line_type='branch_subscription';
+  select l.source_price_version_id into v_setup_price_id
+    from public.sellertray_commercial_order_price_snapshots l
+    where l.tenant_id=p_tenant_id and l.commercial_order_id=v_order_id
+      and l.branch_id=p_branch_id and l.line_type='branch_setup';
+  select c.policy_version_id into strict v_policy_id
+    from public.sellertray_installment_contract_snapshots c
+    where c.tenant_id=p_tenant_id and c.commercial_order_id=v_order_id
+      and c.installment_obligation_id=v_obligation_id;
+  select jsonb_agg(jsonb_build_object('sequence',s.sequence_no,'amount',s.amount_due,
+      'percentage',s.percentage,'dueOffsetDays',case when s.due_at is null then null
+        else extract(epoch from s.due_at-o.ordered_at)/86400 end)
+      order by s.sequence_no) into v_actual_schedule
+    from public.sellertray_commercial_installment_schedule s
+    join public.sellertray_commercial_orders o on o.tenant_id=s.tenant_id and o.id=v_order_id
+    where s.tenant_id=p_tenant_id and s.installment_obligation_id=v_obligation_id;
+  -- Check the persisted commercial authority, not merely the preview. Any
+  -- difference (including a concurrent configuration publication) aborts
+  -- the entire purchase and its processing registration.
+  if v_price_id is distinct from (p_offer->>'subscriptionPriceVersionId')::uuid
+    or v_setup_price_id is distinct from (p_offer->>'setupPriceVersionId')::uuid
+    or v_policy_id is distinct from (p_offer->>'installmentPolicyVersionId')::uuid
+    or (v_result->>'totalGrossAmount')::numeric is distinct from (p_offer->>'totalAmount')::numeric
+    or v_actual_schedule is distinct from p_offer->'installments'
+    or v_result->'subjects'->0->>'installmentTemplateId' is distinct from p_offer->>'templateId' then
+    raise exception 'Branch offer changed during purchase preparation; refresh and review current commercial terms' using errcode='23514';
+  end if;
+  return v_result;
+end;
+$merchant_branch$;
+revoke all on function sellertray_private.create_merchant_branch_purchase_internal(uuid,uuid,jsonb,uuid,uuid)
+from public,anon,authenticated,service_role;
 
 commit;
