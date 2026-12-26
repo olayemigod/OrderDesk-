@@ -2052,6 +2052,104 @@ select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated')
  or has_function_privilege(role_name,'sellertray_private.resolve_branch_grandfather_command_internal(uuid,uuid,uuid,uuid,uuid,text,text,timestamptz)','EXECUTE')),
  'Renewal treatment decision, receipt and command remain private until approved entry');
 
+-- Qualify a different plan at the next term boundary, independently of the
+-- unchanged-price end-to-end fixture. All synthetic changes roll back.
+create function pg_temp.prove_branch_plan_migration() returns jsonb language plpgsql as $migration_proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ r renewal%rowtype;
+ v_plan uuid:=gen_random_uuid();
+ v_version uuid:=gen_random_uuid();
+ v_price uuid:=gen_random_uuid();
+ v_offer jsonb;
+ v_impact jsonb;
+ v_decision uuid;
+ v_result jsonb;
+ v_order uuid;
+ v_form uuid;
+ v_package uuid;
+ v_term public.sellertray_branch_subscriptions%rowtype;
+ v_method uuid;
+ v_unapproved boolean:=false;
+ v_stale boolean:=false;
+ v_preview boolean;
+ v_proof jsonb;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select * into strict r from renewal;
+ begin
+   insert into public.sellertray_plan_profiles(id,code,default_display_name,status,created_by_user_id)
+     values(v_plan,'c2_legal_migration','Synthetic next plan','active',f.admin_id);
+   insert into public.sellertray_plan_profile_versions(id,plan_profile_id,version,status,display_name,description,merchant_summary,
+     allowed_billing_cycles,effective_from,change_reason,created_by_user_id,published_by_user_id,published_at)
+     values(v_version,v_plan,1,'published','Synthetic next plan','Synthetic plan for boundary proof','Next plan',
+       array['yearly']::text[],now()-interval '1 day','Synthetic migration proof',f.admin_id,f.admin_id,now());
+   insert into public.sellertray_commercial_price_versions(id,price_kind,charge_type_code,plan_profile_version_id,
+     billing_cycle,currency,gross_amount,effective_from,status,change_reason,created_by_user_id,approved_by_user_id,approved_at,price_scope)
+     values(v_price,'subscription','branch_subscription',v_version,'yearly','NGN',11000,now()-interval '1 day','published',
+       'Synthetic migration price',f.admin_id,f.admin_id,now(),'standard');
+   select a into strict v_offer from jsonb_array_elements(public.get_sellertray_branch_purchase_preview_service(
+     r.tenant_id,r.branch_id,f.owner_id)->'options') a where a->>'subscriptionPriceVersionId'=v_price::text and a->>'isDefault'='true';
+   begin
+     perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,gen_random_uuid(),f.owner_id);
+   exception when check_violation then v_unapproved:=true;
+   end;
+   v_impact:=sellertray_private.branch_plan_impact_internal(f.plan_version_id,v_version);
+   perform set_config('request.jwt.claim.sub',f.admin_id::text,true);
+   perform set_config('request.jwt.claim.role','authenticated',true);
+   perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal2')::text,true);
+   begin
+     perform sellertray_private.record_branch_plan_migration_internal(r.tenant_id,r.prior_id,v_price,
+       'Synthetic stale impact',gen_random_uuid(),v_impact||'{"usageVerified":true}'::jsonb);
+   exception when check_violation then v_stale:=true;
+   end;
+   v_decision:=sellertray_private.record_branch_plan_migration_internal(r.tenant_id,r.prior_id,v_price,
+     'Synthetic plan migration approval',gen_random_uuid(),v_impact);
+   v_preview:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal') @>
+     jsonb_build_object('options',jsonb_build_array(v_offer),'planMigrationImpact',v_impact);
+   v_result:=sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,gen_random_uuid(),f.owner_id);
+   v_order:=(v_result->>'commercialOrderId')::uuid;
+   perform set_config('request.jwt.claim.role','service_role',true);
+   perform set_config('request.jwt.claim.sub','',true);
+   perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+   v_form:=public.issue_sellertray_commercial_order_form_admin(r.tenant_id,v_order,null,f.template_id,
+     'migration-form-'||left(r.tenant_id::text,8),null,'Synthetic plan migration',f.admin_id);
+   v_package:=public.create_sellertray_agreement_package(r.tenant_id,v_form,f.later_master_id);
+   perform set_config('request.jwt.claim.role','authenticated',true);
+   perform set_config('request.jwt.claim.sub',f.owner_id::text,true);
+   perform set_config('request.jwt.claims',jsonb_build_object('sub',f.owner_id,'role','authenticated','aal','aal2')::text,true);
+   perform public.confirm_sellertray_agreement_package_reviewed(r.tenant_id,v_form,v_package,
+     (select package_fingerprint from public.sellertray_agreement_packages where id=v_package),
+     'Business Owner','{"authority_confirmed":true}',gen_random_uuid(),f.owner_id);
+   perform set_config('request.jwt.claim.role','service_role',true);
+   perform set_config('request.jwt.claim.sub','',true);
+   perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+   select s.* into strict v_term from public.sellertray_branch_subscriptions s
+     where s.tenant_id=r.tenant_id and s.commercial_order_id=v_order;
+   select method into strict v_method from earned;
+   perform public.select_sellertray_commercial_payment_method(r.tenant_id,v_term.installment_obligation_id,v_method,gen_random_uuid(),f.admin_id);
+   perform public.record_sellertray_c2_direct_payment_confirmation(r.tenant_id,v_term.installment_obligation_id,v_method,
+     'migration-'||left(r.tenant_id::text,8),11000,now(),'Synthetic prepaid migration','{}',gen_random_uuid(),f.admin_id);
+   set constraints public.c2_after_direct_confirmation immediate;
+   v_proof:=jsonb_build_object('unapprovedDenied',v_unapproved,'staleImpactDenied',v_stale,'preview',v_preview,
+     'exactPrice',(v_result->>'totalGrossAmount')::numeric=11000,
+     'receipt',sellertray_private.branch_plan_migration_receipt_valid_internal(r.tenant_id,v_order,r.prior_id,r.branch_id,v_version),
+     'pending',exists(select 1 from public.sellertray_branch_subscriptions s
+       join sellertray_private.prepaid_branch_renewals q on q.successor_id=s.id
+       where s.id=v_term.id and s.lifecycle_status='pending' and s.activated_at is null and q.due_at=r.deadline
+         and s.plan_profile_version_id=v_version),
+     'historyUnchanged',r.old_a=(select to_jsonb(s) from expansion_terms s where s.id=r.prior_id)
+       and r.old_b=(select to_jsonb(s) from expansion_terms s where s.branch_id<>r.branch_id),
+     'noEarlyActivation',sellertray_private.process_due_branch_renewals_internal(r.tenant_id,10) @> '{"processed":0,"activated":0}');
+   raise exception 'Rollback plan migration proof' using errcode='ZX916';
+ exception when sqlstate 'ZX916' then return v_proof;
+ end;
+end;
+$migration_proof$;
+select extensions.ok(pg_temp.prove_branch_plan_migration() @>
+ '{"unapprovedDenied":true,"staleImpactDenied":true,"preview":true,"exactPrice":true,"receipt":true,"pending":true,"historyUnchanged":true,"noEarlyActivation":true}',
+ 'Explicit nonrestrictive plan change needs exact reviewed impact, settles at the next Branch anniversary and preserves history');
+
 -- Drive the existing end-to-end prepaid renewal proof through the new
 -- staged Owner command rather than the lower-level system creator.
 alter table renewal add column reviewed_offer jsonb, add column command_id uuid default gen_random_uuid();

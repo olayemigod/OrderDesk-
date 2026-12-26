@@ -65,6 +65,11 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
       <p>{renewalMessages[text(renewal.status)] || 'Renewal status is unavailable.'}</p>
       {due && Number.isFinite(due.getTime()) ? <p className="muted">Current term ends: {due.toLocaleDateString('en-NG')}</p> : null}
       {renewal.currentSubscriptionAmount != null ? <p>Current subscription: {money(renewal.currentSubscriptionAmount,text(renewal.currency))}</p> : null}
+      {record(renewal.planMigrationImpact).targetPlanVersionId ? <div className="role-lock">
+        <strong>Approved change at your next renewal</strong>
+        <p className="muted">Your current plan remains unchanged until the term ends. No historical records will be removed. Usage verification is not yet available for restrictive changes.</p>
+        {rows(record(renewal.planMigrationImpact).limitChanges).map((change, index) => <p key={index}>{text(change.name)}: {change.priorUnlimited === true ? 'Unlimited' : String(change.priorLimit ?? 'Not specified')} → {change.targetUnlimited === true ? 'Unlimited' : String(change.targetLimit ?? 'Not specified')}</p>)}
+      </div> : null}
       {rows(renewal.options).map((offer) => <div className="access-card" key={[offer.planVersionId,offer.templateId,offer.currency].map(text).join(':')}>
         <span>{text(offer.planName)} · {text(offer.templateName)}</span>
         <strong>{money(offer.totalAmount,text(offer.currency))}</strong>
