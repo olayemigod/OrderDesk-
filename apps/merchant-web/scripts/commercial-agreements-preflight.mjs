@@ -19,6 +19,7 @@ const prepurchaseAuthority = read('../../supabase/functions/master-agreement-pre
 const commercialBilling = read('../../supabase/functions/commercial-billing/index.ts');
 const separationMigration = read('../../supabase/migrations/20261030173500_separate_master_agreement_order_form_confirmation.sql');
 const checkoutGate = read('../../supabase/migrations/20261030210000_order_form_checkout_confirmation_gate.sql');
+const producerMigration = read('../../supabase/migrations/20261226030000_c2_agreement_producer_and_retry.sql');
 const legacyAgreementApi = read('../../supabase/functions/commercial-agreements/index.ts');
 const failures = [];
 const requireValue = (condition, message) => { if (!condition) failures.push(message); };
@@ -158,6 +159,30 @@ requireValue(
 requireValue(excludes(billing, ['SERVICE_ROLE', 'SUPABASE_SECRET', "from('sellertray_commercial_payment_confirmations')"]), 'Billing must not bypass governed commercial authorities.');
 
 requireValue(billing.includes('<h2>Billing</h2>') && setup.includes('<h2>Setup & Activation</h2>') && agreements.includes('<h2>Agreements</h2>'), 'Commercial onboarding headings must match approved labels.');
+
+requireValue(
+  producerMigration.includes('on conflict (tenant_id,subject_kind,subject_id) do nothing')
+    && producerMigration.includes('perform public.enqueue_sellertray_agreement_package(p_tenant_id,v_order_id,null,p_actor_user_id)')
+    && producerMigration.includes('perform public.enqueue_sellertray_agreement_package(p_tenant_id,v_order_id,v_obligation_id,p_actor_user_id)')
+    && producerMigration.includes('create or replace function public.process_sellertray_agreement_package_retries')
+    && producerMigration.includes('perform public.lock_sellertray_commercial_order(v_candidate.tenant_id,v_candidate.commercial_order_id)')
+    && producerMigration.includes("v_current.status<>'retryable'")
+    && !producerMigration.includes('cron.schedule'),
+  'New purchases must queue exact subjects and the bounded service worker must preserve order-first locking without activating cron.',
+);
+requireValue(
+  commercialBilling.includes("stringValue(order.orderKind) === 'branch_commercial_v2'")
+    && commercialBilling.includes('candidate.isCurrent === true')
+    && commercialBilling.includes("isC2 || hasProcessing ? 'preparing' : 'legacy'")
+    && !commercialBilling.includes('sellertray_agreement_package_processing?select='),
+  'Merchant Billing must select current subject evidence and fail closed on missing C2 processing without a capped table scan.',
+);
+requireValue(
+  billing.includes("order.installmentObligationCount > 1")
+    && billing.includes('paymentReady = (order.orderFormState')
+    && billing.includes('&& !multiBranch'),
+  'Merchant Billing must keep the incomplete multi-Branch settlement card closed.',
+);
 
 const retiredGuardIndex = legacyAgreementApi.indexOf('if (RETIRED_AGREEMENT_MUTATIONS.has(action))');
 const legacyAcceptIndex = legacyAgreementApi.indexOf("if (action === 'merchant_accept')");

@@ -41,6 +41,8 @@ type CommercialOrder = {
   orderFormId: string | null;
   orderFormReference: string | null;
   orderFormState: OrderFormState;
+  orderKind: string | null;
+  installmentObligationCount: number;
   settlement: SettlementState;
   recoveryAvailable: boolean;
   purchaseDisposition: string;
@@ -93,7 +95,7 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
 
   async function pay(order: CommercialOrder) {
     const scheduleId = order.settlement.nextInstallmentScheduleId;
-    const paymentReady = order.orderFormState === 'confirmed' || order.orderFormState === 'legacy';
+    const paymentReady = (order.orderFormState === 'confirmed' || order.orderFormState === 'legacy') && order.installmentObligationCount <= 1;
     if (order.purchaseDisposition !== 'open' || !paymentReady || !center?.canPay || !scheduleId || order.settlement.outstandingAmount < 0.005 || payingOrderId) return;
     setPayingOrderId(order.commercialOrderId); setError(null); setMessage(null);
     const storageKey = checkoutStorageKey(tenantId, scheduleId);
@@ -147,7 +149,8 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
 
     {center && center.orders.length === 0 ? <article className="panel empty-state"><strong>No SellerTray purchase yet</strong><p>The Business Owner can choose a plan above to prepare the first purchase and its Order Form.</p></article> : center?.orders.map((order) => {
       const state = order.settlement;
-      const paymentReady = order.orderFormState === 'confirmed' || order.orderFormState === 'legacy';
+      const multiBranch = order.orderKind === 'branch_commercial_v2' && order.installmentObligationCount > 1;
+      const paymentReady = (order.orderFormState === 'confirmed' || order.orderFormState === 'legacy') && !multiBranch;
       const closed = order.purchaseDisposition !== 'open';
       const canPay = !closed && paymentReady && center.canPay && state.outstandingAmount >= 0.005 && Boolean(state.nextInstallmentScheduleId);
       return <article className="panel" key={order.commercialOrderId}>
@@ -155,12 +158,12 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
           <div><p className="eyebrow">{order.orderReference || 'SellerTray purchase'}</p><h3>{order.planCode ? `${title(order.planCode)} SellerTray` : 'SellerTray purchase'}</h3><p className="muted">Created {formatDate(order.orderedAt)}{order.billingCycle ? ` · ${title(order.billingCycle)} billing` : ''}</p></div>
           <span className="role-pill">{title((closed ? order.purchaseDisposition : state.settlementStatus).replaceAll('_', ' '))}</span>
         </div>
-        <div className="settings-grid two">
+        {multiBranch ? <div className="warning-banner">This purchase covers multiple Branches. Review its Order Form for the complete purchase. The Branch installment breakdown is being prepared in Billing; payment from this summary is unavailable.</div> : <div className="settings-grid two">
           <Fact label="Purchase total" value={money(state.grossAmount || order.grossAmount, order.currency)} />
           <Fact label="Discounts" value={money(state.approvedAdjustmentAmount, order.currency)} />
           <Fact label="Paid" value={money(state.totalConfirmedPaymentAmount, order.currency)} />
           <Fact label="Outstanding payable" value={money(order.collectibleOutstandingAmount, order.currency)} />
-        </div>
+        </div>}
 
         {closed ? <div className="governance-note">
           This purchase is {order.purchaseDisposition}. It is no longer payable. Original financial records remain available.
@@ -219,7 +222,7 @@ function parseCenter(value: unknown): BillingCenter {
     const recovery = record(row.purchaseRecovery);
     const recoveryAvailable = ['open', 'cancelled', 'replaced'].includes(String(recovery.purchaseDisposition));
     const purchaseDisposition = recoveryAvailable ? String(recovery.purchaseDisposition) : 'open';
-    return [{ recoveryAvailable, purchaseDisposition, collectibleOutstandingAmount: recoveryAvailable ? numberValue(recovery.collectibleOutstandingAmount) : settlement.outstandingAmount, replacementOrderId: stringOrNull(recovery.replacementOrderId), commercialOrderId, orderReference: String(row.orderReference ?? ''), orderedAt: String(row.orderedAt ?? ''), currency: String(row.currency ?? settlementRaw.currency ?? 'NGN'), grossAmount: numberValue(row.grossAmount), planCode: stringOrNull(row.planCode), billingCycle: stringOrNull(row.billingCycle), installmentObligationId: stringOrNull(row.installmentObligationId), orderFormId: stringOrNull(row.orderFormId), orderFormReference: stringOrNull(row.orderFormReference), orderFormState, settlement, adjustments: parseHistory(row.adjustments), directPayments: parseHistory(row.directPayments), gatewayPayments: parseHistory(row.gatewayPayments) } satisfies CommercialOrder];
+    return [{ recoveryAvailable, purchaseDisposition, collectibleOutstandingAmount: recoveryAvailable ? numberValue(recovery.collectibleOutstandingAmount) : settlement.outstandingAmount, replacementOrderId: stringOrNull(recovery.replacementOrderId), commercialOrderId, orderReference: String(row.orderReference ?? ''), orderedAt: String(row.orderedAt ?? ''), currency: String(row.currency ?? settlementRaw.currency ?? 'NGN'), grossAmount: numberValue(row.grossAmount), planCode: stringOrNull(row.planCode), billingCycle: stringOrNull(row.billingCycle), installmentObligationId: stringOrNull(row.installmentObligationId), orderFormId: stringOrNull(row.orderFormId), orderFormReference: stringOrNull(row.orderFormReference), orderFormState, orderKind: stringOrNull(row.orderKind), installmentObligationCount: numberValue(row.installmentObligationCount), settlement, adjustments: parseHistory(row.adjustments), directPayments: parseHistory(row.directPayments), gatewayPayments: parseHistory(row.gatewayPayments) } satisfies CommercialOrder];
   }) : [];
   return { tenantId: String(root.tenantId ?? ''), actorRole: root.actorRole === 'owner' ? 'owner' : 'manager', canPay: root.canPay === true, orders };
 }
@@ -231,3 +234,4 @@ function isUuid(value: string | null): value is string { return typeof value ===
 function money(value: number, currency: string) { try { return new Intl.NumberFormat('en-NG', { style: 'currency', currency: currency || 'NGN' }).format(value); } catch { return `${currency || 'NGN'} ${value.toLocaleString()}`; } }
 function formatDate(value: string) { if (!value) return '—'; const date = new Date(value); return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat('en-NG', { dateStyle: 'medium', timeStyle: 'short' }).format(date); }
 function title(value: string) { return value ? value.replace(/\b\w/g, (letter) => letter.toUpperCase()) : value; }
+

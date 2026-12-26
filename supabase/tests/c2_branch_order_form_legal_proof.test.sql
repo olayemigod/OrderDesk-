@@ -116,6 +116,15 @@ set order_result=public.create_sellertray_c2_branch_commercial_order(
   'c2-legal-'||substr(f.tenant_id::text,1,8),
   gen_random_uuid(),'system',f.admin_id);
 
+select extensions.ok((select count(*)=1 and min(p.attempt_count)=0
+ and min(p.status)='retryable' and min(p.last_result_code)='queued'
+ from public.sellertray_agreement_package_processing p
+ where p.tenant_id=f.tenant_id
+   and p.commercial_order_id=(f.order_result->>'commercialOrderId')::uuid
+   and p.installment_obligation_id is null),
+ 'A complete C2 order queues one whole-order Agreement Package without issuing evidence early')
+from c2_legal_proof_fixture f;
+
 update c2_legal_proof_fixture f set
  master_id=public.publish_sellertray_master_agreement_admin(
   'c2-legal-'||substr(f.tenant_id::text,1,8),
@@ -186,7 +195,9 @@ insert into public.sellertray_agreement_package_processing(
 select tenant_id,(order_result->>'commercialOrderId')::uuid,'commercial_order',
  (order_result->>'commercialOrderId')::uuid,'subscription_order',admin_id,
  'retryable',1,'master_agreement_missing'
-from c2_legal_proof_fixture;
+from c2_legal_proof_fixture
+on conflict (tenant_id,subject_kind,subject_id) do update set
+  status='retryable',attempt_count=1,last_result_code='master_agreement_missing';
 
 select extensions.ok(
  not has_function_privilege('anon','public.get_sellertray_order_forms_admin(uuid,uuid)','EXECUTE')
@@ -1765,5 +1776,37 @@ select extensions.ok((select b.contract=to_jsonb(c) and b.term=to_jsonb(s)
  join public.sellertray_branch_subscriptions s on s.installment_obligation_id=b.obligation),
  'Earlier signed contract, installment lines, payments, activation and anniversary remain byte-for-byte unchanged');
 
+select extensions.ok(
+ not has_function_privilege('anon','public.process_sellertray_agreement_package_retries(integer)','EXECUTE')
+ and not has_function_privilege('authenticated','public.process_sellertray_agreement_package_retries(integer)','EXECUTE')
+ and has_function_privilege('service_role','public.process_sellertray_agreement_package_retries(integer)','EXECUTE'),
+ 'Bounded Agreement Package retry is service-only');
+
+-- Isolate one due subject; no cron, provider, acceptance or payment event is needed.
+update public.sellertray_agreement_package_processing
+set next_retry_at=now()+interval '1 day'
+where status='retryable';
+create temp table c2_producer_worker_probe(branch_id uuid default gen_random_uuid(),purchase jsonb) on commit drop;
+insert into c2_producer_worker_probe default values;
+insert into public.branches(id,tenant_id,code,name,is_default,is_active)
+select w.branch_id,f.tenant_id,'WRK','Agreement worker test',false,true
+from c2_producer_worker_probe w cross join c2_legal_proof_fixture f;
+update c2_producer_worker_probe w set purchase=public.create_sellertray_c2_branch_commercial_order(
+ f.tenant_id,'NGN',jsonb_build_array(jsonb_build_object(
+   'branchId',w.branch_id,'planProfileVersionId',f.plan_version_id,
+   'billingCycle','yearly','setupRequired',true)),
+ 'c2-worker-'||left(f.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)
+from c2_legal_proof_fixture f;
+create temp table c2_worker_result as
+select public.process_sellertray_agreement_package_retries(1) result;
+select extensions.is((select (result->>'attempted')::integer from c2_worker_result),1,
+ 'The unscheduled worker processes at most one due subject');
+select extensions.ok((select p.attempt_count=1 and p.status in ('resolved','retryable','manual_attention')
+ from c2_producer_worker_probe w cross join c2_legal_proof_fixture f
+ join public.sellertray_agreement_package_processing p
+   on p.tenant_id=f.tenant_id and p.commercial_order_id=(w.purchase->>'commercialOrderId')::uuid),
+ 'Worker records the first managed attempt against the exact whole-order subject');
+
 select * from extensions.finish();
 rollback;
+
