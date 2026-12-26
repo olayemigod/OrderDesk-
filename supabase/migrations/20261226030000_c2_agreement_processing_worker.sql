@@ -459,8 +459,6 @@ begin
       where o.tenant_id=p_tenant_id and o.id=v_processing.commercial_order_id
         and o.order_kind='branch_commercial_v2' and v_processing.installment_obligation_id is not null) then
     v_code:='invalid_commercial_subject';
-  elsif v_processing.attempt_count>=8 then
-    v_code:='automatic_retry_limit_reached';
   end if;
   if v_code is not null then
     update public.sellertray_agreement_package_processing set status='manual_attention',
@@ -498,6 +496,18 @@ begin
       return jsonb_build_object('processed',1,'processingId',v_id,'processingStatus',
         case when v_confirmation_valid then 'resolved' else 'manual_attention' end);
     end if;
+  end if;
+
+  -- The retry budget limits new preparation, not recognition of already
+  -- confirmed immutable evidence. The confirmed-form branch above never
+  -- consumes an attempt or issues a replacement.
+  if v_processing.attempt_count>=8 then
+    update public.sellertray_agreement_package_processing set status='manual_attention',
+      last_result_code='automatic_retry_limit_reached',last_error_detail=null,
+      next_retry_at=null,resolved_at=null,updated_at=now()
+    where id=v_id and tenant_id=p_tenant_id;
+    return jsonb_build_object('processed',1,'processingId',v_id,
+      'processingStatus','manual_attention','status','automatic_retry_limit_reached');
   end if;
 
   -- Managed orchestration owns the common new-issuance prerequisite.
