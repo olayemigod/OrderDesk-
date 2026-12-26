@@ -1927,6 +1927,10 @@ declare
  v_withdraw_denied boolean:=false;
  v_conflict boolean:=false;
  v_replay boolean;
+ v_unapproved_preview boolean;
+ v_approved_preview boolean;
+ v_withdrawn_preview boolean;
+ v_pending_preview boolean;
 begin
  select * into strict f from c2_legal_proof_fixture;
  select * into strict r from renewal;
@@ -1940,6 +1944,8 @@ begin
    select a into strict v_offer from jsonb_array_elements(public.get_sellertray_branch_purchase_preview_service(
      r.tenant_id,r.branch_id,f.owner_id)->'options') a
      where a->>'subscriptionPriceVersionId'=v_price::text and a->>'isDefault'='true';
+   v_unapproved_preview:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal') @>
+     jsonb_build_object('predecessorId',r.prior_id,'status','subscriber_treatment_required','options','[]'::jsonb,'renewalEnabled',false);
    begin
      perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,v_renew_cmd,f.owner_id);
    exception when check_violation then v_denied:=true;
@@ -1953,12 +1959,16 @@ begin
    end;
    perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal2')::text,true);
    v_id:=sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,v_price,'Synthetic next renewal approval',v_cmd);
+   v_approved_preview:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal') @>
+     jsonb_build_object('predecessorId',r.prior_id,'status','offer_available','options',jsonb_build_array(v_offer),'renewalEnabled',false);
    v_replay:=v_id=sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,v_price,'Synthetic next renewal approval',v_cmd);
    begin
      perform sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,null,'Conflicting command facts',v_cmd);
    exception when unique_violation then v_conflict:=true;
    end;
    v_withdraw:=sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,null,'Synthetic withdrawal proof',gen_random_uuid());
+   v_withdrawn_preview:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal') @>
+     '{"status":"subscriber_treatment_required","options":[]}'::jsonb;
    begin
      perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,v_renew_cmd,f.owner_id);
    exception when check_violation then v_withdraw_denied:=true;
@@ -1967,7 +1977,11 @@ begin
    v_result:=sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,v_renew_cmd,f.owner_id);
    v_order:=(v_result->>'commercialOrderId')::uuid;
    perform sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,null,'Synthetic later withdrawal proof',gen_random_uuid());
+   v_pending_preview:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal') @>
+     '{"status":"renewal_pending","options":[]}'::jsonb;
    v_proof:=jsonb_build_object(
+     'previewUnapproved',v_unapproved_preview,'previewApproved',v_approved_preview,
+     'previewWithdrawn',v_withdrawn_preview,'previewPending',v_pending_preview,
      'unapprovedDenied',v_denied,'mfaDenied',v_mfa_denied,'withdrawnDenied',v_withdraw_denied,
      'decisionReplay',v_replay,'conflictDenied',v_conflict,
      'exactPrice',(v_result->>'totalGrossAmount')::numeric=9500,
@@ -1990,7 +2004,7 @@ begin
 end;
 $proof$;
 select extensions.ok(pg_temp.prove_renewal_price_treatment() @>
- '{"unapprovedDenied":true,"mfaDenied":true,"withdrawnDenied":true,"decisionReplay":true,"conflictDenied":true,"exactPrice":true,"receipt":true,"replayAfterWithdrawal":true,"historyUnchanged":true,"noTerm":true,"audit":true}',
+ '{"previewUnapproved":true,"previewApproved":true,"previewWithdrawn":true,"previewPending":true,"unapprovedDenied":true,"mfaDenied":true,"withdrawnDenied":true,"decisionReplay":true,"conflictDenied":true,"exactPrice":true,"receipt":true,"replayAfterWithdrawal":true,"historyUnchanged":true,"noTerm":true,"audit":true}',
  'Changed renewal price needs explicit scoped MFA approval; withdrawal, replay and history are governed');
 select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
  where has_function_privilege(role_name,'sellertray_private.record_branch_renewal_price_decision_internal(uuid,uuid,uuid,text,uuid)','EXECUTE')

@@ -18,6 +18,15 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
   const [branchId, setBranchId] = useState('');
   const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
   const [busy, setBusy] = useState(false);
+  const renewal = record(preview?.renewal);
+  const renewalMessages: Record<string, string> = {
+    no_subscription: 'No native Branch subscription is available to renew.',
+    subscription_review: 'This Branch needs a subscription review before renewal.',
+    renewal_pending: 'A renewal commitment already exists. Review it in your billing records.',
+    subscriber_treatment_required: 'No approved renewal offer is currently available. Contact support to review your subscription terms.',
+    offer_available: 'These are the currently approved renewal offers for this Branch.',
+  };
+  const due = typeof renewal.renewalDueAt === 'string' ? new Date(renewal.renewalDueAt) : null;
   const [error, setError] = useState('');
   const request = useRef(0);
   async function compare() {
@@ -32,7 +41,8 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
       const result = record(record(data).preview);
       if (seq !== request.current) return;
       if (result.tenantId !== tenantId || result.branchId !== branchId || result.previewOnly !== true
-          || result.purchaseEnabled !== false || !Array.isArray(result.options)) {
+          || result.purchaseEnabled !== false || !Array.isArray(result.options)
+          || record(result.renewal).renewalEnabled !== false || !Array.isArray(record(result.renewal).options)) {
         throw new Error('Branch plan comparison could not be verified.');
       }
       setPreview(result);
@@ -50,7 +60,17 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
     </label>
     <div className="settings-actions"><button type="button" className="secondary-button" disabled={busy || !branchId} onClick={() => void compare()}>{busy ? 'Loading plans…' : 'Compare plans'}</button></div>
     {error ? <div className="error-banner">{error}</div> : null}
-    {preview ? <><p className="muted">{preview.setupRequired === true ? 'Branch setup is included.' : 'Existing eligible setup evidence means no repeat setup charge is included.'} Add-ons and new adjustments are not included in this comparison. Final purchase terms must be confirmed separately.</p>
+    {preview ? <><section className="panel page-stack">
+      <h3>Branch renewal preview</h3>
+      <p>{renewalMessages[text(renewal.status)] || 'Renewal status is unavailable.'}</p>
+      {due && Number.isFinite(due.getTime()) ? <p className="muted">Current term ends: {due.toLocaleDateString('en-NG')}</p> : null}
+      {renewal.currentSubscriptionAmount != null ? <p>Current subscription: {money(renewal.currentSubscriptionAmount,text(renewal.currency))}</p> : null}
+      {rows(renewal.options).map((offer) => <div className="access-card" key={[offer.planVersionId,offer.templateId,offer.currency].map(text).join(':')}>
+        <span>{text(offer.planName)} · {text(offer.templateName)}</span>
+        <strong>{money(offer.totalAmount,text(offer.currency))}</strong>
+      </div>)}
+    </section>
+    <h3>General plan comparison (not a renewal offer)</h3><p className="muted">{preview.setupRequired === true ? 'Branch setup is included.' : 'Existing eligible setup evidence means no repeat setup charge is included.'} Add-ons and new adjustments are not included in this comparison. Final purchase terms must be confirmed separately.</p>
       {rows(preview.options).length === 0 ? <div className="empty-state">No complete plan and payment schedule is currently available.</div> : null}
       {rows(preview.options).map((offer) => <div className="panel" key={[offer.planVersionId,offer.billingCycle,offer.currency,offer.templateId].map(text).join(':')}>
         <h3>{text(offer.planName)} · {offer.billingCycle === 'yearly' ? 'Annual' : 'Monthly'}</h3>

@@ -76,6 +76,11 @@ expect(commercialGateway.includes("action === 'branch_plan_preview'")
   && branchPreview.includes('result.purchaseEnabled !== false')
   && !branchPreview.includes('create_initial_purchase'),
   'Native Branch comparison remains read-only and not exposed by default before the approved purchase cutover');
+expect(branchPreview.includes('record(result.renewal).renewalEnabled !== false')
+  && branchPreview.includes('rows(renewal.options)')
+  && branchPreview.includes('General plan comparison (not a renewal offer)')
+  && branchPreview.includes('subscriber_treatment_required'),
+  'Renewal preview distinguishes server-governed offers from general plan comparison');
 if (failures.length) {
   console.error('SellerTray billing runtime preflight failed:');
   for (const failure of failures) console.error(`- ${failure}`);
