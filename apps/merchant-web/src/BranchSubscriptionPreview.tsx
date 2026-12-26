@@ -102,6 +102,7 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
         {review ? <div className="role-lock">
           <strong>{review.restrictive === true ? 'Restrictive change — review required' : 'No restrictive change identified in plan grants'}</strong>
           <p className="muted">Comparison only. Commercial approval, usage verification and enforcement are separate.</p>
+          {review.effectiveEntitlementReviewRequired === true ? <p>Existing add-on or Business-specific entitlements need a separate review before changing this plan.</p> : null}
           {Array.isArray(review.removedFeatures) && review.removedFeatures.length > 0 ? <p>Features removed: {review.removedFeatures.map(text).join(', ')}</p> : null}
           {Array.isArray(review.removedCapabilities) && review.removedCapabilities.length > 0 ? <p>Capabilities removed: {review.removedCapabilities.map(text).join(', ')}</p> : null}
           {rows(review.limitChanges).map((change,index) => <p key={index}>{text(change.name)}: {change.priorUnlimited === true ? 'Unlimited' : String(change.priorLimit ?? 'Not specified')} → {change.targetUnlimited === true ? 'Unlimited' : String(change.targetLimit ?? 'Not specified')}</p>)}

@@ -2134,6 +2134,9 @@ declare
  v_method uuid;
  v_unapproved boolean:=false;
  v_stale boolean:=false;
+ v_scope_denied boolean:=false;
+ v_scope_preview boolean:=false;
+ v_after_approval_denied boolean:=false;
  v_preview boolean;
  v_proof jsonb;
 begin
@@ -2156,7 +2159,7 @@ begin
      perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,gen_random_uuid(),f.owner_id);
    exception when check_violation then v_unapproved:=true;
    end;
-   v_impact:=sellertray_private.branch_plan_impact_internal(f.plan_version_id,v_version);
+   v_impact:=sellertray_private.branch_scoped_plan_impact_internal(r.tenant_id,r.prior_id,v_version);
    if not (public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'planChangeReviews'
       @>jsonb_build_array(v_impact)) then
      raise exception 'Expected proposed impact before approval';
@@ -2169,8 +2172,41 @@ begin
        'Synthetic stale impact',gen_random_uuid(),v_impact||'{"usageVerified":true}'::jsonb);
    exception when check_violation then v_stale:=true;
    end;
+   -- A future target override must be reviewed even if the base grants
+   -- and current usage look nonrestrictive. Roll back just this scenario.
+   begin
+     insert into public.sellertray_commercial_entitlement_override_versions(
+       tenant_id,plan_profile_version_id,override_kind,feature_code,enabled,effective_from,change_reason,created_by_user_id)
+     values(r.tenant_id,v_version,'feature','catalogue',false,clock_timestamp()+interval '1 day',
+       'Synthetic future target override',f.admin_id);
+     v_scope_preview:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'planChangeReviews')
+       @> jsonb_build_array(jsonb_build_object('targetPlanVersionId',v_version,'restrictive',true,'effectiveEntitlementReviewRequired',true));
+     begin
+       perform sellertray_private.record_branch_plan_migration_internal(r.tenant_id,r.prior_id,v_price,
+         'Synthetic override approval',gen_random_uuid(),
+         sellertray_private.branch_scoped_plan_impact_internal(r.tenant_id,r.prior_id,v_version));
+     exception when check_violation then v_scope_denied:=true;
+     end;
+     raise exception 'Rollback override review scenario' using errcode='ZX918';
+   exception when sqlstate 'ZX918' then null;
+   end;
    v_decision:=sellertray_private.record_branch_plan_migration_internal(r.tenant_id,r.prior_id,v_price,
      'Synthetic plan migration approval',gen_random_uuid(),v_impact);
+   -- New scoped evidence after approval must invalidate the offered change,
+   -- without deleting the original decision.
+   begin
+     insert into public.sellertray_commercial_entitlement_override_versions(
+       tenant_id,plan_profile_version_id,override_kind,feature_code,enabled,effective_from,change_reason,created_by_user_id)
+     values(r.tenant_id,f.plan_version_id,'feature','catalogue',true,clock_timestamp(),
+       'Synthetic new predecessor override',f.admin_id);
+     begin
+       perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,
+         v_offer,gen_random_uuid(),f.owner_id);
+     exception when check_violation then v_after_approval_denied:=true;
+     end;
+     raise exception 'Rollback changed scope scenario' using errcode='ZX919';
+   exception when sqlstate 'ZX919' then null;
+   end;
    v_preview:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal') @>
      jsonb_build_object('options',jsonb_build_array(v_offer),'planMigrationImpact',v_impact);
    v_result:=sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,gen_random_uuid(),f.owner_id);
@@ -2198,6 +2234,7 @@ begin
      'migration-'||left(r.tenant_id::text,8),11000,now(),'Synthetic prepaid migration','{}',gen_random_uuid(),f.admin_id);
    set constraints public.c2_after_direct_confirmation immediate;
    v_proof:=jsonb_build_object('unapprovedDenied',v_unapproved,'staleImpactDenied',v_stale,'preview',v_preview,
+     'scopeDenied',v_scope_denied,'scopePreview',v_scope_preview,'afterApprovalDenied',v_after_approval_denied,
      'exactPrice',(v_result->>'totalGrossAmount')::numeric=11000,
      'receipt',sellertray_private.branch_plan_migration_receipt_valid_internal(r.tenant_id,v_order,r.prior_id,r.branch_id,v_version),
      'pending',exists(select 1 from public.sellertray_branch_subscriptions s
@@ -2213,7 +2250,7 @@ begin
 end;
 $migration_proof$;
 select extensions.ok(pg_temp.prove_branch_plan_migration() @>
- '{"unapprovedDenied":true,"staleImpactDenied":true,"preview":true,"exactPrice":true,"receipt":true,"pending":true,"historyUnchanged":true,"noEarlyActivation":true}',
+ '{"unapprovedDenied":true,"staleImpactDenied":true,"preview":true,"scopeDenied":true,"scopePreview":true,"afterApprovalDenied":true,"exactPrice":true,"receipt":true,"pending":true,"historyUnchanged":true,"noEarlyActivation":true}',
  'Explicit nonrestrictive plan change needs exact reviewed impact, settles at the next Branch anniversary and preserves history');
 
 -- Drive the existing end-to-end prepaid renewal proof through the new

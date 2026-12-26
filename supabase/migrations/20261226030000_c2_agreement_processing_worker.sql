@@ -1990,6 +1990,40 @@ $plan_impact$;
 revoke all on function sellertray_private.branch_plan_impact_internal(uuid,uuid)
  from public,anon,authenticated,service_role;
 
+-- Base-plan comparison cannot establish that scoped effective entitlements
+-- are nonrestrictive when add-ons or merchant overrides are involved.
+-- Include future override records and assignments, not just current grants.
+-- Keep a paid commitment immutable if new evidence requires settlement review.
+create function sellertray_private.branch_plan_scope_review_required_internal(
+ p_tenant_id uuid,p_predecessor_id uuid,p_target_plan uuid,p_since timestamptz
+) returns boolean language sql stable set search_path='' as $scope_review$
+ select not exists(select 1 from public.sellertray_branch_subscriptions s
+   where s.tenant_id=p_tenant_id and s.id=p_predecessor_id)
+ or exists(select 1 from public.sellertray_branch_subscriptions s
+   join public.sellertray_commercial_entitlement_override_versions o on o.tenant_id=s.tenant_id
+     and o.plan_profile_version_id in (s.plan_profile_version_id,p_target_plan)
+   where s.tenant_id=p_tenant_id and s.id=p_predecessor_id
+     and (o.effective_until is null or o.effective_until>p_since))
+ or exists(select 1 from public.sellertray_branch_subscription_addons a
+   where a.tenant_id=p_tenant_id and a.branch_subscription_id=p_predecessor_id
+     and a.entitlement_until>p_since);
+$scope_review$;
+revoke all on function sellertray_private.branch_plan_scope_review_required_internal(uuid,uuid,uuid,timestamptz)
+ from public,anon,authenticated,service_role;
+
+create function sellertray_private.branch_scoped_plan_impact_internal(
+ p_tenant_id uuid,p_predecessor_id uuid,p_target_plan uuid
+) returns jsonb language sql stable set search_path='' as $scoped_impact$
+ select impact||jsonb_build_object('effectiveEntitlementReviewRequired',scope_review,
+   'restrictive',coalesce((impact->>'restrictive')::boolean,true) or scope_review)
+ from public.sellertray_branch_subscriptions s
+ cross join lateral (select sellertray_private.branch_plan_impact_internal(s.plan_profile_version_id,p_target_plan) impact,
+   sellertray_private.branch_plan_scope_review_required_internal(p_tenant_id,p_predecessor_id,p_target_plan,clock_timestamp()) scope_review) q
+ where s.tenant_id=p_tenant_id and s.id=p_predecessor_id;
+$scoped_impact$;
+revoke all on function sellertray_private.branch_scoped_plan_impact_internal(uuid,uuid,uuid)
+ from public,anon,authenticated,service_role;
+
 -- NULL price withdraws future approval. Plan migration requires separately
 -- reviewed exact impact and both pricing and plan management authority.
 create function sellertray_private.record_branch_renewal_treatment_internal(
@@ -2061,7 +2095,7 @@ begin
           and v_prior.billing_cycle=any(v.allowed_billing_cycles)) then
       raise exception 'Plan migration requires a current published target for the same cycle and currency' using errcode='23514';
     end if;
-    v_impact:=sellertray_private.branch_plan_impact_internal(v_prior.plan_profile_version_id,v_target.plan_profile_version_id);
+    v_impact:=sellertray_private.branch_scoped_plan_impact_internal(p_tenant_id,p_predecessor_id,v_target.plan_profile_version_id);
     if v_impact is distinct from p_reviewed_impact then
       raise exception 'Plan impact has changed; review the exact target again' using errcode='23514';
     end if;
@@ -2288,6 +2322,8 @@ begin
  body:=replace(body,anchor,'     if prior.plan_profile_version_id is distinct from term.plan_profile_version_id then
        if not sellertray_private.branch_plan_migration_receipt_valid_internal(p_tenant_id,term.commercial_order_id,
          prior.id,term.branch_id,term.plan_profile_version_id) or target<>''active''
+         or sellertray_private.branch_plan_scope_review_required_internal(p_tenant_id,prior.id,
+           term.plan_profile_version_id,term.committed_at)
          or (queued_at is null and (prior.lifecycle_status<>''active'' or prior.entitlement_period_end<=checked_at)) then
          return summary||jsonb_build_object(''outcome'',''renewal_review'');
        end if;
@@ -2360,8 +2396,8 @@ begin
        or (v_decision.plan_impact is null and a->>'subscriptionPriceVersionId'=v_decision.price_version_id::text)))
      or (v_decision.plan_impact is not null and a->>'subscriptionPriceVersionId'=v_decision.price_version_id::text
        and a->>'planVersionId'=v_decision.plan_impact->>'targetPlanVersionId'
-       and v_decision.plan_impact=sellertray_private.branch_plan_impact_internal(
-         v_prior.plan_profile_version_id,(a->>'planVersionId')::uuid)));
+       and v_decision.plan_impact=sellertray_private.branch_scoped_plan_impact_internal(
+         p_tenant_id,v_prior.id,(a->>'planVersionId')::uuid)));
  return v_base||jsonb_build_object('status',case when jsonb_array_length(v_options)>0 then 'offer_available'
    else 'subscriber_treatment_required' end,'options',v_options,'planMigrationImpact',
    case when exists(select 1 from jsonb_array_elements(v_options) a
@@ -2430,8 +2466,8 @@ revoke all on function sellertray_private.branch_usage_evidence_internal(uuid,uu
 create function sellertray_private.branch_plan_change_reviews_internal(
  p_tenant_id uuid,p_branch_id uuid,p_predecessor_id uuid,p_options jsonb
 ) returns jsonb language sql stable set search_path='' as $change_reviews$
- select coalesce(jsonb_agg(sellertray_private.branch_plan_impact_internal(
-   s.plan_profile_version_id,targets.id) order by targets.id),'[]'::jsonb)
+ select coalesce(jsonb_agg(sellertray_private.branch_scoped_plan_impact_internal(
+   p_tenant_id,p_predecessor_id,targets.id) order by targets.id),'[]'::jsonb)
  from public.sellertray_branch_subscriptions s
  cross join lateral (select distinct (a->>'planVersionId')::uuid id
    from jsonb_array_elements(p_options) a) targets
@@ -2675,7 +2711,7 @@ begin
         or v_price_decision.price_version_id::text is distinct from p_offer->>'subscriptionPriceVersionId'
         or (v_prior.plan_profile_version_id::text is distinct from p_offer->>'planVersionId'
           and (v_price_decision.plan_impact is null or v_price_decision.plan_impact is distinct from
-            sellertray_private.branch_plan_impact_internal(v_prior.plan_profile_version_id,(p_offer->>'planVersionId')::uuid)
+            sellertray_private.branch_scoped_plan_impact_internal(p_tenant_id,p_predecessor_id,(p_offer->>'planVersionId')::uuid)
             or (v_price_decision.plan_impact->>'restrictive')::boolean is distinct from false))
         or (v_prior.plan_profile_version_id::text=p_offer->>'planVersionId' and v_price_decision.plan_impact is not null) then
         raise exception 'Renewal requires governed subscriber treatment for changed terms or add-ons' using errcode='23514';
