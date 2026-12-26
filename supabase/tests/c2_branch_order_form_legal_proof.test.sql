@@ -1931,6 +1931,13 @@ declare
  v_approved_preview boolean;
  v_withdrawn_preview boolean;
  v_pending_preview boolean;
+ v_grandfather_price uuid;
+ v_grandfather_offer jsonb;
+ v_grandfather_preview jsonb;
+ v_grandfather_decision uuid;
+ v_grandfather_result jsonb;
+ v_grandfather_proof boolean;
+ v_grandfather_cmd uuid:=gen_random_uuid();
 begin
  select * into strict f from c2_legal_proof_fixture;
  select * into strict r from renewal;
@@ -1958,6 +1965,36 @@ begin
    exception when insufficient_privilege then v_mfa_denied:=true;
    end;
    perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal2')::text,true);
+   -- Roll back a complete grandfathered commitment independently, then
+   -- continue the changed-price proof on the same original subscription.
+   begin
+     select source_price_version_id into strict v_grandfather_price from public.sellertray_commercial_order_price_snapshots
+       where id=(r.old_a->>'commercial_order_line_id')::uuid;
+     v_grandfather_decision:=sellertray_private.record_branch_renewal_price_decision_internal(
+       r.tenant_id,r.prior_id,v_grandfather_price,'Synthetic grandfather approval',gen_random_uuid());
+     v_grandfather_preview:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id);
+     select a into strict v_grandfather_offer from jsonb_array_elements(v_grandfather_preview->'renewal'->'options') a
+       where a->>'subscriptionPriceVersionId'=v_grandfather_price::text and a->>'isDefault'='true';
+     v_grandfather_result:=sellertray_private.create_merchant_branch_renewal_internal(
+       r.tenant_id,r.branch_id,r.prior_id,v_grandfather_offer,v_grandfather_cmd,f.owner_id);
+     v_grandfather_proof:=(v_grandfather_result->>'totalGrossAmount')::numeric=10000
+       and not exists(select 1 from jsonb_array_elements(v_grandfather_preview->'options') a
+         where a->>'subscriptionPriceVersionId'=v_grandfather_price::text)
+       and exists(select 1 from public.sellertray_commercial_order_price_snapshots l
+         where l.tenant_id=r.tenant_id and l.commercial_order_id=(v_grandfather_result->>'commercialOrderId')::uuid
+         and l.branch_id=r.branch_id and l.line_type='branch_subscription'
+         and l.source_price_version_id=v_grandfather_price and l.gross_amount=10000)
+       and exists(select 1 from sellertray_private.branch_renewal_price_receipts x
+         where x.tenant_id=r.tenant_id and x.commercial_order_id=(v_grandfather_result->>'commercialOrderId')::uuid
+         and x.decision_id=v_grandfather_decision)
+       and sellertray_private.create_merchant_branch_renewal_internal(
+         r.tenant_id,r.branch_id,r.prior_id,v_grandfather_offer,v_grandfather_cmd,f.owner_id)
+         @>jsonb_build_object('commercialOrderId',v_grandfather_result->>'commercialOrderId','idempotentReplay',true)
+       and r.old_a=(select to_jsonb(s) from expansion_terms s where s.id=r.prior_id)
+       and r.old_b=(select to_jsonb(s) from expansion_terms s where s.branch_id<>r.branch_id);
+     raise exception 'Rollback grandfather proof' using errcode='ZX915';
+   exception when sqlstate 'ZX915' then null;
+   end;
    v_id:=sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,v_price,'Synthetic next renewal approval',v_cmd);
    v_approved_preview:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal') @>
      jsonb_build_object('predecessorId',r.prior_id,'status','offer_available','options',jsonb_build_array(v_offer),'renewalEnabled',false);
@@ -1980,6 +2017,7 @@ begin
    v_pending_preview:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal') @>
      '{"status":"renewal_pending","options":[]}'::jsonb;
    v_proof:=jsonb_build_object(
+     'grandfatheredCommitment',v_grandfather_proof,
      'previewUnapproved',v_unapproved_preview,'previewApproved',v_approved_preview,
      'previewWithdrawn',v_withdrawn_preview,'previewPending',v_pending_preview,
      'unapprovedDenied',v_denied,'mfaDenied',v_mfa_denied,'withdrawnDenied',v_withdraw_denied,
@@ -2004,12 +2042,14 @@ begin
 end;
 $proof$;
 select extensions.ok(pg_temp.prove_renewal_price_treatment() @>
- '{"previewUnapproved":true,"previewApproved":true,"previewWithdrawn":true,"previewPending":true,"unapprovedDenied":true,"mfaDenied":true,"withdrawnDenied":true,"decisionReplay":true,"conflictDenied":true,"exactPrice":true,"receipt":true,"replayAfterWithdrawal":true,"historyUnchanged":true,"noTerm":true,"audit":true}',
+ '{"grandfatheredCommitment":true,"previewUnapproved":true,"previewApproved":true,"previewWithdrawn":true,"previewPending":true,"unapprovedDenied":true,"mfaDenied":true,"withdrawnDenied":true,"decisionReplay":true,"conflictDenied":true,"exactPrice":true,"receipt":true,"replayAfterWithdrawal":true,"historyUnchanged":true,"noTerm":true,"audit":true}',
  'Changed renewal price needs explicit scoped MFA approval; withdrawal, replay and history are governed');
 select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
  where has_function_privilege(role_name,'sellertray_private.record_branch_renewal_price_decision_internal(uuid,uuid,uuid,text,uuid)','EXECUTE')
  or has_table_privilege(role_name,'sellertray_private.branch_renewal_price_decisions','SELECT')
- or has_table_privilege(role_name,'sellertray_private.branch_renewal_price_receipts','SELECT')),
+ or has_table_privilege(role_name,'sellertray_private.branch_renewal_price_receipts','SELECT')
+ or has_table_privilege(role_name,'sellertray_private.branch_grandfather_commands','SELECT')
+ or has_function_privilege(role_name,'sellertray_private.resolve_branch_grandfather_command_internal(uuid,uuid,uuid,uuid,uuid,text,text,timestamptz)','EXECUTE')),
  'Renewal treatment decision, receipt and command remain private until approved entry');
 
 -- Drive the existing end-to-end prepaid renewal proof through the new

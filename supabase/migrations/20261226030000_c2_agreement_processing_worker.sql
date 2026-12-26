@@ -1268,9 +1268,11 @@ begin
       where s.tenant_id=p_tenant_id and s.id=v_supersedes and s.branch_id=v_branch_id
     ) then raise exception 'Replacement Branch Subscription must belong to the same Branch' using errcode='23514'; end if;
 
-    v_subscription_price_id:=public.resolve_sellertray_commercial_v2_price_version(
-      p_tenant_id,'subscription',v_plan_version_id,null,v_cycle,v_currency,v_ordered_at
-    );
+    v_subscription_price_id:=coalesce(
+      sellertray_private.resolve_branch_grandfather_command_internal(
+        p_tenant_id,p_command_id,v_branch_id,p_actor_user_id,v_plan_version_id,v_cycle,v_currency,v_ordered_at),
+      public.resolve_sellertray_commercial_v2_price_version(
+        p_tenant_id,'subscription',v_plan_version_id,null,v_cycle,v_currency,v_ordered_at));
     if v_subscription_price_id is null then raise exception 'No governed Branch subscription price is effective for this commitment' using errcode='23514'; end if;
     select p.* into strict v_subscription_price from public.sellertray_commercial_price_versions p where p.id=v_subscription_price_id;
     v_total:=v_total+v_subscription_price.gross_amount;
@@ -1346,9 +1348,11 @@ begin
     v_requested_template_id:=nullif(v_item->>'installmentTemplateId','')::uuid;
     v_supersedes:=nullif(v_item->>'supersedesBranchSubscriptionId','')::uuid;
 
-    v_subscription_price_id:=public.resolve_sellertray_commercial_v2_price_version(
-      p_tenant_id,'subscription',v_plan_version_id,null,v_cycle,v_currency,v_ordered_at
-    );
+    v_subscription_price_id:=coalesce(
+      sellertray_private.resolve_branch_grandfather_command_internal(
+        p_tenant_id,p_command_id,v_branch_id,p_actor_user_id,v_plan_version_id,v_cycle,v_currency,v_ordered_at),
+      public.resolve_sellertray_commercial_v2_price_version(
+        p_tenant_id,'subscription',v_plan_version_id,null,v_cycle,v_currency,v_ordered_at));
     insert into public.sellertray_commercial_order_price_snapshots(
       tenant_id,commercial_order_id,line_no,line_type,source_price_version_id,branch_id,
       description_snapshot,quantity,currency,unit_gross_amount,gross_amount
@@ -1856,9 +1860,83 @@ revoke all on sellertray_private.branch_renewal_price_receipts from public,anon,
 create trigger freeze_branch_renewal_price_receipts before update or delete on sellertray_private.branch_renewal_price_receipts
   for each row execute function public.prevent_sellertray_commercial_history_mutation();
 
--- NULL price withdraws a prior approval for future, not already committed,
--- purchases. Only the exact currently resolved same-plan/cycle price can
--- be approved. No obsolete price or caller-supplied amount can be selected.
+-- Grandfathering is a specific next-renewal decision on the predecessor's
+-- exact immutable price. It does not publish a general merchant price override.
+-- An explicitly paused/deactivated/voided price, retired Plan Profile, or
+-- different effective tax authority requires separate review.
+create function sellertray_private.branch_grandfather_price_eligible_internal(
+ p_tenant_id uuid,p_predecessor_id uuid,p_price_id uuid,p_as_of timestamptz
+) returns boolean language sql stable set search_path='' as $grandfather$
+ select exists(
+  select 1 from public.sellertray_branch_subscriptions s
+  join public.sellertray_commercial_order_price_snapshots l
+    on l.tenant_id=s.tenant_id and l.commercial_order_id=s.commercial_order_id
+    and l.id=s.commercial_order_line_id and l.branch_id=s.branch_id and l.line_type='branch_subscription'
+  join public.sellertray_commercial_price_versions old on old.id=l.source_price_version_id
+  join public.sellertray_plan_profile_versions v on v.id=s.plan_profile_version_id
+  join public.sellertray_plan_profiles plan on plan.id=v.plan_profile_id
+  join public.sellertray_commercial_price_versions cur on cur.id=
+    public.resolve_sellertray_commercial_v2_price_version(s.tenant_id,'subscription',
+      s.plan_profile_version_id,null,s.billing_cycle,l.currency,p_as_of)
+  where s.tenant_id=p_tenant_id and s.id=p_predecessor_id and s.provenance_kind='commercial_order'
+    and s.lifecycle_status='active' and s.fully_settled_at is not null
+    and old.id=p_price_id and old.id<>cur.id and old.status='published'
+    and old.price_kind='subscription' and old.plan_profile_version_id=s.plan_profile_version_id
+    and old.billing_cycle=s.billing_cycle and old.currency=l.currency
+    and (old.price_scope='standard' or (old.price_scope='merchant_override' and old.tenant_id=s.tenant_id))
+    and old.effective_from<=p_as_of
+    and public.sellertray_commercial_price_version_state(old.id,p_as_of)='active'
+    and old.commercial_tax_profile_version_id is not distinct from cur.commercial_tax_profile_version_id
+    and old.tax_rate_percent is not distinct from cur.tax_rate_percent
+    and plan.status='active' and v.status='published' and v.effective_from<=p_as_of
+    and (v.effective_until is null or v.effective_until>p_as_of)
+    and s.billing_cycle=any(v.allowed_billing_cycles)
+ );
+$grandfather$;
+revoke all on function sellertray_private.branch_grandfather_price_eligible_internal(uuid,uuid,uuid,timestamptz)
+ from public,anon,authenticated,service_role;
+
+-- Private, immutable reservation for one staged merchant command, created
+-- under the same Business and canonical order-command locks. It binds the
+-- historical-price exception to exactly one Branch/decision/actor.
+create table sellertray_private.branch_grandfather_commands(
+ tenant_id uuid not null,
+ command_id uuid not null,
+ branch_id uuid not null,
+ predecessor_id uuid not null,
+ decision_id uuid not null,
+ actor_user_id uuid not null references auth.users(id),
+ primary key(tenant_id,command_id),
+ foreign key(tenant_id,predecessor_id) references public.sellertray_branch_subscriptions(tenant_id,id),
+ foreign key(tenant_id,decision_id) references sellertray_private.branch_renewal_price_decisions(tenant_id,id)
+);
+alter table sellertray_private.branch_grandfather_commands enable row level security;
+revoke all on sellertray_private.branch_grandfather_commands from public,anon,authenticated,service_role;
+create trigger freeze_branch_grandfather_commands before update or delete on sellertray_private.branch_grandfather_commands
+ for each row execute function public.prevent_sellertray_commercial_history_mutation();
+
+create function sellertray_private.resolve_branch_grandfather_command_internal(
+ p_tenant_id uuid,p_command_id uuid,p_branch_id uuid,p_actor_user_id uuid,
+ p_plan_version_id uuid,p_cycle text,p_currency text,p_as_of timestamptz
+) returns uuid language sql stable set search_path='' as $grandfather_command$
+ select d.price_version_id from sellertray_private.branch_grandfather_commands g
+ join sellertray_private.branch_renewal_price_decisions d
+  on d.tenant_id=g.tenant_id and d.id=g.decision_id and d.predecessor_id=g.predecessor_id
+ join public.sellertray_branch_subscriptions s
+  on s.tenant_id=g.tenant_id and s.id=g.predecessor_id and s.branch_id=g.branch_id
+ join public.sellertray_commercial_price_versions p on p.id=d.price_version_id
+ where g.tenant_id=p_tenant_id and g.command_id=p_command_id
+   and g.branch_id=p_branch_id and g.actor_user_id=p_actor_user_id
+   and p.plan_profile_version_id=p_plan_version_id and p.billing_cycle=p_cycle and p.currency=p_currency
+   and d.revision=(select max(last.revision) from sellertray_private.branch_renewal_price_decisions last
+      where last.tenant_id=g.tenant_id and last.predecessor_id=g.predecessor_id)
+   and sellertray_private.branch_grandfather_price_eligible_internal(g.tenant_id,g.predecessor_id,d.price_version_id,p_as_of);
+$grandfather_command$;
+revoke all on function sellertray_private.resolve_branch_grandfather_command_internal(uuid,uuid,uuid,uuid,uuid,text,text,timestamptz)
+ from public,anon,authenticated,service_role;
+
+-- NULL price withdraws future approval. Exact current price or expressly
+-- eligible prior price only; no caller-supplied amount.
 create function sellertray_private.record_branch_renewal_price_decision_internal(
   p_tenant_id uuid,p_predecessor_id uuid,p_price_version_id uuid,p_reason text,p_command_id uuid
 ) returns uuid language plpgsql security invoker set search_path='' as $decision$
@@ -1910,8 +1988,9 @@ begin
       and l.id=v_prior.commercial_order_line_id and l.branch_id=v_prior.branch_id and l.line_type='branch_subscription';
   if p_price_version_id is not null and p_price_version_id is distinct from
     public.resolve_sellertray_commercial_v2_price_version(p_tenant_id,'subscription',
-      v_prior.plan_profile_version_id,null,v_prior.billing_cycle,v_currency,now()) then
-    raise exception 'Renewal price decision requires the currently governed same-plan price' using errcode='23514';
+      v_prior.plan_profile_version_id,null,v_prior.billing_cycle,v_currency,now())
+    and not sellertray_private.branch_grandfather_price_eligible_internal(p_tenant_id,p_predecessor_id,p_price_version_id,now()) then
+    raise exception 'Renewal price decision requires a governed current or eligible grandfathered same-plan price' using errcode='23514';
   end if;
   select coalesce(max(d.revision),0)+1 into v_revision from sellertray_private.branch_renewal_price_decisions d
     where d.tenant_id=p_tenant_id and d.predecessor_id=p_predecessor_id;
@@ -1931,6 +2010,147 @@ end;
 $decision$;
 revoke all on function sellertray_private.record_branch_renewal_price_decision_internal(uuid,uuid,uuid,text,uuid)
   from public,anon,authenticated,service_role;
+
+create or replace function public.snapshot_sellertray_commercial_order_price()
+returns trigger
+language plpgsql
+set search_path=''
+as $function$
+declare
+  v_order public.sellertray_commercial_orders%rowtype;
+  v_price public.sellertray_commercial_price_versions%rowtype;
+  v_plan_name text;
+  v_resolved_price_id uuid;
+begin
+  select o.* into strict v_order
+  from public.sellertray_commercial_orders o
+  where o.id=new.commercial_order_id and o.tenant_id=new.tenant_id;
+
+  select p.* into strict v_price
+  from public.sellertray_commercial_price_versions p
+  where p.id=new.source_price_version_id;
+
+  if v_price.currency<>v_order.currency then
+    raise exception 'Commercial order and price version currency must match' using errcode='23514';
+  end if;
+  if v_price.price_scope='merchant_override' and v_price.tenant_id<>new.tenant_id then
+    raise exception 'Merchant-scoped commercial price belongs to a different Business' using errcode='42501';
+  end if;
+
+  if v_price.plan_code is not null or v_price.charge_type_code is null then
+    v_resolved_price_id:=public.resolve_sellertray_commercial_price_version_for_tenant(
+      new.tenant_id,v_price.price_kind,v_price.plan_code,v_price.billing_cycle,v_price.currency,v_order.ordered_at
+    );
+  else
+    v_resolved_price_id:=public.resolve_sellertray_commercial_v2_price_version(
+      new.tenant_id,v_price.price_kind,v_price.plan_profile_version_id,v_price.addon_version_id,
+      v_price.billing_cycle,v_price.currency,v_order.ordered_at
+    );
+  end if;
+
+  if new.line_type='branch_subscription' and v_order.order_kind='branch_commercial_v2'
+    and v_resolved_price_id is distinct from v_price.id then
+    v_resolved_price_id:=coalesce(
+      sellertray_private.resolve_branch_grandfather_command_internal(new.tenant_id,v_order.creation_command_id,
+        new.branch_id,v_order.created_by_user_id,v_price.plan_profile_version_id,
+        v_price.billing_cycle,v_price.currency,v_order.ordered_at),v_resolved_price_id);
+  end if;
+  if v_resolved_price_id is null or v_resolved_price_id<>v_price.id then
+    raise exception 'Commercial order must snapshot the governed Business price version effective at the order time' using errcode='23514';
+  end if;
+
+  if new.line_type='subscription' then
+    if v_price.price_kind<>'subscription' or v_price.plan_code is null then
+      raise exception 'Legacy subscription order line requires a legacy subscription price version' using errcode='23514';
+    end if;
+    select p.name into strict v_plan_name from public.subscription_plans p where p.code=v_price.plan_code;
+    new.plan_code:=v_price.plan_code;
+    new.addon_version_id:=null;
+    new.plan_profile_version_id:=null;
+    new.billing_cycle:=v_price.billing_cycle;
+    new.branch_id:=null;
+    new.quantity:=1;
+    if nullif(btrim(new.description_snapshot),'') is null then new.description_snapshot:=v_plan_name; end if;
+  elsif new.line_type='branch_subscription' then
+    if v_price.price_kind<>'subscription'
+       or v_price.plan_code is not null
+       or v_price.plan_profile_version_id is null
+       or v_price.charge_type_code<>'branch_subscription' then
+      raise exception 'Branch subscription order line requires a Commercial V2 Branch subscription price version' using errcode='23514';
+    end if;
+    if new.branch_id is null then
+      raise exception 'Branch subscription order line requires a Branch' using errcode='23514';
+    end if;
+    select v.display_name into strict v_plan_name
+    from public.sellertray_plan_profile_versions v
+    where v.id=v_price.plan_profile_version_id;
+    new.plan_code:=null;
+    new.addon_version_id:=null;
+    new.plan_profile_version_id:=v_price.plan_profile_version_id;
+    new.billing_cycle:=v_price.billing_cycle;
+    new.quantity:=1;
+    if nullif(btrim(new.description_snapshot),'') is null then new.description_snapshot:=v_plan_name; end if;
+  elsif new.line_type='branch_addon' then
+    if v_price.price_kind<>'addon' or v_price.plan_code is not null
+       or v_price.plan_profile_version_id is not null
+       or v_price.addon_version_id is null or v_price.charge_type_code<>'addon' then
+      raise exception 'Branch add-on requires governed add-on price identity' using errcode='23514';
+    end if;
+    if new.branch_id is null then
+      raise exception 'Branch add-on requires a Branch' using errcode='23514';
+    end if;
+    select av.display_name into v_plan_name
+    from public.sellertray_addon_versions av
+    join public.sellertray_addon_definitions ad on ad.id=av.addon_definition_id
+    where av.id=v_price.addon_version_id and av.status='published'
+      and ad.status='active' and av.effective_from<=v_order.ordered_at
+      and (av.effective_until is null or av.effective_until>v_order.ordered_at)
+      and v_price.billing_cycle=any(av.allowed_billing_cycles);
+    if not found then
+      raise exception 'Selected add-on must be published, effective and active'
+        using errcode='23514';
+    end if;
+    new.plan_code:=null;
+    new.plan_profile_version_id:=null;
+    new.addon_version_id:=v_price.addon_version_id;
+    new.billing_cycle:=v_price.billing_cycle;
+    new.quantity:=1;
+    if nullif(btrim(new.description_snapshot),'') is null then
+      new.description_snapshot:=v_plan_name;
+    end if;
+  elsif new.line_type='branch_setup' then
+    if v_price.price_kind<>'branch_setup' then
+      raise exception 'Branch setup order line requires a branch setup price version' using errcode='23514';
+    end if;
+    if new.branch_id is null then raise exception 'Branch setup order line requires a Branch' using errcode='23514'; end if;
+    new.plan_code:=null;
+    new.plan_profile_version_id:=null;
+    new.addon_version_id:=null;
+    new.billing_cycle:=null;
+    new.quantity:=1;
+  else
+    raise exception 'Unsupported SellerTray commercial order line type' using errcode='23514';
+  end if;
+
+  new.charge_type_code:=v_price.charge_type_code;
+  new.commercial_tax_profile_version_id:=v_price.commercial_tax_profile_version_id;
+  new.price_scope_snapshot:=v_price.price_scope;
+  new.currency:=v_price.currency;
+  new.unit_gross_amount:=v_price.gross_amount;
+  new.gross_amount:=round((new.quantity*v_price.gross_amount)::numeric,2);
+  if v_price.net_amount is null then
+    new.net_amount:=null;
+    new.tax_rate_percent:=null;
+    new.tax_amount:=null;
+  else
+    new.net_amount:=round((new.quantity*v_price.net_amount)::numeric,2);
+    new.tax_rate_percent:=v_price.tax_rate_percent;
+    new.tax_amount:=new.gross_amount-new.net_amount;
+  end if;
+  new.snapshotted_at:=now();
+  return new;
+end;
+$function$;
 
 -- Read-only exact renewal offers, independently of generic purchase comparison.
 create function sellertray_private.project_branch_renewal_internal(
@@ -2008,6 +2228,8 @@ declare
   v_branch public.branches%rowtype;
   v_setup_required boolean;
   v_options jsonb;
+  v_all_options jsonb;
+  v_grandfather_price uuid;
   v_as_of timestamptz:=now();
 begin
   if not exists(select 1 from public.tenant_members m
@@ -2020,6 +2242,14 @@ begin
   select b.* into strict v_branch from public.branches b
     where b.tenant_id=p_tenant_id and b.id=p_branch_id;
   v_setup_required:=public.sellertray_branch_requires_commercial_setup(p_tenant_id,p_branch_id,null);
+  select d.price_version_id into v_grandfather_price
+  from public.sellertray_branch_subscriptions s
+  join lateral (select d.* from sellertray_private.branch_renewal_price_decisions d
+    where d.tenant_id=s.tenant_id and d.predecessor_id=s.id order by d.revision desc limit 1) d on true
+  where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.lifecycle_status='active'
+    and s.entitlement_period_start<=clock_timestamp() and s.entitlement_period_end>clock_timestamp()
+    and sellertray_private.branch_grandfather_price_eligible_internal(p_tenant_id,s.id,d.price_version_id,v_as_of)
+  limit 1;
   with candidates as (
     select distinct v.id as plan_id,v.display_name,v.merchant_summary,cycle.code as cycle,
       p.currency
@@ -2037,8 +2267,10 @@ begin
       setup.id setup_id,case when v_setup_required then setup.gross_amount else 0::numeric end setup_amount,
       public.resolve_sellertray_installment_policy_v2(p_tenant_id,null,c.plan_id,c.cycle,v_as_of) policy
     from candidates c
-    join public.sellertray_commercial_price_versions p on p.id=
-      public.resolve_sellertray_commercial_v2_price_version(p_tenant_id,'subscription',c.plan_id,null,c.cycle,c.currency,v_as_of)
+    join public.sellertray_commercial_price_versions p on
+      p.id=public.resolve_sellertray_commercial_v2_price_version(p_tenant_id,'subscription',c.plan_id,null,c.cycle,c.currency,v_as_of)
+      or (p.id=v_grandfather_price and p.plan_profile_version_id=c.plan_id
+          and p.billing_cycle=c.cycle and p.currency=c.currency)
     left join public.sellertray_commercial_price_versions setup on v_setup_required and setup.id=
       public.resolve_sellertray_commercial_v2_price_version(p_tenant_id,'branch_setup',null,null,null,c.currency,v_as_of)
     where not v_setup_required or setup.id is not null
@@ -2083,11 +2315,13 @@ begin
     'installmentPolicyVersionId',policy->'policyVersionId',
     'templateName',template_name,'isDefault',is_default,'installments',installments
   ) order by display_name,cycle,currency,is_default desc,template_name,template_id),'[]'::jsonb)
-  into v_options from offers;
+  into v_all_options from offers;
+  select coalesce(jsonb_agg(a),'[]'::jsonb) into v_options from jsonb_array_elements(v_all_options) a
+    where a->>'subscriptionPriceVersionId' is distinct from v_grandfather_price::text;
   return jsonb_build_object('tenantId',p_tenant_id,'branchId',v_branch.id,
     'branchName',v_branch.name,'setupRequired',v_setup_required,'asOf',v_as_of,
     'purchaseEnabled',false,'previewOnly',true,'options',v_options,
-    'renewal',sellertray_private.project_branch_renewal_internal(p_tenant_id,p_branch_id,v_options,v_setup_required));
+    'renewal',sellertray_private.project_branch_renewal_internal(p_tenant_id,p_branch_id,v_all_options,v_setup_required));
 end;
 $preview$;
 revoke all on function public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid)
@@ -2172,8 +2406,8 @@ begin
     -- Deliberately narrow first renewal slice: the existing paid native term,
     -- same plan/cycle, fulfilled setup and a currently allowed single
     -- full-payment offer. A changed price requires an explicit decision.
-    -- Grandfathering, plan migration, add-ons and expired/provisional terms
-    -- require separately governed recovery/renewal treatment.
+    -- Explicit eligible prior-price grandfathering uses the canonical snapshot.
+    -- Plan migration, add-ons and expired/provisional terms remain separate.
     select s.* into v_prior from public.sellertray_branch_subscriptions s
       where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.id=p_predecessor_id
       for share;
@@ -2203,7 +2437,9 @@ begin
           and l.branch_id=p_branch_id and l.line_type='branch_addon') then
       raise exception 'Renewal requires governed subscriber treatment for changed terms or add-ons' using errcode='23514';
     end if;
-    if v_prior_price::text is distinct from p_offer->>'subscriptionPriceVersionId' then
+    if v_prior_price::text is distinct from p_offer->>'subscriptionPriceVersionId'
+      or sellertray_private.branch_grandfather_price_eligible_internal(p_tenant_id,p_predecessor_id,
+        (p_offer->>'subscriptionPriceVersionId')::uuid,now()) then
       select d.* into v_price_decision from sellertray_private.branch_renewal_price_decisions d
         where d.tenant_id=p_tenant_id and d.predecessor_id=p_predecessor_id
         order by d.revision desc limit 1;
@@ -2229,11 +2465,16 @@ begin
     end if;
   end if;
   v_preview:=public.get_sellertray_branch_purchase_preview_service(p_tenant_id,p_branch_id,p_actor_user_id);
-  if not exists(select 1 from jsonb_array_elements(v_preview->'options') a where a=p_offer)
+  if (p_predecessor_id is null and not exists(select 1 from jsonb_array_elements(v_preview->'options') a where a=p_offer))
     or (p_predecessor_id is not null and (
       v_preview->'renewal'->>'predecessorId' is distinct from p_predecessor_id::text
       or not exists(select 1 from jsonb_array_elements(v_preview->'renewal'->'options') a where a=p_offer))) then
     raise exception 'Branch offer has changed; refresh and review current commercial terms' using errcode='23514';
+  end if;
+  if v_price_decision.id is not null
+    and sellertray_private.branch_grandfather_price_eligible_internal(p_tenant_id,p_predecessor_id,v_price_decision.price_version_id,now()) then
+    insert into sellertray_private.branch_grandfather_commands(tenant_id,command_id,branch_id,predecessor_id,decision_id,actor_user_id)
+    values(p_tenant_id,p_command_id,p_branch_id,p_predecessor_id,v_price_decision.id,p_actor_user_id);
   end if;
   v_result:=public.create_sellertray_c2_branch_commercial_order(
     p_tenant_id,p_offer->>'currency',v_commitment,v_reference,p_command_id,'merchant',p_actor_user_id);

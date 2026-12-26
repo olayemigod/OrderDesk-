@@ -24,7 +24,7 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
     subscription_review: 'This Branch needs a subscription review before renewal.',
     renewal_pending: 'A renewal commitment already exists. Review it in your billing records.',
     subscriber_treatment_required: 'No approved renewal offer is currently available. Contact support to review your subscription terms.',
-    offer_available: 'These are the currently approved renewal offers for this Branch.',
+    offer_available: 'These are the currently approved renewal offers for this Branch, including any authorised retained subscription price.',
   };
   const due = typeof renewal.renewalDueAt === 'string' ? new Date(renewal.renewalDueAt) : null;
   const [error, setError] = useState('');
