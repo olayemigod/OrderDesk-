@@ -265,6 +265,14 @@ select extensions.is(
  f.form_id,'Native Branch obligation resolves the same complete-order legal subject')
 from c2_legal_proof_fixture f;
 
+select extensions.ok(
+ not has_schema_privilege('service_role','sellertray_private','USAGE')
+ and not has_function_privilege('service_role','sellertray_private.get_agreement_subject_readiness_internal(uuid,uuid,uuid)','EXECUTE')
+ and has_function_privilege('service_role','public.get_sellertray_agreement_subject_readiness_service(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.get_sellertray_agreement_subject_readiness_service(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.get_sellertray_agreement_subject_readiness_service(uuid,uuid,uuid)','EXECUTE'),
+ 'Service checkout can read exact agreement readiness without access to the private schema or browser exposure');
+
 -- Recovery contract: simulate a previously registered zero-touch exception.
 -- No scheduler, provider call, accepted document, or live entitlement is fabricated.
 insert into public.sellertray_agreement_package_processing(

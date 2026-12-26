@@ -575,7 +575,20 @@ end;
 $read$;
 revoke all on function sellertray_private.get_agreement_subject_readiness_internal(uuid,uuid,uuid)
 from public,anon,authenticated,service_role;
-grant execute on function sellertray_private.get_agreement_subject_readiness_internal(uuid,uuid,uuid) to service_role;
+-- The existing checkout RPC is a service-only SECURITY INVOKER command.
+-- Keep the private schema closed to service_role as well as browser roles.
+-- This narrow service-only bridge exposes only governed readiness facts,
+-- never processing error detail, legal acceptance or mutation authority.
+create or replace function public.get_sellertray_agreement_subject_readiness_service(
+  p_tenant_id uuid,p_order_id uuid,p_obligation_id uuid
+) returns jsonb language sql stable security definer set search_path='' as $bridge$
+  select sellertray_private.get_agreement_subject_readiness_internal(
+    p_tenant_id,p_order_id,p_obligation_id);
+$bridge$;
+revoke all on function public.get_sellertray_agreement_subject_readiness_service(uuid,uuid,uuid)
+from public,anon,authenticated;
+grant execute on function public.get_sellertray_agreement_subject_readiness_service(uuid,uuid,uuid)
+to service_role;
 
 CREATE OR REPLACE FUNCTION public.get_sellertray_commercial_settlement_detail_internal(p_tenant_id uuid, p_commercial_order_id uuid)
  RETURNS jsonb
@@ -936,7 +949,7 @@ begin
 
   -- Only a fresh reservation checks current document readiness. Committed
   -- checkout identities above retain their existing replay semantics.
-  v_agreement_readiness:=sellertray_private.get_agreement_subject_readiness_internal(
+  v_agreement_readiness:=public.get_sellertray_agreement_subject_readiness_service(
     p_tenant_id,v_order.id,v_obligation.id);
   if v_agreement_readiness->>'orderFormState'='ready_for_review' then
     raise exception 'Review and confirm this SellerTray Order Form before payment' using errcode='23514';
