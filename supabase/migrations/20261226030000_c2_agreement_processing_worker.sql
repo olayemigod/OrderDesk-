@@ -1916,6 +1916,117 @@ revoke all on function public.get_sellertray_branch_purchase_preview_service(uui
 from public,anon,authenticated;
 grant execute on function public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid) to service_role;
 
+-- Private, append-only next-renewal pricing treatment. This is not a
+-- general price override, migration, or grandfathering authority. A price
+-- change for an existing native term requires explicit scoped approval.
+create table sellertray_private.branch_renewal_price_decisions(
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null,
+  predecessor_id uuid not null,
+  revision integer not null check (revision>0),
+  price_version_id uuid references public.sellertray_commercial_price_versions(id),
+  reason text not null check(char_length(btrim(reason)) between 6 and 1000),
+  actor_user_id uuid not null references auth.users(id),
+  command_id uuid not null unique,
+  recorded_at timestamptz not null default clock_timestamp(),
+  unique(tenant_id,predecessor_id,revision),
+  unique(tenant_id,id),
+  foreign key(tenant_id,predecessor_id) references public.sellertray_branch_subscriptions(tenant_id,id)
+);
+alter table sellertray_private.branch_renewal_price_decisions enable row level security;
+revoke all on sellertray_private.branch_renewal_price_decisions from public,anon,authenticated,service_role;
+create trigger freeze_branch_renewal_price_decisions before update or delete on sellertray_private.branch_renewal_price_decisions
+  for each row execute function public.prevent_sellertray_commercial_history_mutation();
+
+create table sellertray_private.branch_renewal_price_receipts(
+  tenant_id uuid not null,
+  commercial_order_id uuid primary key,
+  decision_id uuid not null,
+  recorded_at timestamptz not null default clock_timestamp(),
+  foreign key(tenant_id,commercial_order_id) references public.sellertray_commercial_orders(tenant_id,id),
+  foreign key(tenant_id,decision_id) references sellertray_private.branch_renewal_price_decisions(tenant_id,id)
+);
+alter table sellertray_private.branch_renewal_price_receipts enable row level security;
+revoke all on sellertray_private.branch_renewal_price_receipts from public,anon,authenticated,service_role;
+create trigger freeze_branch_renewal_price_receipts before update or delete on sellertray_private.branch_renewal_price_receipts
+  for each row execute function public.prevent_sellertray_commercial_history_mutation();
+
+-- NULL price withdraws a prior approval for future, not already committed,
+-- purchases. Only the exact currently resolved same-plan/cycle price can
+-- be approved. No obsolete price or caller-supplied amount can be selected.
+create function sellertray_private.record_branch_renewal_price_decision_internal(
+  p_tenant_id uuid,p_predecessor_id uuid,p_price_version_id uuid,p_reason text,p_command_id uuid
+) returns uuid language plpgsql security invoker set search_path='' as $decision$
+declare
+  v_actor uuid:=auth.uid();
+  v_claims jsonb:=auth.jwt();
+  v_reason text:=btrim(coalesce(p_reason,''));
+  v_prior public.sellertray_branch_subscriptions%rowtype;
+  v_currency text;
+  v_existing sellertray_private.branch_renewal_price_decisions%rowtype;
+  v_revision integer;
+  v_id uuid;
+begin
+  if v_actor is null or v_claims->>'sub' is distinct from v_actor::text
+    or v_claims->>'role' is distinct from 'authenticated'
+    or v_claims->>'aal' is distinct from 'aal2'
+    or not exists(select 1 from public.platform_admins a where a.user_id=v_actor and a.role='admin')
+    or not coalesce(public.platform_admin_has_capability(v_actor,'admin.pricing.manage',p_tenant_id,now()),false) then
+    raise exception 'Verified scoped administrator pricing authority is required' using errcode='42501';
+  end if;
+  if p_tenant_id is null or p_predecessor_id is null or p_command_id is null
+    or char_length(v_reason) not between 6 and 1000 then
+    raise exception 'Business, predecessor, reason and command are required' using errcode='22023';
+  end if;
+  perform 1 from public.tenants t where t.id=p_tenant_id and t.retired_at is null for update;
+  if not found then raise exception 'Business not found' using errcode='42501'; end if;
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+    'sellertray-branch-renewal-price-decision|'||p_command_id::text,0));
+  select d.* into v_existing from sellertray_private.branch_renewal_price_decisions d
+    where d.command_id=p_command_id;
+  if found then
+    if v_existing.tenant_id=p_tenant_id and v_existing.predecessor_id=p_predecessor_id
+      and v_existing.price_version_id is not distinct from p_price_version_id
+      and v_existing.reason=v_reason and v_existing.actor_user_id=v_actor then
+      return v_existing.id;
+    end if;
+    raise exception 'Renewal price decision command is already used for different facts' using errcode='23505';
+  end if;
+  select s.* into v_prior from public.sellertray_branch_subscriptions s
+    where s.tenant_id=p_tenant_id and s.id=p_predecessor_id for share;
+  if not found or v_prior.provenance_kind is distinct from 'commercial_order'
+    or v_prior.lifecycle_status is distinct from 'active' or v_prior.fully_settled_at is null
+    or v_prior.entitlement_period_start is null or v_prior.entitlement_period_start>clock_timestamp()
+    or v_prior.entitlement_period_end is null or v_prior.entitlement_period_end<=clock_timestamp() then
+    raise exception 'Renewal price decision requires an active fully settled native subscription' using errcode='23514';
+  end if;
+  select l.currency into strict v_currency from public.sellertray_commercial_order_price_snapshots l
+    where l.tenant_id=p_tenant_id and l.commercial_order_id=v_prior.commercial_order_id
+      and l.id=v_prior.commercial_order_line_id and l.branch_id=v_prior.branch_id and l.line_type='branch_subscription';
+  if p_price_version_id is not null and p_price_version_id is distinct from
+    public.resolve_sellertray_commercial_v2_price_version(p_tenant_id,'subscription',
+      v_prior.plan_profile_version_id,null,v_prior.billing_cycle,v_currency,now()) then
+    raise exception 'Renewal price decision requires the currently governed same-plan price' using errcode='23514';
+  end if;
+  select coalesce(max(d.revision),0)+1 into v_revision from sellertray_private.branch_renewal_price_decisions d
+    where d.tenant_id=p_tenant_id and d.predecessor_id=p_predecessor_id;
+  if p_price_version_id is null and v_revision=1 then
+    raise exception 'No renewal price decision exists to withdraw' using errcode='23514';
+  end if;
+  insert into sellertray_private.branch_renewal_price_decisions(
+    tenant_id,predecessor_id,revision,price_version_id,reason,actor_user_id,command_id)
+  values(p_tenant_id,p_predecessor_id,v_revision,p_price_version_id,v_reason,v_actor,p_command_id)
+  returning id into v_id;
+  insert into public.platform_admin_audit(actor_user_id,tenant_id,action,detail)
+  values(v_actor,p_tenant_id,'sellertray_record_branch_renewal_price_decision',jsonb_build_object(
+    'decisionId',v_id,'predecessorId',p_predecessor_id,'branchId',v_prior.branch_id,
+    'priceVersionId',p_price_version_id,'revision',v_revision,'reason',v_reason,'commandId',p_command_id));
+  return v_id;
+end;
+$decision$;
+revoke all on function sellertray_private.record_branch_renewal_price_decision_internal(uuid,uuid,uuid,text,uuid)
+  from public,anon,authenticated,service_role;
+
 -- Staged merchant purchase command. No public RPC, gateway route, scheduler
 -- or runtime switch invokes it. Qualify the commercial mutation independently
 -- before an approved cutover. Share exact reviewed-offer validation between
@@ -1939,6 +2050,7 @@ declare
   v_prior public.sellertray_branch_subscriptions%rowtype;
   v_prior_price uuid;
   v_eligibility_at timestamptz;
+  v_price_decision sellertray_private.branch_renewal_price_decisions%rowtype;
 begin
   if p_tenant_id is null or p_branch_id is null or p_command_id is null
      or p_actor_user_id is null or jsonb_typeof(p_offer) is distinct from 'object' then
@@ -1991,10 +2103,10 @@ begin
     end if;
   else
     -- Deliberately narrow first renewal slice: the existing paid native term,
-    -- exact unchanged price identity/plan/cycle, fulfilled setup and a currently
-    -- allowed single full-payment offer. Do not invent subscriber-treatment
-    -- or recurring add-on policy. Expired, provisional or changed terms require
-    -- the separately governed recovery/renewal treatment.
+    -- same plan/cycle, fulfilled setup and a currently allowed single
+    -- full-payment offer. A changed price requires an explicit decision.
+    -- Grandfathering, plan migration, add-ons and expired/provisional terms
+    -- require separately governed recovery/renewal treatment.
     select s.* into v_prior from public.sellertray_branch_subscriptions s
       where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.id=p_predecessor_id
       for share;
@@ -2014,7 +2126,7 @@ begin
       where l.tenant_id=p_tenant_id and l.commercial_order_id=v_prior.commercial_order_id
         and l.id=v_prior.commercial_order_line_id and l.branch_id=p_branch_id
         and l.line_type='branch_subscription' and l.currency=p_offer->>'currency';
-    if v_prior_price is null or v_prior_price::text is distinct from p_offer->>'subscriptionPriceVersionId'
+    if v_prior_price is null
       or v_prior.plan_profile_version_id::text is distinct from p_offer->>'planVersionId'
       or v_prior.billing_cycle is distinct from p_offer->>'billingCycle'
       or nullif(p_offer->>'setupPriceVersionId','') is not null
@@ -2023,6 +2135,15 @@ begin
         where l.tenant_id=p_tenant_id and l.commercial_order_id=v_prior.commercial_order_id
           and l.branch_id=p_branch_id and l.line_type='branch_addon') then
       raise exception 'Renewal requires governed subscriber treatment for changed terms or add-ons' using errcode='23514';
+    end if;
+    if v_prior_price::text is distinct from p_offer->>'subscriptionPriceVersionId' then
+      select d.* into v_price_decision from sellertray_private.branch_renewal_price_decisions d
+        where d.tenant_id=p_tenant_id and d.predecessor_id=p_predecessor_id
+        order by d.revision desc limit 1;
+      if not found or v_price_decision.price_version_id is null
+        or v_price_decision.price_version_id::text is distinct from p_offer->>'subscriptionPriceVersionId' then
+        raise exception 'Renewal requires governed subscriber treatment for changed terms or add-ons' using errcode='23514';
+      end if;
     end if;
     if jsonb_typeof(p_offer->'installments') is distinct from 'array'
       or jsonb_array_length(p_offer->'installments')<>1 then
@@ -2077,6 +2198,10 @@ begin
     or v_actual_schedule is distinct from p_offer->'installments'
     or v_result->'subjects'->0->>'installmentTemplateId' is distinct from p_offer->>'templateId' then
     raise exception 'Branch offer changed during purchase preparation; refresh and review current commercial terms' using errcode='23514';
+  end if;
+  if v_price_decision.id is not null then
+    insert into sellertray_private.branch_renewal_price_receipts(tenant_id,commercial_order_id,decision_id)
+    values(p_tenant_id,v_order_id,v_price_decision.id);
   end if;
   return v_result;
 end;

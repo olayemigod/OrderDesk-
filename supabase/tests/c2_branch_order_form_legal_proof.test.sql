@@ -1907,6 +1907,97 @@ select extensions.ok((select jsonb_array_length(d->'branchObligations')=2
 create temp table renewal as select x.tenant_id,sa.id prior_id,sa.branch_id,sa.entitlement_period_end deadline,
  to_jsonb(sa) old_a,to_jsonb(sb) old_b,null::uuid purchase,null::uuid form_id,null::uuid package_id
  from expansion x join expansion_terms sa on sa.branch_id=x.a join expansion_terms sb on sb.branch_id=x.b;
+-- Qualify explicit changed-price treatment in a subtransaction, retaining
+-- the original unchanged-price renewal fixture for the full lifecycle proof.
+create function pg_temp.prove_renewal_price_treatment() returns jsonb language plpgsql as $proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ r renewal%rowtype;
+ v_price uuid;
+ v_offer jsonb;
+ v_id uuid;
+ v_withdraw uuid;
+ v_cmd uuid:=gen_random_uuid();
+ v_renew_cmd uuid:=gen_random_uuid();
+ v_result jsonb;
+ v_order uuid;
+ v_proof jsonb;
+ v_denied boolean:=false;
+ v_mfa_denied boolean:=false;
+ v_withdraw_denied boolean:=false;
+ v_conflict boolean:=false;
+ v_replay boolean;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select * into strict r from renewal;
+ begin
+   -- Published merchant-specific price uses the canonical resolver, but
+   -- does not by itself change an existing subscriber's renewal treatment.
+   v_price:=public.publish_sellertray_commercial_v2_price_override_admin(
+     f.tenant_id,(select source_price_version_id from public.sellertray_commercial_order_price_snapshots
+       where id=(r.old_a->>'commercial_order_line_id')::uuid),
+     9500,now()-interval '1 second',null,'Synthetic renewal override proof',gen_random_uuid(),f.admin_id);
+   select a into strict v_offer from jsonb_array_elements(public.get_sellertray_branch_purchase_preview_service(
+     r.tenant_id,r.branch_id,f.owner_id)->'options') a
+     where a->>'subscriptionPriceVersionId'=v_price::text and a->>'isDefault'='true';
+   begin
+     perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,v_renew_cmd,f.owner_id);
+   exception when check_violation then v_denied:=true;
+   end;
+   perform set_config('request.jwt.claim.sub',f.admin_id::text,true);
+   perform set_config('request.jwt.claim.role','authenticated',true);
+   perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal1')::text,true);
+   begin
+     perform sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,v_price,'Synthetic next renewal approval',v_cmd);
+   exception when insufficient_privilege then v_mfa_denied:=true;
+   end;
+   perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal2')::text,true);
+   v_id:=sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,v_price,'Synthetic next renewal approval',v_cmd);
+   v_replay:=v_id=sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,v_price,'Synthetic next renewal approval',v_cmd);
+   begin
+     perform sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,null,'Conflicting command facts',v_cmd);
+   exception when unique_violation then v_conflict:=true;
+   end;
+   v_withdraw:=sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,null,'Synthetic withdrawal proof',gen_random_uuid());
+   begin
+     perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,v_renew_cmd,f.owner_id);
+   exception when check_violation then v_withdraw_denied:=true;
+   end;
+   v_id:=sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,v_price,'Synthetic reapproval proof',gen_random_uuid());
+   v_result:=sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,v_renew_cmd,f.owner_id);
+   v_order:=(v_result->>'commercialOrderId')::uuid;
+   perform sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,null,'Synthetic later withdrawal proof',gen_random_uuid());
+   v_proof:=jsonb_build_object(
+     'unapprovedDenied',v_denied,'mfaDenied',v_mfa_denied,'withdrawnDenied',v_withdraw_denied,
+     'decisionReplay',v_replay,'conflictDenied',v_conflict,
+     'exactPrice',(v_result->>'totalGrossAmount')::numeric=9500,
+     'receipt',exists(select 1 from sellertray_private.branch_renewal_price_receipts
+       where tenant_id=r.tenant_id and commercial_order_id=v_order and decision_id=v_id),
+     'replayAfterWithdrawal',sellertray_private.create_merchant_branch_renewal_internal(
+       r.tenant_id,r.branch_id,r.prior_id,v_offer,v_renew_cmd,f.owner_id) @>
+       jsonb_build_object('commercialOrderId',v_order,'idempotentReplay',true),
+     'historyUnchanged',r.old_a=(select to_jsonb(s) from expansion_terms s where s.id=r.prior_id)
+       and r.old_b=(select to_jsonb(s) from expansion_terms s where s.branch_id<>r.branch_id),
+     'noTerm',not exists(select 1 from public.sellertray_branch_subscriptions
+       where tenant_id=r.tenant_id and commercial_order_id=v_order),
+     'audit',exists(select 1 from public.platform_admin_audit a where a.tenant_id=r.tenant_id
+       and a.actor_user_id=f.admin_id and a.action='sellertray_record_branch_renewal_price_decision'
+       and a.detail->>'decisionId'=v_id::text)
+   );
+   raise exception 'Rollback renewal pricing treatment proof' using errcode='ZX914';
+ exception when sqlstate 'ZX914' then return v_proof;
+ end;
+end;
+$proof$;
+select extensions.ok(pg_temp.prove_renewal_price_treatment() @>
+ '{"unapprovedDenied":true,"mfaDenied":true,"withdrawnDenied":true,"decisionReplay":true,"conflictDenied":true,"exactPrice":true,"receipt":true,"replayAfterWithdrawal":true,"historyUnchanged":true,"noTerm":true,"audit":true}',
+ 'Changed renewal price needs explicit scoped MFA approval; withdrawal, replay and history are governed');
+select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.record_branch_renewal_price_decision_internal(uuid,uuid,uuid,text,uuid)','EXECUTE')
+ or has_table_privilege(role_name,'sellertray_private.branch_renewal_price_decisions','SELECT')
+ or has_table_privilege(role_name,'sellertray_private.branch_renewal_price_receipts','SELECT')),
+ 'Renewal treatment decision, receipt and command remain private until approved entry');
+
 -- Drive the existing end-to-end prepaid renewal proof through the new
 -- staged Owner command rather than the lower-level system creator.
 alter table renewal add column reviewed_offer jsonb, add column command_id uuid default gen_random_uuid();
