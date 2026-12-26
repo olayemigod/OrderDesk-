@@ -2371,6 +2371,76 @@ $renewal_preview$;
 revoke all on function sellertray_private.project_branch_renewal_internal(uuid,uuid,jsonb,boolean)
  from public,anon,authenticated,service_role;
 
+-- Current resource inventory and exact, existing Branch-attributed activity.
+-- These are observations, not activated quota meters. In particular, a
+-- configured register is not necessarily a physical device, staff assignment
+-- is not a commercial seat definition, and billed AI order activity is not
+-- all AI requests. Do not change candidate limit definitions or enforcement.
+create function sellertray_private.branch_usage_evidence_internal(
+ p_tenant_id uuid,p_branch_id uuid,p_predecessor_id uuid
+) returns jsonb language plpgsql stable set search_path='' as $usage_evidence$
+declare
+ v_observed_at timestamptz:=clock_timestamp();
+ v_term public.sellertray_branch_subscriptions%rowtype;
+ v_staff bigint;
+ v_registers bigint;
+ v_printers bigint;
+ v_messages bigint;
+ v_ai numeric;
+begin
+ if not exists(select 1 from public.branches b where b.tenant_id=p_tenant_id and b.id=p_branch_id) then
+   raise exception 'Branch usage scope not found' using errcode='42501';
+ end if;
+ select count(*) into v_staff from public.tenant_members m
+   where m.tenant_id=p_tenant_id and m.role='staff'
+     and public.sellertray_user_can_read_branch(p_tenant_id,p_branch_id,m.user_id);
+ select count(*) into v_registers from public.sellertray_registers r
+   where r.tenant_id=p_tenant_id and r.branch_id=p_branch_id and r.is_active;
+ select count(*) into v_printers from public.sellertray_printers p
+   where p.tenant_id=p_tenant_id and p.branch_id=p_branch_id and p.is_active;
+ select s.* into v_term from public.sellertray_branch_subscriptions s
+   where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.id=p_predecessor_id
+     and s.lifecycle_status='active' and s.fully_settled_at is not null
+     and s.entitlement_period_start<=v_observed_at and s.entitlement_period_end>v_observed_at;
+ if found then
+   select count(*) into v_messages from public.inbound_messages m
+     where m.tenant_id=p_tenant_id and m.branch_id=p_branch_id
+       and m.received_at>=v_term.entitlement_period_start and m.received_at<v_observed_at;
+   -- The legacy usage ledger has a same-Business source-message FK and the
+   -- receiving Branch is immutable. Do not allocate by default Branch or
+   -- reinterpret a billable order-activity event as a general AI request.
+   select coalesce(sum(e.quantity),0) into v_ai from public.usage_events e
+     join public.inbound_messages m on m.tenant_id=e.tenant_id and m.id=e.source_message_id
+     where e.tenant_id=p_tenant_id and m.branch_id=p_branch_id and e.event_code='AI_ORDER_ACTIVITY'
+       and e.occurred_at>=v_term.entitlement_period_start and e.occurred_at<v_observed_at;
+ end if;
+ return jsonb_build_object('observedAt',v_observed_at,'termId',v_term.id,
+   'periodStart',v_term.entitlement_period_start,'periodEndExclusive',case when v_term.id is not null then v_observed_at else null end,
+   'staffWithReadAccess',v_staff,'activeRegisters',v_registers,'activePrinterRecords',v_printers,
+   'recordedInboundMessages',v_messages,'recordedAiOrderActivityUnits',v_ai,
+   'quotaMeasurementVerified',false,'enforcementReady',false,'reportExports',null);
+end;
+$usage_evidence$;
+revoke all on function sellertray_private.branch_usage_evidence_internal(uuid,uuid,uuid)
+ from public,anon,authenticated,service_role;
+
+-- Show proposed Plan Profile differences before Admin treatment approval.
+-- Keep this separate from the immutable approval impact snapshot: live usage
+-- and observation timestamps must not invalidate an otherwise identical replay.
+create function sellertray_private.branch_plan_change_reviews_internal(
+ p_tenant_id uuid,p_branch_id uuid,p_predecessor_id uuid,p_options jsonb
+) returns jsonb language sql stable set search_path='' as $change_reviews$
+ select coalesce(jsonb_agg(sellertray_private.branch_plan_impact_internal(
+   s.plan_profile_version_id,targets.id) order by targets.id),'[]'::jsonb)
+ from public.sellertray_branch_subscriptions s
+ cross join lateral (select distinct (a->>'planVersionId')::uuid id
+   from jsonb_array_elements(p_options) a) targets
+ where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.id=p_predecessor_id
+   and s.lifecycle_status='active' and targets.id<>s.plan_profile_version_id;
+$change_reviews$;
+revoke all on function sellertray_private.branch_plan_change_reviews_internal(uuid,uuid,uuid,jsonb)
+ from public,anon,authenticated,service_role;
+
 -- Native Branch plan comparison is read-only until the approved purchase
 -- entry/cutover boundary is qualified. Reuse actual plan, price, setup and
 -- installment policy authorities; never trust prices or setup flags from UI.
@@ -2382,6 +2452,8 @@ declare
   v_setup_required boolean;
   v_options jsonb;
   v_all_options jsonb;
+  v_renewal jsonb;
+  v_predecessor_id uuid;
   v_grandfather_price uuid;
   v_as_of timestamptz:=now();
 begin
@@ -2471,10 +2543,13 @@ begin
   into v_all_options from offers;
   select coalesce(jsonb_agg(a),'[]'::jsonb) into v_options from jsonb_array_elements(v_all_options) a
     where a->>'subscriptionPriceVersionId' is distinct from v_grandfather_price::text;
+  v_renewal:=sellertray_private.project_branch_renewal_internal(p_tenant_id,p_branch_id,v_all_options,v_setup_required);
+  v_predecessor_id:=(v_renewal->>'predecessorId')::uuid;
   return jsonb_build_object('tenantId',p_tenant_id,'branchId',v_branch.id,
     'branchName',v_branch.name,'setupRequired',v_setup_required,'asOf',v_as_of,
-    'purchaseEnabled',false,'previewOnly',true,'options',v_options,
-    'renewal',sellertray_private.project_branch_renewal_internal(p_tenant_id,p_branch_id,v_all_options,v_setup_required));
+    'purchaseEnabled',false,'previewOnly',true,'options',v_options,'renewal',v_renewal,
+    'usageEvidence',sellertray_private.branch_usage_evidence_internal(p_tenant_id,p_branch_id,v_predecessor_id),
+    'planChangeReviews',sellertray_private.branch_plan_change_reviews_internal(p_tenant_id,p_branch_id,v_predecessor_id,v_options));
 end;
 $preview$;
 revoke all on function public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid)

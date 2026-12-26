@@ -1907,6 +1907,68 @@ select extensions.ok((select jsonb_array_length(d->'branchObligations')=2
 create temp table renewal as select x.tenant_id,sa.id prior_id,sa.branch_id,sa.entitlement_period_end deadline,
  to_jsonb(sa) old_a,to_jsonb(sb) old_b,null::uuid purchase,null::uuid form_id,null::uuid package_id
  from expansion x join expansion_terms sa on sa.branch_id=x.a join expansion_terms sb on sb.branch_id=x.b;
+-- Reuse current native terms and the immutable source-message Branch.
+-- A different Branch's usage, past-term activity and management membership
+-- must not be counted as the selected Branch's current staff/activity evidence.
+create function pg_temp.prove_branch_usage_evidence() returns jsonb language plpgsql as $usage_proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ r renewal%rowtype;
+ v_b uuid;
+ v_staff uuid:=gen_random_uuid();
+ v_customer uuid:=gen_random_uuid();
+ v_a_message uuid:=gen_random_uuid();
+ v_b_message uuid:=gen_random_uuid();
+ v_old_message uuid:=gen_random_uuid();
+ v_a jsonb;
+ v_other jsonb;
+ v_missing jsonb;
+ v_proof jsonb;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select * into strict r from renewal;
+ select branch_id into strict v_b from expansion_terms where branch_id<>r.branch_id;
+ begin
+   insert into auth.users(id,email,aud,role,created_at,updated_at)
+     values(v_staff,'usage-proof-'||v_staff::text||'@example.com','authenticated','authenticated',now(),now());
+   insert into public.tenant_members(tenant_id,user_id,role) values(r.tenant_id,v_staff,'staff');
+   insert into public.branch_user_access(tenant_id,branch_id,user_id,can_operate)
+     values(r.tenant_id,r.branch_id,v_staff,true),(r.tenant_id,v_b,v_staff,false);
+   insert into public.customers(id,tenant_id,wa_id,display_name,phone)
+     values(v_customer,r.tenant_id,'2348000000099','Usage proof customer','2348000000099');
+   insert into public.inbound_messages(id,tenant_id,branch_id,customer_id,provider_message_id,message_type,text_body,raw_payload,received_at)
+     values(v_a_message,r.tenant_id,r.branch_id,v_customer,'wamid.c2.usage.a','text','test','{}',clock_timestamp()),
+       (v_b_message,r.tenant_id,v_b,v_customer,'wamid.c2.usage.b','text','test','{}',clock_timestamp()),
+       (v_old_message,r.tenant_id,r.branch_id,v_customer,'wamid.c2.usage.old','text','test','{}',
+         (r.old_a->>'entitlement_period_start')::timestamptz-interval '1 second');
+   insert into public.usage_events(tenant_id,source_message_id,event_code,quantity,occurred_at)
+     values(r.tenant_id,v_a_message,'AI_ORDER_ACTIVITY',2,clock_timestamp()),
+       (r.tenant_id,v_b_message,'AI_ORDER_ACTIVITY',3,clock_timestamp()),
+       (r.tenant_id,v_old_message,'AI_ORDER_ACTIVITY',9,(r.old_a->>'entitlement_period_start')::timestamptz-interval '1 second');
+   v_a:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'usageEvidence';
+   v_other:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,v_b,f.owner_id)->'usageEvidence';
+   v_missing:=sellertray_private.branch_usage_evidence_internal(r.tenant_id,r.branch_id,null);
+   v_proof:=jsonb_build_object(
+     'a',v_a @> jsonb_build_object('termId',r.prior_id,'staffWithReadAccess',1,
+       'recordedInboundMessages',1,'recordedAiOrderActivityUnits',2,'quotaMeasurementVerified',false,'enforcementReady',false,'reportExports',null),
+     'b',v_other @> '{"staffWithReadAccess":0,"recordedInboundMessages":1,"recordedAiOrderActivityUnits":3}'::jsonb,
+     'resources',(v_a->>'activeRegisters')::bigint=(select count(*) from public.sellertray_registers
+       where tenant_id=r.tenant_id and branch_id=r.branch_id and is_active)
+       and (v_a->>'activePrinterRecords')::bigint=(select count(*) from public.sellertray_printers
+         where tenant_id=r.tenant_id and branch_id=r.branch_id and is_active),
+     'unknown',v_missing @> '{"termId":null,"recordedInboundMessages":null,"recordedAiOrderActivityUnits":null,"reportExports":null,"enforcementReady":false}'::jsonb);
+   raise exception 'Rollback Branch usage proof' using errcode='ZX917';
+ exception when sqlstate 'ZX917' then return v_proof;
+ end;
+end;
+$usage_proof$;
+select extensions.ok(pg_temp.prove_branch_usage_evidence() @> '{"a":true,"b":true,"resources":true,"unknown":true}',
+ 'Current Branch usage evidence uses exact tenant, immutable message Branch and term, not a quota or invented zero');
+select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.branch_usage_evidence_internal(uuid,uuid,uuid)','EXECUTE')
+ or has_function_privilege(role_name,'sellertray_private.branch_plan_change_reviews_internal(uuid,uuid,uuid,jsonb)','EXECUTE')),
+ 'Usage and proposed impact helpers remain private behind existing verified comparison boundary');
+
 -- Qualify explicit changed-price treatment in a subtransaction, retaining
 -- the original unchanged-price renewal fixture for the full lifecycle proof.
 create function pg_temp.prove_renewal_price_treatment() returns jsonb language plpgsql as $proof$
@@ -2095,6 +2157,10 @@ begin
    exception when check_violation then v_unapproved:=true;
    end;
    v_impact:=sellertray_private.branch_plan_impact_internal(f.plan_version_id,v_version);
+   if not (public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'planChangeReviews'
+      @>jsonb_build_array(v_impact)) then
+     raise exception 'Expected proposed impact before approval';
+   end if;
    perform set_config('request.jwt.claim.sub',f.admin_id::text,true);
    perform set_config('request.jwt.claim.role','authenticated',true);
    perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal2')::text,true);

@@ -81,6 +81,11 @@ expect(branchPreview.includes('record(result.renewal).renewalEnabled !== false')
   && branchPreview.includes('General plan comparison (not a renewal offer)')
   && branchPreview.includes('subscriber_treatment_required'),
   'Renewal preview distinguishes server-governed offers from general plan comparison');
+expect(branchPreview.includes('record(result.usageEvidence).quotaMeasurementVerified !== false')
+  && branchPreview.includes('record(result.usageEvidence).enforcementReady !== false')
+  && branchPreview.includes('Restrictive change — review required')
+  && branchPreview.includes('Recorded AI order activity this term'),
+  'Branch usage and proposed plan impacts remain read-only evidence, never inferred quota enforcement');
 if (failures.length) {
   console.error('SellerTray billing runtime preflight failed:');
   for (const failure of failures) console.error(`- ${failure}`);

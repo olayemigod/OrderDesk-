@@ -19,6 +19,8 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
   const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
   const [busy, setBusy] = useState(false);
   const renewal = record(preview?.renewal);
+  const usage = record(preview?.usageEvidence);
+  const changeReviews = rows(preview?.planChangeReviews);
   const renewalMessages: Record<string, string> = {
     no_subscription: 'No native Branch subscription is available to renew.',
     subscription_review: 'This Branch needs a subscription review before renewal.',
@@ -42,7 +44,9 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
       if (seq !== request.current) return;
       if (result.tenantId !== tenantId || result.branchId !== branchId || result.previewOnly !== true
           || result.purchaseEnabled !== false || !Array.isArray(result.options)
-          || record(result.renewal).renewalEnabled !== false || !Array.isArray(record(result.renewal).options)) {
+          || record(result.renewal).renewalEnabled !== false || !Array.isArray(record(result.renewal).options)
+          || record(result.usageEvidence).enforcementReady !== false
+          || record(result.usageEvidence).quotaMeasurementVerified !== false || !Array.isArray(result.planChangeReviews)) {
         throw new Error('Branch plan comparison could not be verified.');
       }
       setPreview(result);
@@ -75,11 +79,33 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
         <strong>{money(offer.totalAmount,text(offer.currency))}</strong>
       </div>)}
     </section>
+    <section className="panel page-stack">
+      <h3>Current Branch usage evidence</h3>
+      <p className="muted">Recorded activity and current configuration only. These figures are not commercial quota balances. Report export usage is not connected.</p>
+      <div className="settings-grid two">
+        {[
+          ['Staff with Branch access',usage.staffWithReadAccess],
+          ['Active registers',usage.activeRegisters],
+          ['Active printer records',usage.activePrinterRecords],
+          ['Inbound messages this term',usage.recordedInboundMessages],
+          ['Recorded AI order activity this term',usage.recordedAiOrderActivityUnits],
+        ].map(([name,value]) => <div className="role-lock" key={String(name)}><span>{String(name)}</span><strong>{typeof value === 'number' ? value.toLocaleString('en-NG') : 'Unavailable'}</strong></div>)}
+      </div>
+    </section>
     <h3>General plan comparison (not a renewal offer)</h3><p className="muted">{preview.setupRequired === true ? 'Branch setup is included.' : 'Existing eligible setup evidence means no repeat setup charge is included.'} Add-ons and new adjustments are not included in this comparison. Final purchase terms must be confirmed separately.</p>
       {rows(preview.options).length === 0 ? <div className="empty-state">No complete plan and payment schedule is currently available.</div> : null}
-      {rows(preview.options).map((offer) => <div className="panel" key={[offer.planVersionId,offer.billingCycle,offer.currency,offer.templateId].map(text).join(':')}>
+      {rows(preview.options).map((offer) => {
+        const review = changeReviews.find((item) => item.targetPlanVersionId === offer.planVersionId);
+        return <div className="panel" key={[offer.planVersionId,offer.billingCycle,offer.currency,offer.templateId].map(text).join(':')}>
         <h3>{text(offer.planName)} · {offer.billingCycle === 'yearly' ? 'Annual' : 'Monthly'}</h3>
         <p>{text(offer.summary)}</p>
+        {review ? <div className="role-lock">
+          <strong>{review.restrictive === true ? 'Restrictive change — review required' : 'No restrictive change identified in plan grants'}</strong>
+          <p className="muted">Comparison only. Commercial approval, usage verification and enforcement are separate.</p>
+          {Array.isArray(review.removedFeatures) && review.removedFeatures.length > 0 ? <p>Features removed: {review.removedFeatures.map(text).join(', ')}</p> : null}
+          {Array.isArray(review.removedCapabilities) && review.removedCapabilities.length > 0 ? <p>Capabilities removed: {review.removedCapabilities.map(text).join(', ')}</p> : null}
+          {rows(review.limitChanges).map((change,index) => <p key={index}>{text(change.name)}: {change.priorUnlimited === true ? 'Unlimited' : String(change.priorLimit ?? 'Not specified')} → {change.targetUnlimited === true ? 'Unlimited' : String(change.targetLimit ?? 'Not specified')}</p>)}
+        </div> : null}
         <div className="settings-grid two">
           <div className="role-lock"><span>Subscription</span><strong>{money(offer.subscriptionAmount,text(offer.currency))}</strong></div>
           <div className="role-lock"><span>Setup</span><strong>{money(offer.setupAmount,text(offer.currency))}</strong></div>
@@ -90,6 +116,6 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
           <span>Installment {String(line.sequence)}{typeof line.dueOffsetDays === 'number' ? ' · ' + line.dueOffsetDays + ' days from order' : ''}</span>
           <strong>{money(line.amount,text(offer.currency))}</strong>
         </div>)}
-      </div>)}</> : null}
+      </div>; })}</> : null}
   </article>;
 }
