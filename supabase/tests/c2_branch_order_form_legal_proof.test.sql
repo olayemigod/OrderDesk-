@@ -1903,6 +1903,14 @@ select extensions.ok((select jsonb_array_length(d->'branchObligations')=2
  (select public.get_sellertray_commercial_settlement_detail_internal(x.tenant_id,x.purchase) d) q),
  'Merchant billing projects the whole-order confirmation and both exact Branch settlements without a legacy billing reader');
 
+-- Only this synthetic transaction's test clock may advance. The worker and
+-- canonical writer ship without a caller-controlled clock.
+create function pg_temp.c2_recurring_addon_event_clock() returns trigger language plpgsql as $test_clock$
+begin
+ new.recorded_at:=current_setting('test.c2_recurring_due')::timestamptz;
+ return new;
+end;
+$test_clock$;
 create function pg_temp.prove_recurring_addon_renewal() returns jsonb language plpgsql as $recurring_proof$
 declare
  f c2_legal_proof_fixture%rowtype;
@@ -1923,6 +1931,9 @@ declare
  v_assignment jsonb;
  v_unpaid boolean;
  v_omission_denied boolean:=false;
+ v_due_result jsonb;
+ v_fn regprocedure;
+ v_body text;
  v_proof jsonb;
 begin
  select * into strict f from c2_legal_proof_fixture;
@@ -2004,14 +2015,36 @@ begin
        where q.successor_id=v_successor.id and q.predecessor_id=v_term.id and q.due_at=v_term.entitlement_period_end),
      'noEarlyAddon',not exists(select 1 from public.sellertray_branch_subscription_addons a where a.branch_subscription_id=v_successor.id),
      'historyUnchanged',v_assignment=(select to_jsonb(a) from public.sellertray_branch_subscription_addons a where a.branch_subscription_id=v_term.id));
+   perform set_config('test.c2_recurring_due',v_term.entitlement_period_end::text,true);
+   foreach v_fn in array array[
+     'sellertray_private.process_due_branch_renewals_internal(uuid,integer)'::regprocedure,
+     'sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure
+   ] loop
+     v_body:=pg_get_functiondef(v_fn);
+     if strpos(v_body,'statement_timestamp()')=0 then raise exception 'Missing candidate clock'; end if;
+     execute replace(v_body,'statement_timestamp()',format('%L::timestamptz',v_term.entitlement_period_end));
+   end loop;
+   create trigger c2_test_recurring_event_clock before insert on public.sellertray_branch_subscription_events
+     for each row execute function pg_temp.c2_recurring_addon_event_clock();
+   v_due_result:=sellertray_private.process_due_branch_renewals_internal(f.tenant_id,10);
+   v_proof:=v_proof||jsonb_build_object('dueActivation',v_due_result @> '{"processed":1,"activated":1}',
+     'continuousAddon',exists(select 1 from public.sellertray_branch_subscription_addons a
+       join public.sellertray_branch_subscriptions s on s.tenant_id=a.tenant_id and s.id=a.branch_subscription_id
+       where a.tenant_id=f.tenant_id and a.branch_subscription_id=v_successor.id
+         and s.lifecycle_status='active' and a.addon_version_id=v_version and a.billing_cycle='yearly'
+         and a.entitlement_from=v_term.entitlement_period_end
+         and a.entitlement_until=v_term.entitlement_period_end+interval '1 year'
+         and a.entitlement_until=s.entitlement_period_end),
+     'dueReplay',sellertray_private.process_due_branch_renewals_internal(f.tenant_id,10) @> '{"processed":0,"activated":0}',
+     'priorStillImmutable',v_assignment=(select to_jsonb(a) from public.sellertray_branch_subscription_addons a where a.branch_subscription_id=v_term.id));
    raise exception 'Rollback recurring add-on proof' using errcode='ZX920';
  exception when sqlstate 'ZX920' then return v_proof;
  end;
 end;
 $recurring_proof$;
 select extensions.ok(pg_temp.prove_recurring_addon_renewal() @>
- '{"unpaidNoAddon":true,"active":true,"exactAssignment":true,"offer":true,"omissionDenied":true,"exactTotal":true,"replay":true,"pending":true,"noEarlyAddon":true,"historyUnchanged":true}',
- 'Paid recurring add-on assignment and exact same-plan renewal use signed lines without early or duplicate access');
+ '{"unpaidNoAddon":true,"active":true,"exactAssignment":true,"offer":true,"omissionDenied":true,"exactTotal":true,"replay":true,"pending":true,"noEarlyAddon":true,"historyUnchanged":true,"dueActivation":true,"continuousAddon":true,"dueReplay":true,"priorStillImmutable":true}',
+ 'Paid recurring add-on assignment and exact same-plan renewal use signed lines with anniversary continuity and no early or duplicate access');
 
 -- A second signed purchase renews only A. Its receipt cannot grant early access.
 create temp table renewal as select x.tenant_id,sa.id prior_id,sa.branch_id,sa.entitlement_period_end deadline,
