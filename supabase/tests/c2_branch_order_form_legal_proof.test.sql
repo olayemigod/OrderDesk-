@@ -1941,10 +1941,10 @@ begin
        (v_b_message,r.tenant_id,v_b,v_customer,'wamid.c2.usage.b','text','test','{}',clock_timestamp()),
        (v_old_message,r.tenant_id,r.branch_id,v_customer,'wamid.c2.usage.old','text','test','{}',
          (r.old_a->>'entitlement_period_start')::timestamptz-interval '1 second');
-   insert into public.usage_events(tenant_id,source_message_id,event_code,quantity,occurred_at)
-     values(r.tenant_id,v_a_message,'AI_ORDER_ACTIVITY',2,clock_timestamp()),
-       (r.tenant_id,v_b_message,'AI_ORDER_ACTIVITY',3,clock_timestamp()),
-       (r.tenant_id,v_old_message,'AI_ORDER_ACTIVITY',9,(r.old_a->>'entitlement_period_start')::timestamptz-interval '1 second');
+   insert into public.usage_events(tenant_id,source_message_id,event_code,quantity,currency,occurred_at)
+     values(r.tenant_id,v_a_message,'AI_ORDER_ACTIVITY',2,'NGN',clock_timestamp()),
+       (r.tenant_id,v_b_message,'AI_ORDER_ACTIVITY',3,'NGN',clock_timestamp()),
+       (r.tenant_id,v_old_message,'AI_ORDER_ACTIVITY',9,'NGN',(r.old_a->>'entitlement_period_start')::timestamptz-interval '1 second');
    v_a:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'usageEvidence';
    v_other:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,v_b,f.owner_id)->'usageEvidence';
    v_missing:=sellertray_private.branch_usage_evidence_internal(r.tenant_id,r.branch_id,null);
