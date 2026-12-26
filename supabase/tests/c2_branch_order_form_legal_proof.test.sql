@@ -389,6 +389,20 @@ begin
        ->'purchaseReadiness'='[]'::jsonb,
      'noSubscription',not exists(select 1 from public.sellertray_branch_subscriptions where tenant_id=f.tenant_id)
    );
+   -- Exhausted automatic retries must enter manual recovery without issuing
+   -- legal evidence or incrementing attempts. A subsequent dispatch is idle.
+   update public.sellertray_agreement_package_processing
+     set status='retryable',attempt_count=8,next_retry_at=now()-interval '1 second'
+     where id=v_pending;
+   v_wait:=sellertray_private.dispatch_next_agreement_package_internal();
+   v_proof:=v_proof||jsonb_build_object(
+     'retryLimit',v_wait @> '{"processed":1,"processingStatus":"manual_attention","status":"automatic_retry_limit_reached"}',
+     'attemptsPreserved',(select attempt_count=8 and status='manual_attention'
+       and next_retry_at is null from public.sellertray_agreement_package_processing where id=v_pending),
+     'manualNotRetried',sellertray_private.dispatch_next_agreement_package_internal() @> '{"processed":0}',
+     'noFormAfterLimit',not exists(select 1 from public.sellertray_commercial_order_forms
+       where tenant_id=f.tenant_id and commercial_order_id=v_order)
+   );
    raise exception 'Rollback queue worker proof' using errcode='ZX910';
  exception when sqlstate 'ZX910' then return v_proof;
  end;
@@ -400,6 +414,9 @@ select extensions.ok(proof @> '{"exactSubject":true,"pinned":true,"resolved":tru
 from c2_queue_worker_proof;
 select extensions.ok(proof @> '{"waitMaster":true,"directWait":true,"manualWait":true,"manualReplay":true,"oneManualAudit":true,"notLegacy":true,"noForm":true,"noAttempt":true,"notDue":true,"merchantPending":true,"merchantIsolation":true,"noSubscription":true}',
  'Missing current Master acceptance waits without manufacturing legal evidence or consuming a preparation attempt')
+from c2_queue_worker_proof;
+select extensions.ok(proof @> '{"retryLimit":true,"attemptsPreserved":true,"manualNotRetried":true,"noFormAfterLimit":true}',
+ 'Exhausted automatic retries stop at eight attempts and require manual attention without issuing a form')
 from c2_queue_worker_proof;
 
 select extensions.is(
