@@ -1907,12 +1907,57 @@ select extensions.ok((select jsonb_array_length(d->'branchObligations')=2
 create temp table renewal as select x.tenant_id,sa.id prior_id,sa.branch_id,sa.entitlement_period_end deadline,
  to_jsonb(sa) old_a,to_jsonb(sb) old_b,null::uuid purchase,null::uuid form_id,null::uuid package_id
  from expansion x join expansion_terms sa on sa.branch_id=x.a join expansion_terms sb on sb.branch_id=x.b;
-update renewal r set purchase=(public.create_sellertray_c2_branch_commercial_order(
- r.tenant_id,'NGN',jsonb_build_array(jsonb_build_object('branchId',r.branch_id,
- 'planProfileVersionId',f.plan_version_id,'billingCycle','yearly','setupRequired',false,
- 'supersedesBranchSubscriptionId',r.prior_id)),
- 'renew-'||left(r.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)->>'commercialOrderId')::uuid
+-- Drive the existing end-to-end prepaid renewal proof through the new
+-- staged Owner command rather than the lower-level system creator.
+alter table renewal add column reviewed_offer jsonb, add column command_id uuid default gen_random_uuid();
+update renewal r set reviewed_offer=(
+ select a from jsonb_array_elements(public.get_sellertray_branch_purchase_preview_service(
+   r.tenant_id,r.branch_id,f.owner_id)->'options') a
+ where a->>'planVersionId'=f.plan_version_id::text and a->>'currency'='NGN'
+   and a->>'billingCycle'='yearly' and jsonb_array_length(a->'installments')=1
+   and (a->>'totalAmount')::numeric=10000
+ order by a->>'templateId' limit 1
+) from c2_legal_proof_fixture f;
+select extensions.ok((select reviewed_offer is not null and reviewed_offer->'setupPriceVersionId'='null'::jsonb from renewal),
+ 'Renewal review uses the eligible unchanged full-price offer without charging completed setup again');
+select extensions.throws_ok(format(
+ 'select sellertray_private.create_merchant_branch_renewal_internal(%L,%L,%L,%L::jsonb,%L,%L)',
+ r.tenant_id,r.branch_id,r.prior_id,r.reviewed_offer,gen_random_uuid(),f.outsider_id),
+ '42501','Only the Business Owner can prepare this Branch purchase','Outsider cannot prepare renewal')
+ from renewal r cross join c2_legal_proof_fixture f;
+select extensions.throws_ok(format(
+ 'select sellertray_private.create_merchant_branch_renewal_internal(%L,%L,%L,%L::jsonb,%L,%L)',
+ r.tenant_id,r.branch_id,r.prior_id,r.reviewed_offer||jsonb_build_object('subscriptionPriceVersionId',gen_random_uuid()),gen_random_uuid(),f.owner_id),
+ '23514','Renewal requires governed subscriber treatment for changed terms or add-ons','Renewal cannot silently change the prior price identity')
+ from renewal r cross join c2_legal_proof_fixture f;
+select extensions.throws_ok(format(
+ 'select sellertray_private.create_merchant_branch_renewal_internal(%L,%L,%L,%L::jsonb,%L,%L)',
+ r.tenant_id,r.branch_id,(select s.id from expansion_terms s where s.branch_id<>r.branch_id),
+ r.reviewed_offer,gen_random_uuid(),f.owner_id),
+ '23514','Renewal requires the exact active fully settled Branch subscription','Another Branch cannot serve as renewal predecessor')
+ from renewal r cross join c2_legal_proof_fixture f;
+update renewal r set purchase=(sellertray_private.create_merchant_branch_renewal_internal(
+ r.tenant_id,r.branch_id,r.prior_id,r.reviewed_offer,r.command_id,f.owner_id)->>'commercialOrderId')::uuid
  from c2_legal_proof_fixture f;
+select extensions.ok((select
+  sellertray_private.create_merchant_branch_renewal_internal(
+   r.tenant_id,r.branch_id,r.prior_id,r.reviewed_offer,r.command_id,f.owner_id)
+   @> jsonb_build_object('commercialOrderId',r.purchase,'idempotentReplay',true)
+  and (select count(*)=1 from public.sellertray_agreement_package_processing p
+   where p.tenant_id=r.tenant_id and p.commercial_order_id=r.purchase)
+  and not exists(select 1 from public.sellertray_branch_subscriptions s
+   where s.tenant_id=r.tenant_id and s.commercial_order_id=r.purchase)
+  from renewal r cross join c2_legal_proof_fixture f),
+ 'Exact Owner renewal replay preserves a single agreement queue and no premature term');
+select extensions.throws_ok(format(
+ 'select sellertray_private.create_merchant_branch_renewal_internal(%L,%L,%L,%L::jsonb,%L,%L)',
+ r.tenant_id,r.branch_id,r.prior_id,r.reviewed_offer,gen_random_uuid(),f.owner_id),
+ '23514','This Branch already has a pending renewal or overlapping subscription','Different command cannot create a second pending renewal')
+ from renewal r cross join c2_legal_proof_fixture f;
+select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.create_merchant_branch_renewal_internal(uuid,uuid,uuid,jsonb,uuid,uuid)','EXECUTE')
+ or has_function_privilege(role_name,'sellertray_private.prepare_merchant_branch_commitment_internal(uuid,uuid,jsonb,uuid,uuid,uuid)','EXECUTE')),
+ 'Staged merchant renewal and common preparation remain private until approved entry cutover');
 update renewal x set form_id=public.issue_sellertray_commercial_order_form_admin(
  x.tenant_id,x.purchase,null,f.template_id,'renewal-form-'||left(x.tenant_id::text,8),null,
  'Expansion Branch purchase',f.admin_id) from c2_legal_proof_fixture f;

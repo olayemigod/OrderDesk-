@@ -1918,10 +1918,11 @@ grant execute on function public.get_sellertray_branch_purchase_preview_service(
 
 -- Staged merchant purchase command. No public RPC, gateway route, scheduler
 -- or runtime switch invokes it. Qualify the commercial mutation independently
--- before an approved cutover. First commitment only; renewal is a separate
--- governed path with explicit subscriber-treatment policy.
-create or replace function sellertray_private.create_merchant_branch_purchase_internal(
-  p_tenant_id uuid,p_branch_id uuid,p_offer jsonb,p_command_id uuid,p_actor_user_id uuid
+-- before an approved cutover. Share exact reviewed-offer validation between
+-- distinct purchase and renewal commands without exposing either to clients.
+create or replace function sellertray_private.prepare_merchant_branch_commitment_internal(
+  p_tenant_id uuid,p_branch_id uuid,p_offer jsonb,p_command_id uuid,p_actor_user_id uuid,
+  p_predecessor_id uuid
 ) returns jsonb language plpgsql set search_path='' as $merchant_branch$
 declare
   v_commitment jsonb;
@@ -1935,6 +1936,8 @@ declare
   v_price_id uuid;
   v_setup_price_id uuid;
   v_policy_id uuid;
+  v_prior public.sellertray_branch_subscriptions%rowtype;
+  v_prior_price uuid;
 begin
   if p_tenant_id is null or p_branch_id is null or p_command_id is null
      or p_actor_user_id is null or jsonb_typeof(p_offer) is distinct from 'object' then
@@ -1958,6 +1961,10 @@ begin
     'billingCycle',p_offer->'billingCycle','installmentTemplateId',p_offer->'templateId',
     'setupRequired',nullif(p_offer->>'setupPriceVersionId','') is not null,
     'reviewedOffer',p_offer));
+  if p_predecessor_id is not null then
+    v_commitment:=jsonb_build_array(v_commitment->0||jsonb_build_object(
+      'supersedesBranchSubscriptionId',p_predecessor_id));
+  end if;
   perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
     'sellertray-c2-commercial-order|'||p_tenant_id::text||'|'||p_command_id::text,0));
   if exists(select 1 from public.sellertray_commercial_orders o
@@ -1971,16 +1978,62 @@ begin
     where a.tenant_id=p_tenant_id and a.agreement_version_id=v_master) then
     raise exception 'Accept the current SellerTray Master Agreement before preparing this purchase' using errcode='23514';
   end if;
-  -- No assumption about grandfathering or renewal. Existing terms and
-  -- historical Branch commitments require the dedicated renewal/recovery path.
-  if exists(select 1 from public.sellertray_branch_subscriptions s
-      where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id)
-    or exists(select 1 from public.sellertray_commercial_order_price_snapshots l
-      where l.tenant_id=p_tenant_id and l.branch_id=p_branch_id
-        and l.line_type in ('branch_subscription','branch_setup')
+  if p_predecessor_id is null then
+    if exists(select 1 from public.sellertray_branch_subscriptions s
+        where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id)
+      or exists(select 1 from public.sellertray_commercial_order_price_snapshots l
+        where l.tenant_id=p_tenant_id and l.branch_id=p_branch_id
+          and l.line_type in ('branch_subscription','branch_setup')
+          and not exists(select 1 from public.sellertray_commercial_purchase_cancellations c
+            where c.tenant_id=l.tenant_id and c.commercial_order_id=l.commercial_order_id)) then
+      raise exception 'This Branch already has a commercial commitment; use its existing purchase or governed renewal' using errcode='23514';
+    end if;
+  else
+    -- Deliberately narrow first renewal slice: the existing paid native term,
+    -- exact unchanged price identity/plan/cycle, fulfilled setup and a currently
+    -- allowed single full-payment offer. Do not invent subscriber-treatment
+    -- or recurring add-on policy. Expired, provisional or changed terms require
+    -- the separately governed recovery/renewal treatment.
+    select s.* into v_prior from public.sellertray_branch_subscriptions s
+      where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.id=p_predecessor_id
+      for share;
+    if not found or v_prior.lifecycle_status is distinct from 'active'
+      or v_prior.provenance_kind is distinct from 'commercial_order'
+      or v_prior.fully_settled_at is null or v_prior.entitlement_period_end is null
+      or v_prior.entitlement_period_end<=now() or v_prior.entitlement_period_start is null
+      or v_prior.entitlement_period_start>now() then
+      raise exception 'Renewal requires the exact active fully settled Branch subscription' using errcode='23514';
+    end if;
+    select l.source_price_version_id into v_prior_price
+      from public.sellertray_commercial_order_price_snapshots l
+      where l.tenant_id=p_tenant_id and l.commercial_order_id=v_prior.commercial_order_id
+        and l.id=v_prior.commercial_order_line_id and l.branch_id=p_branch_id
+        and l.line_type='branch_subscription' and l.currency=p_offer->>'currency';
+    if v_prior_price is null or v_prior_price::text is distinct from p_offer->>'subscriptionPriceVersionId'
+      or v_prior.plan_profile_version_id::text is distinct from p_offer->>'planVersionId'
+      or v_prior.billing_cycle is distinct from p_offer->>'billingCycle'
+      or nullif(p_offer->>'setupPriceVersionId','') is not null
+      or public.sellertray_branch_requires_commercial_setup(p_tenant_id,p_branch_id,null)
+      or exists(select 1 from public.sellertray_commercial_order_price_snapshots l
+        where l.tenant_id=p_tenant_id and l.commercial_order_id=v_prior.commercial_order_id
+          and l.branch_id=p_branch_id and l.line_type='branch_addon') then
+      raise exception 'Renewal requires governed subscriber treatment for changed terms or add-ons' using errcode='23514';
+    end if;
+    if jsonb_typeof(p_offer->'installments') is distinct from 'array'
+      or jsonb_array_length(p_offer->'installments')<>1 then
+      raise exception 'Staged prepaid renewal requires an eligible full-payment offer' using errcode='23514';
+    end if;
+    if exists(select 1 from public.sellertray_branch_commercial_order_subjects s
+      where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id
+        and s.supersedes_branch_subscription_id=p_predecessor_id
         and not exists(select 1 from public.sellertray_commercial_purchase_cancellations c
-          where c.tenant_id=l.tenant_id and c.commercial_order_id=l.commercial_order_id)) then
-    raise exception 'This Branch already has a commercial commitment; use its existing purchase or governed renewal' using errcode='23514';
+          where c.tenant_id=s.tenant_id and c.commercial_order_id=s.commercial_order_id))
+      or exists(select 1 from public.sellertray_branch_subscriptions s
+        where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id
+          and s.id<>p_predecessor_id and s.lifecycle_status in ('pending','provisional','active')
+          and (s.entitlement_period_end is null or s.entitlement_period_end>now())) then
+      raise exception 'This Branch already has a pending renewal or overlapping subscription' using errcode='23514';
+    end if;
   end if;
   v_preview:=public.get_sellertray_branch_purchase_preview_service(p_tenant_id,p_branch_id,p_actor_user_id);
   if not exists(select 1 from jsonb_array_elements(v_preview->'options') a where a=p_offer) then
@@ -2023,7 +2076,30 @@ begin
   return v_result;
 end;
 $merchant_branch$;
+revoke all on function sellertray_private.prepare_merchant_branch_commitment_internal(uuid,uuid,jsonb,uuid,uuid,uuid)
+from public,anon,authenticated,service_role;
+
+create or replace function sellertray_private.create_merchant_branch_purchase_internal(
+  p_tenant_id uuid,p_branch_id uuid,p_offer jsonb,p_command_id uuid,p_actor_user_id uuid
+) returns jsonb language sql set search_path='' as $purchase$
+  select sellertray_private.prepare_merchant_branch_commitment_internal(
+    p_tenant_id,p_branch_id,p_offer,p_command_id,p_actor_user_id,null::uuid);
+$purchase$;
 revoke all on function sellertray_private.create_merchant_branch_purchase_internal(uuid,uuid,jsonb,uuid,uuid)
+from public,anon,authenticated,service_role;
+
+create or replace function sellertray_private.create_merchant_branch_renewal_internal(
+  p_tenant_id uuid,p_branch_id uuid,p_predecessor_id uuid,p_offer jsonb,p_command_id uuid,p_actor_user_id uuid
+) returns jsonb language plpgsql set search_path='' as $renewal$
+begin
+  if p_predecessor_id is null then
+    raise exception 'Exact predecessor subscription is required' using errcode='22023';
+  end if;
+  return sellertray_private.prepare_merchant_branch_commitment_internal(
+    p_tenant_id,p_branch_id,p_offer,p_command_id,p_actor_user_id,p_predecessor_id);
+end;
+$renewal$;
+revoke all on function sellertray_private.create_merchant_branch_renewal_internal(uuid,uuid,uuid,jsonb,uuid,uuid)
 from public,anon,authenticated,service_role;
 
 commit;
