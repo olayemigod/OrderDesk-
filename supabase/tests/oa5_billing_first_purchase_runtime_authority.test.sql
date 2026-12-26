@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(108);
+select extensions.plan(109);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -557,6 +557,62 @@ select extensions.throws_ok(
 select extensions.ok((select count(*)=1 from public.platform_admin_audit a join c2_cancel_fixture f on a.tenant_id=f.tenant_id
   where a.action='sellertray_commercial_purchase_cancelled' and a.detail->>'cancellationId'=f.cancellation->>'cancellationId'),
   'Cancellation emits exactly one Admin audit fact');
+
+-- A cancelled purchase may still have a previously queued processing row.
+-- Simulate a stale due retry in a rolled-back subtransaction; the real
+-- cancellation above remains the authority and must not be undone.
+create function pg_temp.prove_cancelled_agreement_retry() returns jsonb
+language plpgsql as $proof$
+declare
+ f c2_cancel_fixture%rowtype;
+ v_order uuid;
+ v_obligation uuid;
+ v_processing uuid;
+ v_before jsonb;
+ v_forms jsonb;
+ v_result jsonb;
+ v_proof jsonb;
+ v_registration_denied boolean:=false;
+begin
+ select * into strict f from c2_cancel_fixture;
+ v_order:=(f.purchase->>'commercialOrderId')::uuid;
+ v_obligation:=(f.purchase->>'installmentObligationId')::uuid;
+ begin
+   select id into strict v_processing
+     from public.sellertray_agreement_package_processing
+     where tenant_id=f.tenant_id and commercial_order_id=v_order
+       and installment_obligation_id=v_obligation;
+   update public.sellertray_agreement_package_processing
+     set status='retryable',next_retry_at=now()-interval '1 second',resolved_at=null
+     where id=v_processing;
+   select to_jsonb(p) into strict v_before
+     from public.sellertray_agreement_package_processing p where p.id=v_processing;
+   select coalesce(jsonb_agg(to_jsonb(o) order by o.id),'[]'::jsonb) into v_forms
+     from public.sellertray_commercial_order_forms o
+     where o.tenant_id=f.tenant_id and o.commercial_order_id=v_order;
+   v_result:=sellertray_private.process_next_agreement_package_internal(f.tenant_id);
+   begin
+     perform sellertray_private.register_agreement_processing_internal(f.tenant_id,v_order,v_obligation);
+   exception when check_violation then v_registration_denied:=true;
+   end;
+   v_proof:=jsonb_build_object(
+     'idle',v_result @> '{"processed":0}',
+     'registrationDenied',v_registration_denied,
+     'queueUnchanged',v_before=(select to_jsonb(p) from public.sellertray_agreement_package_processing p where p.id=v_processing),
+     'formsUnchanged',v_forms=(select coalesce(jsonb_agg(to_jsonb(o) order by o.id),'[]'::jsonb)
+       from public.sellertray_commercial_order_forms o where o.tenant_id=f.tenant_id and o.commercial_order_id=v_order),
+     'stillCancelled',exists(select 1 from public.sellertray_commercial_purchase_cancellations c
+       where c.tenant_id=f.tenant_id and c.commercial_order_id=v_order),
+     'noRuntimeWrite',not public.orderdesk_subscription_can_write(f.tenant_id)
+   );
+   raise exception 'Rollback cancelled agreement retry proof' using errcode='ZX911';
+ exception when sqlstate 'ZX911' then return v_proof;
+ end;
+end;
+$proof$;
+select extensions.ok(pg_temp.prove_cancelled_agreement_retry() @>
+ '{"idle":true,"registrationDenied":true,"queueUnchanged":true,"formsUnchanged":true,"stillCancelled":true,"noRuntimeWrite":true}',
+ 'Cancelled purchase cannot be registered or retried; historical documents and access remain unchanged');
 
 -- Replacement requires explicit Owner intent and a current governed Order Form.
 -- The existing cancel review must not authorize a successor.
