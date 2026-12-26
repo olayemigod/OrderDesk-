@@ -146,6 +146,7 @@ requireValue(
     && billing.includes("functions.invoke('billing-checkout'") && billing.includes("response.status === 'retry_required'"),
   'Billing must block new payment UX until governed Order Form confirmation while preserving legacy/retry handling.',
 );
+requireValue(billing.includes('Branch: {row.branchName}') && billing.includes('branchName: stringOrNull(row.branchId)') && billing.includes('parseHistory(row.directPayments)') && billing.includes('parseHistory(row.gatewayPayments)'), 'Billing history must show server-attributed Branch labels without guessing from the active Branch.');
 const checkoutReplayIndex = checkoutGate.indexOf("where s.tenant_id=p_tenant_id and s.checkout_kind='installment' and s.command_id=p_command_id");
 const activeCheckoutIndex = checkoutGate.indexOf("s.status in ('preparing','initialized','paid')");
 const orderFormGateIndex = checkoutGate.indexOf('select f.id into v_order_form_id');

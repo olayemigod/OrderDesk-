@@ -815,6 +815,7 @@ begin
 
   select coalesce(jsonb_agg(jsonb_build_object(
     'id',a.id,'commandId',a.command_id,'type',a.adjustment_type,'amount',a.amount,
+    'installmentObligationId',a.installment_obligation_id,'branchId',io.branch_id,'branchName',b.name,
     'currency',a.currency,'discountInputType',a.discount_input_type,
     'discountInputValue',a.discount_input_value,
     'discountCalculationBaseAmount',a.discount_calculation_base_amount,
@@ -823,25 +824,36 @@ begin
   ) order by a.approved_at desc,a.recorded_at desc,a.id desc),'[]'::jsonb)
   into v_adjustments
   from public.sellertray_commercial_adjustments a
+  left join public.sellertray_commercial_installment_obligations io
+    on io.tenant_id=a.tenant_id and io.commercial_order_id=a.commercial_order_id and io.id=a.installment_obligation_id
+  left join public.branches b on b.tenant_id=io.tenant_id and b.id=io.branch_id
   where a.tenant_id=p_tenant_id and a.commercial_order_id=p_commercial_order_id;
 
   select coalesce(jsonb_agg(jsonb_build_object(
     'id',d.id,'commandId',d.command_id,'paymentReference',d.payment_reference,
+    'installmentObligationId',d.installment_obligation_id,'branchId',io.branch_id,'branchName',b.name,
     'paymentMethod',d.payment_method,'amount',d.amount,'currency',d.currency,
     'reason',d.reason,'evidence',d.evidence,'actorUserId',d.actor_user_id,
     'paidAt',d.paid_at,'recordedAt',d.recorded_at
   ) order by d.paid_at desc,d.recorded_at desc,d.id desc),'[]'::jsonb)
   into v_direct_payments
   from public.sellertray_commercial_direct_payment_confirmations d
+  left join public.sellertray_commercial_installment_obligations io
+    on io.tenant_id=d.tenant_id and io.commercial_order_id=d.commercial_order_id and io.id=d.installment_obligation_id
+  left join public.branches b on b.tenant_id=io.tenant_id and b.id=io.branch_id
   where d.tenant_id=p_tenant_id and d.commercial_order_id=p_commercial_order_id;
 
   select coalesce(jsonb_agg(jsonb_build_object(
     'id',p.id,'installmentScheduleId',p.installment_schedule_id,'provider',p.provider,
+    'installmentObligationId',p.installment_obligation_id,'branchId',io.branch_id,'branchName',b.name,
     'providerReference',p.provider_reference,'amount',p.amount,'currency',p.currency,
     'paidAt',p.paid_at,'recordedAt',p.recorded_at
   ) order by p.paid_at desc,p.recorded_at desc,p.id desc),'[]'::jsonb)
   into v_gateway_payments
   from public.sellertray_commercial_installment_payment_confirmations p
+  left join public.sellertray_commercial_installment_obligations io
+    on io.tenant_id=p.tenant_id and io.commercial_order_id=p.commercial_order_id and io.id=p.installment_obligation_id
+  left join public.branches b on b.tenant_id=io.tenant_id and b.id=io.branch_id
   where p.tenant_id=p_tenant_id and p.commercial_order_id=p_commercial_order_id;
 
   return jsonb_build_object(

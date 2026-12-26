@@ -1513,6 +1513,17 @@ select extensions.ok((select f.legacy_before is not distinct from
  (select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id)
  from c2_legal_proof_fixture f),'Gateway and direct payment leave legacy Business authority intact');
 
+select extensions.ok((select exists(
+  select 1 from jsonb_array_elements(d->'gatewayPayments') j
+  where j->>'id'=c.payment_id::text and j->>'branchId'=f.branch_id::text
+    and j->>'installmentObligationId'=c.installment_obligation_id::text
+    and (j->>'amount')::numeric=c.amount
+  ) from c2_legal_proof_fixture f join c2_confirmed c on c.id=f.paystack_checkout_id
+  cross join lateral (select public.get_sellertray_commercial_settlement_detail_internal(
+    f.tenant_id,(select commercial_order_id from public.sellertray_commercial_installment_obligations
+      where id=c.installment_obligation_id and tenant_id=f.tenant_id)) d) q),
+  'Gateway payment history retains the exact paid Branch and obligation identity');
+
 -- The worker remains owner-only while C2 is a candidate.
 select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
  where has_function_privilege(role_name,'sellertray_private.reconcile_paid_branch_internal(uuid,uuid)','EXECUTE')),
@@ -1825,6 +1836,30 @@ update expansion x set a_before=to_jsonb(s) from expansion_terms s where s.branc
 select extensions.ok((select a_before->>'lifecycle_status'='active' and s.lifecycle_status='pending'
  and s.setup_readiness_id is null and s.activated_at is null from expansion x join expansion_terms s on s.branch_id=x.b),
  'Full payment and setup for A leave B pending');
+
+-- At the mixed settlement boundary, the read model must not confuse the
+-- fully paid Branch with its outstanding sibling, or lose payment attribution.
+select extensions.ok((select
+  (d#>>'{settlement,totalConfirmedPaymentAmount}')::numeric=15000
+  and (d#>>'{settlement,outstandingAmount}')::numeric=15000
+  and (d#>>'{purchaseRecovery,collectibleOutstandingAmount}')::numeric=15000
+  and jsonb_array_length(d->'branchObligations')=2
+  and exists(select 1 from jsonb_array_elements(d->'branchObligations') j
+    where j->>'branchId'=x.a::text and j->>'settlementStatus'='settled'
+      and (j->>'totalConfirmedPaymentAmount')::numeric=15000
+      and (j->>'outstandingAmount')::numeric=0 and j->'nextInstallmentScheduleId'='null'::jsonb)
+  and exists(select 1 from jsonb_array_elements(d->'branchObligations') j
+    where j->>'branchId'=x.b::text and j->>'settlementStatus'='unsettled'
+      and (j->>'totalConfirmedPaymentAmount')::numeric=0
+      and (j->>'outstandingAmount')::numeric=15000 and (j->>'nextPayableAmount')::numeric=6000
+      and j->'nextInstallmentScheduleId'<>'null'::jsonb)
+  and jsonb_array_length(d->'directPayments')=1
+  and exists(select 1 from jsonb_array_elements(d->'directPayments') j
+    join expansion_terms t on t.branch_id=x.a and t.installment_obligation_id=(j->>'installmentObligationId')::uuid
+    where j->>'branchId'=x.a::text and j->>'branchName'='Expansion One' and (j->>'amount')::numeric=15000)
+  from expansion x cross join lateral
+  (select public.get_sellertray_commercial_settlement_detail_internal(x.tenant_id,x.purchase) d) q),
+  'Mixed Branch Billing shows exact outstanding balance and the paid Branch history without borrowing settlement');
 
 select pg_temp.expansion_pay(b,6000,'B1') from expansion;
 select pg_temp.expansion_setup(b,'B') from expansion;

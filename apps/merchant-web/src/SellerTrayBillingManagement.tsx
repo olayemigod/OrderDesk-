@@ -22,6 +22,8 @@ type SettlementState = {
 type HistoryRow = {
   id: string;
   amount: number;
+  branchId?: string;
+  branchName?: string;
   reason?: string;
   paymentReference?: string;
   paymentMethod?: string;
@@ -297,7 +299,7 @@ function HistorySection({ title: heading, empty, rows, currency, kind }: { title
   return <div className="page-stack">
     <div className="section-heading"><div><h3>{heading}</h3></div></div>
     {!rows.length ? <div className="empty-state"><p>{empty}</p></div> : rows.map((row) => <div className="access-card" key={row.id}>
-      <span style={{ flex: 1 }}><strong>{money(row.amount, currency)}</strong><small>{kind === 'adjustment' ? row.reason || 'Approved discount' : kind === 'direct' ? `${row.paymentMethod ? title(row.paymentMethod.replaceAll('_', ' ')) : 'Direct payment'}${row.paymentReference ? ` · ${row.paymentReference}` : ''}` : `${row.provider ? title(row.provider) : 'Gateway'}${row.providerReference ? ` · ${row.providerReference}` : ''}`}</small></span>
+      <span style={{ flex: 1 }}><strong>{money(row.amount, currency)}</strong>{row.branchName ? <small>Branch: {row.branchName}</small> : null}<small>{kind === 'adjustment' ? row.reason || 'Approved discount' : kind === 'direct' ? `${row.paymentMethod ? title(row.paymentMethod.replaceAll('_', ' ')) : 'Direct payment'}${row.paymentReference ? ` · ${row.paymentReference}` : ''}` : `${row.provider ? title(row.provider) : 'Gateway'}${row.providerReference ? ` · ${row.providerReference}` : ''}`}</small></span>
       <span className="role-pill">{formatDate(row.paidAt || row.approvedAt || row.recordedAt || '')}</span>
     </div>)}
   </div>;
@@ -309,7 +311,7 @@ function numberValue(value: unknown): number { const parsed = typeof value === '
 function parseHistory(value: unknown): HistoryRow[] {
   return Array.isArray(value) ? value.flatMap((raw) => {
     const row = record(raw); const id = stringOrNull(row.id); if (!id) return [];
-    return [{ id, amount: numberValue(row.amount), reason: stringOrNull(row.reason) ?? undefined, paymentReference: stringOrNull(row.paymentReference) ?? undefined, paymentMethod: stringOrNull(row.paymentMethod) ?? undefined, provider: stringOrNull(row.provider) ?? undefined, providerReference: stringOrNull(row.providerReference) ?? undefined, paidAt: stringOrNull(row.paidAt) ?? undefined, approvedAt: stringOrNull(row.approvedAt) ?? undefined, recordedAt: stringOrNull(row.recordedAt) ?? undefined }];
+    return [{ id, amount: numberValue(row.amount), branchId: stringOrNull(row.branchId) ?? undefined, branchName: stringOrNull(row.branchId) ? stringOrNull(row.branchName) ?? undefined : undefined, reason: stringOrNull(row.reason) ?? undefined, paymentReference: stringOrNull(row.paymentReference) ?? undefined, paymentMethod: stringOrNull(row.paymentMethod) ?? undefined, provider: stringOrNull(row.provider) ?? undefined, providerReference: stringOrNull(row.providerReference) ?? undefined, paidAt: stringOrNull(row.paidAt) ?? undefined, approvedAt: stringOrNull(row.approvedAt) ?? undefined, recordedAt: stringOrNull(row.recordedAt) ?? undefined }];
   }) : [];
 }
 function parseSettlement(row: Record<string, unknown>): SettlementState {
