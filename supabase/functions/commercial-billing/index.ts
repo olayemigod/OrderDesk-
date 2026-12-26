@@ -106,7 +106,7 @@ Deno.serve(async (request) => {
 });
 
 async function billingCenter(tenantId: string, userId: string): Promise<JsonRecord> {
-  const [billing, agreements, processing] = await Promise.all([
+  const [billing, agreements] = await Promise.all([
     rpc<JsonRecord>('get_sellertray_commercial_billing_center', {
       p_tenant_id: tenantId,
       p_actor_user_id: userId,
@@ -115,29 +115,30 @@ async function billingCenter(tenantId: string, userId: string): Promise<JsonReco
       p_tenant_id: tenantId,
       p_actor_user_id: userId,
     }),
-    rest<Array<JsonRecord>>(`/rest/v1/sellertray_agreement_package_processing?select=commercial_order_id,installment_obligation_id,status&tenant_id=eq.${encodeURIComponent(tenantId)}&limit=200`),
   ]);
 
   const forms = Array.isArray(agreements.orderForms) ? agreements.orderForms.map(record) : [];
-  const processingRows = Array.isArray(processing) ? processing.map(record) : [];
   const orders = Array.isArray(billing.orders) ? billing.orders.map((raw) => {
     const order = record(raw);
     const commercialOrderId = stringValue(order.commercialOrderId);
     const installmentObligationId = stringValue(order.installmentObligationId);
+    const isC2 = stringValue(order.orderKind) === 'branch_commercial_v2';
     const form = forms
-      .filter((candidate) => stringValue(candidate.commercialOrderId) === commercialOrderId)
+      .filter((candidate) => stringValue(candidate.commercialOrderId) === commercialOrderId
+        && candidate.isCurrent === true
+        && (isC2
+          ? !candidate.installmentObligationId
+          : stringValue(candidate.installmentObligationId) === installmentObligationId))
       .sort((a, b) => String(b.issuedAt ?? '').localeCompare(String(a.issuedAt ?? '')))[0] ?? null;
-    const hasProcessing = processingRows.some((candidate) =>
-      stringValue(candidate.commercial_order_id) === commercialOrderId
-      || (installmentObligationId && stringValue(candidate.installment_obligation_id) === installmentObligationId));
+    const hasProcessing = Boolean(order.agreementProcessingStatus);
     const confirmation = form ? record(form.confirmation) : {};
     const orderFormState: OrderFormState = form
       ? (stringValue(confirmation.id) ? 'confirmed' : 'ready_for_review')
-      : hasProcessing ? 'preparing' : 'legacy';
+      : isC2 || hasProcessing ? 'preparing' : 'legacy';
     return {
       ...order,
       orderFormId: form ? stringValue(form.id) : null,
-      orderFormReference: form ? stringValue(form.orderFormReference) : null,
+      orderFormReference: form ? stringValue(form.reference) : null,
       orderFormState,
     };
   }) : [];
@@ -260,3 +261,4 @@ function json(payload: JsonRecord, status = 200): Response {
     headers: { ...corsHeaders, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
   });
 }
+
