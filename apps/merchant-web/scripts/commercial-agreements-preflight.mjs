@@ -98,7 +98,10 @@ requireValue(excludes(agreements, ['<pre', '{master.contentBody}', 'Read Master 
 requireValue(agreements.includes('This accepts only the current Master Agreement. It does not confirm any purchase, plan or Order Form.'), 'Master acceptance copy must remain separate from purchase confirmation.');
 requireValue(
   agreements.includes('currentOrderFormConfirmed')
-    && agreements.includes("agreementsComplete && (!hasOrderForms || currentOrderFormConfirmed)")
+    && agreements.includes('canContinueToBilling')
+    && agreements.includes('purchaseReadiness.every(')
+    && agreements.includes('purchaseReadiness !== null')
+    && agreements.includes('Order Forms being prepared')
     && agreements.includes('Purchase confirmed. Continue to Billing to complete the amount due.')
     && agreements.includes('onClick={onContinueToBilling}')
     && agreements.includes('<CommercialAgreementPackageManagement tenantId={tenantId} onChanged={load} />')

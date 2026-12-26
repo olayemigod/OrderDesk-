@@ -9,7 +9,11 @@ import './agreement-documents.css';
 type MasterAcceptance = { id: string; acceptedAt: string; acceptedLegalName: string; acceptedRole: 'owner' | 'manager' };
 type MasterAgreement = { id: string; versionCode: string; title: string; contentBody: string; contentSha256: string; effectiveFrom: string; acceptance: MasterAcceptance | null };
 type MasterReviewDocument = { documentKind: 'master_agreement_pdf'; agreementVersionId: string; versionCode: string; title: string; contentSha256: string; pdfSha256: string; byteSize: number; fileName: string; signedUrl: string; expiresInSeconds: number };
-type AgreementCenter = { tenantId: string; actorRole: 'owner' | 'manager'; canAccept: boolean; masterAgreement: MasterAgreement | null; masterAcceptanceRequired: boolean; orderForms: unknown[] };
+type PurchaseReadiness = {
+  commercialOrderId: string; orderReference: string; installmentObligationId: string | null;
+  orderFormState: 'confirmed' | 'ready_for_review' | 'preparing' | 'legacy'; needsSupport: boolean;
+};
+type AgreementCenter = { purchaseReadiness: PurchaseReadiness[] | null; tenantId: string; actorRole: 'owner' | 'manager'; canAccept: boolean; masterAgreement: MasterAgreement | null; masterAcceptanceRequired: boolean; orderForms: unknown[] };
 type Props = { tenantId: string; onContinueToBilling: () => void };
 
 export default function CommercialAgreementsManagement({ tenantId, onContinueToBilling }: Props) {
@@ -26,8 +30,11 @@ export default function CommercialAgreementsManagement({ tenantId, onContinueToB
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const commandIds = useRef(new Map<string, string>());
+  const loadSequence = useRef(0);
+  const currentTenant = useRef(tenantId);
+  currentTenant.current = tenantId;
 
-  useEffect(() => { void load(); }, [tenantId]);
+  useEffect(() => { setCenter(null); clearPreview(); setLegalName(''); setConfirmed(false); void load(); }, [tenantId]);
   useEffect(() => {
     if (!previewOpen) return;
     const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') setPreviewOpen(false); };
@@ -38,14 +45,22 @@ export default function CommercialAgreementsManagement({ tenantId, onContinueToB
   }, [previewOpen]);
 
   async function load() {
+    const sequence = ++loadSequence.current;
     setLoading(true); setError(null);
     try {
       const { data, error: functionError } = await supabase.functions.invoke('master-agreements', { body: { action: 'merchant_get', tenantId } });
       if (functionError) throw functionError;
-      setCenter(parseCenter(record(data).center));
+      if (sequence !== loadSequence.current || currentTenant.current !== tenantId) return;
+      const next = parseCenter(record(data).center);
+      if (next.tenantId !== tenantId) throw new Error('Agreement details were unavailable.');
+      setCenter(next);
       clearPreview();
-    } catch (cause) { setError(errorMessage(cause, 'Unable to load SellerTray agreements.')); }
-    finally { setLoading(false); }
+    } catch (cause) {
+      if (sequence === loadSequence.current && currentTenant.current === tenantId) {
+        setCenter(null);
+        setError(errorMessage(cause, 'Unable to load SellerTray agreements.'));
+      }
+    } finally { if (sequence === loadSequence.current && currentTenant.current === tenantId) setLoading(false); }
   }
 
   function clearPreview() {
@@ -95,7 +110,10 @@ export default function CommercialAgreementsManagement({ tenantId, onContinueToB
       const { data, error: functionError } = await supabase.functions.invoke('master-agreement-prepurchase', { body: { action: 'merchant_accept', tenantId, agreementVersionId: master.id, legalName: name, authorityConfirmed: true, reviewedPdfSha256: reviewDocument.pdfSha256, reviewedContentSha256: reviewDocument.contentSha256, commandId } });
       if (functionError) throw functionError;
       commandIds.current.delete(master.id);
-      setCenter(parseCenter(record(data).center));
+      if (currentTenant.current !== tenantId) return;
+      const next = parseCenter(record(data).center);
+      if (next.tenantId !== tenantId) throw new Error('Agreement details were unavailable.');
+      setCenter(next);
       clearPreview(); setLegalName(''); setConfirmed(false);
       setMessage('Master Agreement accepted. Continue to Billing to prepare your SellerTray purchase.');
     } catch (cause) { setError(errorMessage(cause, 'Unable to accept the SellerTray Master Agreement.')); }
@@ -103,23 +121,31 @@ export default function CommercialAgreementsManagement({ tenantId, onContinueToB
   }
 
   if (loading && !center) return <article className="panel"><p className="muted">Loading agreements…</p></article>;
+  if (!center || center.tenantId !== tenantId) return <article className="panel">
+    <p className="muted">{error || 'Agreement details could not be loaded.'}</p>
+    <button type="button" onClick={() => void load()}>Retry</button>
+  </article>;
 
   const master = center?.masterAgreement ?? null;
   const reviewReady = Boolean(reviewDocument && previewBytes && reviewedPdfSha256 === reviewDocument.pdfSha256);
   const agreementsComplete = Boolean(master?.acceptance && !center?.masterAcceptanceRequired);
   const hasOrderForms = Boolean(center?.orderForms.length);
-  const currentOrderFormConfirmed = Boolean(center?.orderForms.some((value) => {
-    const form = record(value);
-    return form.isCurrent === true && typeof record(form.confirmation).id === 'string';
-  }));
+  const purchaseReadiness = center.purchaseReadiness;
+  const preparing = purchaseReadiness?.filter((purchase) => purchase.orderFormState === 'preparing') ?? [];
+  const hasPurchases = Boolean(purchaseReadiness?.length);
+  const currentOrderFormConfirmed = Boolean(purchaseReadiness?.length && purchaseReadiness.every(
+    (purchase) => purchase.orderFormState === 'confirmed' || purchase.orderFormState === 'legacy'));
+  const canContinueToBilling = agreementsComplete && purchaseReadiness !== null
+    && (!hasPurchases || currentOrderFormConfirmed || preparing.length > 0
+      || purchaseReadiness.some((purchase) => purchase.orderFormState === 'confirmed' || purchase.orderFormState === 'legacy'));
 
   return <section className="page-stack">
     <div className="section-heading"><div><p className="eyebrow">Commercial onboarding</p><h2>Agreements</h2></div><p className="muted">The Master Agreement is accepted once per required version. Each SellerTray purchase has its own Order Form for review and confirmation.</p></div>
     <article className="panel" aria-label="Commercial onboarding workflow">
-      <div className="section-heading"><div><p className="eyebrow">Commercial onboarding</p><h3>{!agreementsComplete ? 'Step 1 of 3 · Agreements' : hasOrderForms ? 'Step 2 of 3 · Billing' : 'Agreements complete'}</h3></div><span className={`status-chip ${agreementsComplete && !hasOrderForms ? 'success' : ''}`}>{!agreementsComplete ? 'Current step' : currentOrderFormConfirmed ? 'Order Form confirmed' : hasOrderForms ? 'Purchase review' : 'Completed'}</span></div>
-      <div className="settings-grid two"><Fact label="Step 1" value={agreementsComplete ? 'Agreements ✓' : 'Agreements'} /><Fact label="Step 2" value={hasOrderForms ? 'Billing · Current' : agreementsComplete ? 'Billing · Next' : 'Billing'} /><Fact label="Step 3" value="Setup & Activation" /></div>
-      <p className="muted">{!agreementsComplete ? 'Review and accept the current Master Agreement to continue.' : currentOrderFormConfirmed ? 'Purchase confirmed. Continue to Billing to complete the amount due.' : hasOrderForms ? 'Review and confirm the purchase-specific Order Form below. Payment remains in Billing.' : 'Continue to Billing to choose your plan and prepare the Order Form.'}</p>
-      {agreementsComplete && (!hasOrderForms || currentOrderFormConfirmed) ? <div className="settings-actions"><button type="button" className="primary-button" onClick={onContinueToBilling}>Continue to Billing</button></div> : null}
+      <div className="section-heading"><div><p className="eyebrow">Commercial onboarding</p><h3>{!agreementsComplete ? 'Step 1 of 3 · Agreements' : hasPurchases ? 'Step 2 of 3 · Billing' : 'Agreements complete'}</h3></div><span className="status-chip">{!agreementsComplete ? 'Current step' : purchaseReadiness === null ? 'Purchase status unavailable' : preparing.length ? 'Preparing Order Form' : currentOrderFormConfirmed ? 'Purchase documents complete' : hasPurchases ? 'Purchase review' : 'Completed'}</span></div>
+      <div className="settings-grid two"><Fact label="Step 1" value={agreementsComplete ? 'Agreements ✓' : 'Agreements'} /><Fact label="Step 2" value={hasPurchases ? 'Billing · Current' : agreementsComplete ? 'Billing · Next' : 'Billing'} /><Fact label="Step 3" value="Setup & Activation" /></div>
+      <p className="muted">{!agreementsComplete ? 'Review and accept the current Master Agreement to continue.' : purchaseReadiness === null ? 'Refresh Agreements to verify your purchase status.' : preparing.length ? 'SellerTray is preparing the Order Form for your existing purchase. Other confirmed purchases remain available in Billing.' : currentOrderFormConfirmed ? 'Purchase confirmed. Continue to Billing to complete the amount due.' : hasPurchases ? 'Review and confirm the purchase-specific Order Form below. Payment remains in Billing.' : 'Continue to Billing to choose your plan and prepare the Order Form.'}</p>
+      {canContinueToBilling ? <div className="settings-actions"><button type="button" className="primary-button" onClick={onContinueToBilling}>Continue to Billing</button></div> : null}
     </article>
 
     {error ? <div className="error-banner">{error}<button type="button" onClick={() => setError(null)}>Dismiss</button></div> : null}
@@ -140,6 +166,14 @@ export default function CommercialAgreementsManagement({ tenantId, onContinueToB
       </form> : null}
     </article>}
 
+    {purchaseReadiness === null || preparing.length > 0 ? <article className="panel">
+      <div className="panel-head"><h3>{purchaseReadiness === null ? 'Purchase status unavailable' : 'Order Forms being prepared'}</h3>
+        <button type="button" className="secondary-button" disabled={loading} onClick={() => void load()}>Refresh status</button>
+      </div>
+      {preparing.map((purchase) => <div className="access-card" key={purchase.commercialOrderId + ':' + (purchase.installmentObligationId ?? '')}>
+        <span><strong>{purchase.orderReference || 'SellerTray purchase'}</strong><small>{purchase.needsSupport ? 'This Order Form requires support review. Contact SellerTray support.' : 'Preparation is pending. Payment for this purchase remains unavailable until confirmation.'}</small></span>
+      </div>)}
+    </article> : null}
     {hasOrderForms ? <CommercialAgreementPackageManagement tenantId={tenantId} onChanged={load} /> : null}
 
     {previewOpen && reviewDocument && previewBytes ? <div className="agreement-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewOpen(false); }}><section className="agreement-preview-modal" role="dialog" aria-modal="true" aria-labelledby="master-agreement-preview-title"><header className="agreement-preview-header"><div><p className="eyebrow">Master Agreement preview</p><h2 id="master-agreement-preview-title">{reviewDocument.title}</h2><p className="muted">Version {reviewDocument.versionCode}</p></div><button type="button" className="secondary-button agreement-preview-close" onClick={() => setPreviewOpen(false)} aria-label="Close Master Agreement preview">Close</button></header><div className="agreement-preview-frame-wrap"><VerifiedPdfPreview bytes={previewBytes} fileName={reviewDocument.fileName} title={reviewDocument.title} onFirstPageRendered={markPreviewRendered} onRenderError={handlePreviewError} /></div><footer className="agreement-preview-footer"><div className={`agreement-review-status ${reviewReady ? 'ready' : ''}`}><strong>{center?.masterAcceptanceRequired ? (reviewReady ? 'Agreement PDF rendered successfully' : 'Rendering agreement PDF…') : 'Master Agreement ready to view'}</strong><span>{center?.masterAcceptanceRequired ? (reviewReady ? 'The exact verified PDF is marked as reviewed for this acceptance session.' : 'Accept & Continue remains locked until the first page is actually rendered.') : 'Closing this preview does not change your existing acceptance record.'}</span></div><button type="button" className="primary-button" disabled={Boolean(center?.masterAcceptanceRequired) && !reviewReady} onClick={() => setPreviewOpen(false)}>{center?.masterAcceptanceRequired ? (reviewReady ? 'Close preview & continue' : 'Rendering preview…') : 'Close preview'}</button></footer></section></div> : null}
@@ -152,4 +186,13 @@ function record(value: unknown): Record<string, unknown> { return typeof value =
 function parseAcceptance(value: unknown): MasterAcceptance | null { const row = record(value); if (typeof row.id !== 'string') return null; return { id: row.id, acceptedAt: String(row.acceptedAt ?? ''), acceptedLegalName: String(row.acceptedLegalName ?? ''), acceptedRole: row.acceptedRole === 'manager' ? 'manager' : 'owner' }; }
 function parseMaster(value: unknown): MasterAgreement | null { const row = record(value); if (typeof row.id !== 'string') return null; return { id: row.id, versionCode: String(row.versionCode ?? ''), title: String(row.title ?? 'SellerTray Master Agreement'), contentBody: String(row.contentBody ?? ''), contentSha256: String(row.contentSha256 ?? ''), effectiveFrom: String(row.effectiveFrom ?? ''), acceptance: parseAcceptance(row.acceptance) }; }
 function parseReviewDocument(value: unknown): MasterReviewDocument { const row = record(value); const result: MasterReviewDocument = { documentKind: 'master_agreement_pdf', agreementVersionId: String(row.agreementVersionId ?? ''), versionCode: String(row.versionCode ?? ''), title: String(row.title ?? 'SellerTray Master Agreement'), contentSha256: String(row.contentSha256 ?? ''), pdfSha256: String(row.pdfSha256 ?? '').toLowerCase(), byteSize: Number(row.byteSize ?? 0), fileName: String(row.fileName ?? 'SellerTray-Master-Agreement.pdf'), signedUrl: String(row.signedUrl ?? ''), expiresInSeconds: Number(row.expiresInSeconds ?? 0) }; if (!result.agreementVersionId || !result.contentSha256 || !result.pdfSha256 || !result.signedUrl) throw new Error('Master Agreement PDF response is incomplete.'); return result; }
-function parseCenter(value: unknown): AgreementCenter { const root = record(value); return { tenantId: String(root.tenantId ?? ''), actorRole: root.actorRole === 'manager' ? 'manager' : 'owner', canAccept: root.canAccept === true, masterAgreement: parseMaster(root.masterAgreement), masterAcceptanceRequired: root.masterAcceptanceRequired === true, orderForms: Array.isArray(root.orderForms) ? root.orderForms : [] }; }
+function parseCenter(value: unknown): AgreementCenter { const root = record(value);
+  const purchaseReadiness: PurchaseReadiness[] | null = Array.isArray(root.purchaseReadiness)
+    ? root.purchaseReadiness.map((value) => {
+      const row = record(value); const state = row.orderFormState;
+      return { commercialOrderId: String(row.commercialOrderId ?? ''), orderReference: String(row.orderReference ?? ''),
+        installmentObligationId: typeof row.installmentObligationId === 'string' ? row.installmentObligationId : null,
+        orderFormState: state === 'confirmed' || state === 'ready_for_review' || state === 'legacy' ? state : 'preparing',
+        needsSupport: row.needsSupport === true };
+    }) : null;
+  return { purchaseReadiness, tenantId: String(root.tenantId ?? ''), actorRole: root.actorRole === 'manager' ? 'manager' : 'owner', canAccept: root.canAccept === true, masterAgreement: parseMaster(root.masterAgreement), masterAcceptanceRequired: root.masterAcceptanceRequired === true, orderForms: Array.isArray(root.orderForms) ? root.orderForms : [] }; }

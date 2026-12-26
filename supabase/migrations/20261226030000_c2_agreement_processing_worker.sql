@@ -417,7 +417,7 @@ revoke all on function public.ensure_sellertray_agreement_package_managed(uuid,u
 grant execute on function public.ensure_sellertray_agreement_package_for_commercial_order(uuid,uuid,uuid,uuid) to service_role;
 grant execute on function public.ensure_sellertray_agreement_package_managed(uuid,uuid,uuid,uuid) to service_role;
 
-create or replace function sellertray_private.process_next_agreement_package_internal(
+create or replace function sellertray_private.claim_next_agreement_package_internal(
   p_tenant_id uuid
 ) returns jsonb language plpgsql set search_path='' as $fn$
 declare
@@ -429,16 +429,14 @@ declare
   v_confirmation_valid boolean;
   v_result jsonb;
 begin
-  if p_tenant_id is null then
-    raise exception 'Business is required' using errcode='22023';
-  end if;
-  -- One order per transaction. Claim the canonical ORDER, never the processing
+  -- NULL is reserved for the private platform dispatcher. The scoped
+  -- entry below still requires a Business. One order per transaction. Claim the canonical ORDER, never the processing
   -- row first; concurrent workers skip an order being recovered by an Admin.
-  select p.id into v_id
+  select p.id,p.tenant_id into v_id,p_tenant_id
   from public.sellertray_agreement_package_processing p
   join public.sellertray_commercial_orders o on o.tenant_id=p.tenant_id and o.id=p.commercial_order_id
   join public.tenants t on t.id=p.tenant_id and t.retired_at is null
-  where p.tenant_id=p_tenant_id
+  where (p_tenant_id is null or p.tenant_id=p_tenant_id)
     and (p.status='pending' or (p.status='retryable' and p.next_retry_at<=now()))
     and not exists(select 1 from public.sellertray_commercial_purchase_cancellations c
       where c.tenant_id=p.tenant_id and c.commercial_order_id=p.commercial_order_id)
@@ -511,7 +509,28 @@ end;
 $fn$;
 
 revoke all on function sellertray_private.register_agreement_processing_internal(uuid,uuid,uuid) from public,anon,authenticated,service_role;
-revoke all on function sellertray_private.process_next_agreement_package_internal(uuid) from public,anon,authenticated,service_role;
+revoke all on function sellertray_private.claim_next_agreement_package_internal(uuid) from public,anon,authenticated,service_role;
+
+create or replace function sellertray_private.process_next_agreement_package_internal(p_tenant_id uuid)
+returns jsonb language plpgsql set search_path='' as $scoped$
+begin
+  if p_tenant_id is null then
+    raise exception 'Business is required' using errcode='22023';
+  end if;
+  return sellertray_private.claim_next_agreement_package_internal(p_tenant_id);
+end;
+$scoped$;
+revoke all on function sellertray_private.process_next_agreement_package_internal(uuid)
+from public,anon,authenticated,service_role;
+
+-- Owner-only, one eligible subject per invocation. No external HTTP,
+-- scheduler installation, provider request or client-triggered mutation.
+create or replace function sellertray_private.dispatch_next_agreement_package_internal()
+returns jsonb language sql set search_path='' as $dispatch$
+  select sellertray_private.claim_next_agreement_package_internal(null::uuid);
+$dispatch$;
+revoke all on function sellertray_private.dispatch_next_agreement_package_internal()
+from public,anon,authenticated,service_role;
 
 -- One read authority for current legal subject, reused by billing and new
 -- checkout reservation. Preserve legitimate historic whole-order legacy forms,
@@ -1614,5 +1633,170 @@ begin
   return v_result;
 end;
 $function$;
+
+CREATE OR REPLACE FUNCTION public.get_sellertray_agreement_package_center(p_tenant_id uuid, p_actor_user_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare
+  v_role text;
+  v_can_accept boolean:=false;
+  v_master_id uuid;
+  v_master jsonb:=null;
+  v_master_accepted boolean:=false;
+  v_forms jsonb:='[]'::jsonb;
+  v_purchases jsonb:='[]'::jsonb;
+begin
+  -- The existing authenticated direct-read grant must bind the supplied
+  -- actor to the actual JWT, just as the verified service gateway does.
+  if current_setting('request.jwt.claim.role',true)='authenticated'
+      and auth.uid() is distinct from p_actor_user_id then
+    raise exception 'Agreement access requires the current authenticated user' using errcode='42501';
+  end if;
+  select tm.role
+  into v_role
+  from public.tenant_members tm
+  where tm.tenant_id=p_tenant_id
+    and tm.user_id=p_actor_user_id;
+
+  if coalesce(v_role,'') not in ('owner','manager') then
+    raise exception 'Agreement access requires a Business Owner or Manager' using errcode='42501';
+  end if;
+
+  v_can_accept:=public.sellertray_user_has_capability(
+    p_tenant_id,
+    p_actor_user_id,
+    'can_accept_commercial_agreements'
+  );
+  v_master_id:=public.resolve_sellertray_master_agreement_version_id(now());
+
+  if v_master_id is not null then
+    select
+      jsonb_build_object(
+        'id',v.id,
+        'versionCode',v.version_code,
+        'title',v.title,
+        'contentBody',v.content_body,
+        'contentSha256',v.content_sha256,
+        'effectiveFrom',v.effective_from,
+        'acceptance',case when a.id is null then null else jsonb_build_object(
+          'id',a.id,
+          'acceptedAt',a.accepted_at,
+          'acceptedLegalName',a.accepted_legal_name,
+          'acceptedRole',a.accepted_role,
+          'acceptedByCurrentUser',a.accepted_by_user_id=p_actor_user_id
+        ) end
+      ),
+      a.id is not null
+    into v_master,v_master_accepted
+    from public.sellertray_master_agreement_versions v
+    left join public.sellertray_master_agreement_acceptances a
+      on a.tenant_id=p_tenant_id
+      and a.agreement_version_id=v.id
+    where v.id=v_master_id;
+  end if;
+
+  select coalesce(jsonb_agg(row_value order by is_current desc,issued_at desc,form_id),'[]'::jsonb)
+  into v_forms
+  from (
+    select
+      f.id form_id,
+      f.issued_at,
+      not exists (
+        select 1
+        from public.sellertray_commercial_order_forms r
+        where r.tenant_id=f.tenant_id
+          and r.supersedes_order_form_id=f.id
+      ) is_current,
+      jsonb_build_object(
+        'id',f.id,
+        'reference',f.order_form_reference,
+        'title',t.title,
+        'templateVersion',f.template_version_code,
+        'renderedContent',f.rendered_content,
+        'contentSha256',f.content_sha256,
+        'commercialSnapshot',f.commercial_snapshot,
+        'commercialSnapshotSha256',f.commercial_snapshot_sha256,
+        'commercialOrderId',f.commercial_order_id,
+        'installmentObligationId',f.installment_obligation_id,
+        'requiredMasterAgreementVersionId',f.required_master_agreement_version_id,
+        'requiredMasterAccepted',required_acceptance.id is not null,
+        'supersedesOrderFormId',f.supersedes_order_form_id,
+        'isCurrent',not exists (
+          select 1
+          from public.sellertray_commercial_order_forms r
+          where r.tenant_id=f.tenant_id
+            and r.supersedes_order_form_id=f.id
+        ),
+        'issuedAt',f.issued_at,
+        'confirmation',case when c.id is null then null else jsonb_build_object(
+          'id',c.id,
+          'confirmedAt',c.confirmed_at,
+          'confirmedLegalName',c.confirmed_legal_name,
+          'confirmedRole',c.confirmed_role,
+          'confirmedByCurrentUser',c.confirmed_by_user_id=p_actor_user_id,
+          'packageFingerprint',c.package_fingerprint
+        ) end
+      ) row_value
+    from public.sellertray_commercial_order_forms f
+    join public.sellertray_commercial_agreement_template_versions t
+      on t.id=f.order_form_template_version_id
+    left join public.sellertray_master_agreement_acceptances required_acceptance
+      on required_acceptance.tenant_id=f.tenant_id
+     and required_acceptance.agreement_version_id=coalesce(
+       f.required_master_agreement_version_id,v_master_id
+     )
+    left join public.sellertray_order_form_confirmations c
+      on c.tenant_id=f.tenant_id
+      and c.order_form_id=f.id
+    where f.tenant_id=p_tenant_id
+  ) projected;
+
+  -- Native orders have exactly one subject. Legacy orders project each
+  -- exact installment; historical non-installment orders retain order scope.
+  -- Cancelled purchases retain document history but no longer block workflow.
+  select coalesce(jsonb_agg(
+    jsonb_build_object('commercialOrderId',o.id,'orderReference',o.order_reference,
+      'installmentObligationId',subject.obligation_id)
+    || (readiness.state-'agreementProcessingStatus')
+    || jsonb_build_object('needsSupport',
+      coalesce(readiness.state->>'agreementProcessingStatus'='manual_attention',false))
+    order by o.ordered_at desc,o.id,subject.obligation_id),'[]'::jsonb)
+    into v_purchases
+  from public.sellertray_commercial_orders o
+  cross join lateral (
+    select io.id obligation_id
+    from public.sellertray_commercial_installment_obligations io
+    where io.tenant_id=o.tenant_id and io.commercial_order_id=o.id
+      and o.order_kind is distinct from 'branch_commercial_v2'
+    union all select null::uuid
+    where o.order_kind='branch_commercial_v2'
+      or not exists(select 1 from public.sellertray_commercial_installment_obligations io
+        where io.tenant_id=o.tenant_id and io.commercial_order_id=o.id)
+  ) subject
+  cross join lateral (
+    select sellertray_private.get_agreement_subject_readiness_internal(
+      o.tenant_id,o.id,subject.obligation_id) state
+  ) readiness
+  where o.tenant_id=p_tenant_id
+    and not exists(select 1 from public.sellertray_commercial_purchase_cancellations c
+      where c.tenant_id=o.tenant_id and c.commercial_order_id=o.id);
+
+  return jsonb_build_object(
+    'tenantId',p_tenant_id,
+    'actorRole',v_role,
+    'canAccept',v_can_accept,
+    'masterAgreement',v_master,
+    'masterAcceptanceRequired',v_master_id is not null and not v_master_accepted,
+    'orderForms',v_forms,
+    'purchaseReadiness',v_purchases
+  );
+end;
+$function$;
+-- Preserve self-read compatibility, but remove unauthenticated execution.
+revoke all on function public.get_sellertray_agreement_package_center(uuid,uuid) from public,anon;
+grant execute on function public.get_sellertray_agreement_package_center(uuid,uuid) to authenticated,service_role;
 
 commit;

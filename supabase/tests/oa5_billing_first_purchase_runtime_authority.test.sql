@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(107);
+select extensions.plan(108);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,

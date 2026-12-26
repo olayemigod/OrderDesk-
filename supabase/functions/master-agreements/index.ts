@@ -81,7 +81,7 @@ Deno.serve(async (request) => {
 
     if (action === 'merchant_accept') {
       return json({
-        error: 'Master Agreement acceptance now completes with the exact current Order Form. Refresh Agreements and confirm the purchase package.',
+        error: 'Review and accept the current Master Agreement separately in Agreements before confirming a purchase.',
       }, 409);
     }
 
