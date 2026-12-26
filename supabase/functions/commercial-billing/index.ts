@@ -106,42 +106,22 @@ Deno.serve(async (request) => {
 });
 
 async function billingCenter(tenantId: string, userId: string): Promise<JsonRecord> {
-  const [billing, agreements, processing] = await Promise.all([
-    rpc<JsonRecord>('get_sellertray_commercial_billing_center', {
-      p_tenant_id: tenantId,
-      p_actor_user_id: userId,
-    }),
-    rpc<JsonRecord>('get_sellertray_agreement_package_center', {
-      p_tenant_id: tenantId,
-      p_actor_user_id: userId,
-    }),
-    rest<Array<JsonRecord>>(`/rest/v1/sellertray_agreement_package_processing?select=commercial_order_id,installment_obligation_id,status&tenant_id=eq.${encodeURIComponent(tenantId)}&limit=200`),
-  ]);
-
-  const forms = Array.isArray(agreements.orderForms) ? agreements.orderForms.map(record) : [];
-  const processingRows = Array.isArray(processing) ? processing.map(record) : [];
+  const billing = await rpc<JsonRecord>('get_sellertray_commercial_billing_center', {
+    p_tenant_id: tenantId,
+    p_actor_user_id: userId,
+  });
   const orders = Array.isArray(billing.orders) ? billing.orders.map((raw) => {
     const order = record(raw);
-    const commercialOrderId = stringValue(order.commercialOrderId);
-    const installmentObligationId = stringValue(order.installmentObligationId);
-    const form = forms
-      .filter((candidate) => stringValue(candidate.commercialOrderId) === commercialOrderId)
-      .sort((a, b) => String(b.issuedAt ?? '').localeCompare(String(a.issuedAt ?? '')))[0] ?? null;
-    const hasProcessing = processingRows.some((candidate) =>
-      stringValue(candidate.commercial_order_id) === commercialOrderId
-      || (installmentObligationId && stringValue(candidate.installment_obligation_id) === installmentObligationId));
-    const confirmation = form ? record(form.confirmation) : {};
-    const orderFormState: OrderFormState = form
-      ? (stringValue(confirmation.id) ? 'confirmed' : 'ready_for_review')
-      : hasProcessing ? 'preparing' : 'legacy';
-    return {
-      ...order,
-      orderFormId: form ? stringValue(form.id) : null,
-      orderFormReference: form ? stringValue(form.orderFormReference) : null,
-      orderFormState,
+    const state = order.orderFormState;
+    // Old or malformed responses must not classify a native purchase as legacy.
+    const orderFormState: OrderFormState = state === 'confirmed' || state === 'ready_for_review'
+      || state === 'preparing' || (state === 'legacy' && order.orderKind !== 'branch_commercial_v2')
+      ? state : 'preparing';
+    return { ...order, orderFormState,
+      orderFormId: stringValue(order.orderFormId) || null,
+      orderFormReference: stringValue(order.orderFormReference) || null,
     };
   }) : [];
-
   return { ...billing, orders };
 }
 

@@ -240,6 +240,7 @@ begin
      'manualReplay',v_replay @> '{"idempotentReplay":true}' and v_manual-'idempotentReplay'=v_replay-'idempotentReplay',
      'oneManualAudit',(select count(*)=1 from public.platform_admin_audit where tenant_id=f.tenant_id and detail->>'commandId'=v_cmd::text),
      'waitMaster',v_wait @> '{"processingStatus":"retryable","status":"master_acceptance_required"}',
+     'notLegacy',sellertray_private.get_agreement_subject_readiness_internal(f.tenant_id,v_order,null) @> '{"orderFormState":"preparing"}',
      'noForm',not exists(select 1 from public.sellertray_commercial_order_forms where tenant_id=f.tenant_id and commercial_order_id=v_order),
      'noAttempt',(select attempt_count=0 and next_retry_at>now() from public.sellertray_agreement_package_processing where id=v_pending),
      'notDue',sellertray_private.process_next_agreement_package_internal(f.tenant_id) @> '{"processed":0}',
@@ -254,9 +255,15 @@ create temp table c2_queue_worker_proof as select pg_temp.prove_agreement_queue_
 select extensions.ok(proof @> '{"exactSubject":true,"pinned":true,"resolved":true,"registrationReplay":true,"oneAttempt":true,"noSecondWork":true,"isolated":true}',
  'Private worker resolves the exact C2 whole order without duplicate attempts or another Business effect')
 from c2_queue_worker_proof;
-select extensions.ok(proof @> '{"waitMaster":true,"directWait":true,"manualWait":true,"manualReplay":true,"oneManualAudit":true,"noForm":true,"noAttempt":true,"notDue":true,"noSubscription":true}',
+select extensions.ok(proof @> '{"waitMaster":true,"directWait":true,"manualWait":true,"manualReplay":true,"oneManualAudit":true,"notLegacy":true,"noForm":true,"noAttempt":true,"notDue":true,"noSubscription":true}',
  'Missing current Master acceptance waits without manufacturing legal evidence or consuming a preparation attempt')
 from c2_queue_worker_proof;
+
+select extensions.is(
+ (sellertray_private.get_agreement_subject_readiness_internal(f.tenant_id,(f.order_result->>'commercialOrderId')::uuid,
+ (f.order_result->'subjects'->0->>'installmentObligationId')::uuid)->>'orderFormId')::uuid,
+ f.form_id,'Native Branch obligation resolves the same complete-order legal subject')
+from c2_legal_proof_fixture f;
 
 -- Recovery contract: simulate a previously registered zero-touch exception.
 -- No scheduler, provider call, accepted document, or live entitlement is fabricated.
@@ -1538,6 +1545,18 @@ select extensions.ok((select public.sellertray_branch_subscription_effective_sta
  'At the exact A expiry boundary B remains independently active until its own end');
 select extensions.ok((select f.legacy_before is not distinct from (select to_jsonb(t) from public.tenant_subscriptions t
  where t.tenant_id=f.tenant_id) from c2_legal_proof_fixture f),'Expansion does not rewrite legacy Business access');
+
+-- Merchant billing must use both server-derived Branch settlement states.
+-- At this point both obligations have independently settled.
+select extensions.ok((select jsonb_array_length(d->'branchObligations')=2
+ and d->>'orderFormState'='confirmed' and d->>'orderFormId'=x.form_id::text
+ and d->'installmentObligationId'='null'::jsonb and d->'billingState'='null'::jsonb
+ and (select count(distinct b->>'installmentObligationId')=2
+      and bool_and((b->>'outstandingAmount')::numeric=0)
+      from jsonb_array_elements(d->'branchObligations') b)
+ from expansion x cross join lateral
+ (select public.get_sellertray_commercial_settlement_detail_internal(x.tenant_id,x.purchase) d) q),
+ 'Merchant billing projects the whole-order confirmation and both exact Branch settlements without a legacy billing reader');
 
 -- A second signed purchase renews only A. Its receipt cannot grant early access.
 create temp table renewal as select x.tenant_id,sa.id prior_id,sa.branch_id,sa.entitlement_period_end deadline,

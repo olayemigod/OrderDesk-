@@ -29,7 +29,15 @@ type HistoryRow = {
   approvedAt?: string;
   recordedAt?: string;
 };
+type BranchSettlement = SettlementState & {
+  obligationId: string;
+  branchName: string;
+  methodName: string | null;
+  paymentCheckoutAvailable: boolean;
+};
 type CommercialOrder = {
+  isBranchPurchase: boolean;
+  branchObligations: BranchSettlement[];
   commercialOrderId: string;
   orderReference: string;
   orderedAt: string;
@@ -91,11 +99,15 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
     } finally { if (sequence === loadSequence.current) setLoading(false); }
   }
 
-  async function pay(order: CommercialOrder) {
-    const scheduleId = order.settlement.nextInstallmentScheduleId;
+  async function pay(order: CommercialOrder, branch?: BranchSettlement) {
+    if (order.isBranchPurchase && (!branch || !order.branchObligations.some((item) =>
+      item.obligationId === branch.obligationId && item.nextInstallmentScheduleId === branch.nextInstallmentScheduleId
+      && item.paymentCheckoutAvailable))) return;
+    const payable = branch ?? order.settlement;
+    const scheduleId = payable.nextInstallmentScheduleId;
     const paymentReady = order.orderFormState === 'confirmed' || order.orderFormState === 'legacy';
-    if (order.purchaseDisposition !== 'open' || !paymentReady || !center?.canPay || !scheduleId || order.settlement.outstandingAmount < 0.005 || payingOrderId) return;
-    setPayingOrderId(order.commercialOrderId); setError(null); setMessage(null);
+    if (order.purchaseDisposition !== 'open' || !paymentReady || !center?.canPay || !scheduleId || payable.outstandingAmount < 0.005 || payingOrderId) return;
+    setPayingOrderId(branch?.obligationId ?? order.commercialOrderId); setError(null); setMessage(null);
     const storageKey = checkoutStorageKey(tenantId, scheduleId);
     const storedCommand = safeSessionStorageGet(storageKey);
     const commandId = isUuid(storedCommand) ? storedCommand : crypto.randomUUID();
@@ -173,7 +185,26 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
         {!closed && order.orderFormState === 'preparing' ? <div className="warning-banner">SellerTray is preparing the Order Form for this purchase. Payment will become available after the Order Form is ready and confirmed.</div> : null}
         {!closed && order.orderFormState === 'legacy' ? <div className="governance-note">This existing purchase predates the current Order Form workflow. Its payment history remains available without rewriting the original commercial record.</div> : null}
 
-        {!closed && state.outstandingAmount >= 0.005 && paymentReady ? <div className="access-card">
+        {order.isBranchPurchase ? <div className="page-stack">
+          <h3>Branch payment balances</h3>
+          {!order.branchObligations.length ? <div className="warning-banner">Branch payment details are unavailable. Refresh Billing before making a payment.</div> : null}
+          {order.branchObligations.map((branch) => <div key={branch.obligationId} className="panel">
+            <div className="panel-head"><div><h3>{branch.branchName}</h3><p className="muted">{branch.methodName || 'Payment method not selected'}</p></div><span className="role-pill">{title(branch.settlementStatus.replaceAll('_', ' '))}</span></div>
+            <div className="settings-grid two">
+              <Fact label="Branch purchase total" value={money(branch.grossAmount, order.currency)} />
+              <Fact label="Paid" value={money(branch.totalConfirmedPaymentAmount, order.currency)} />
+              <Fact label="Outstanding" value={money(branch.outstandingAmount, order.currency)} />
+              <Fact label="Amount due now" value={money(branch.nextPayableAmount, order.currency)} />
+            </div>
+            {!closed && paymentReady && branch.outstandingAmount >= 0.005 ? <div className="access-card">
+              <span style={{ flex: 1 }}>{branch.paymentCheckoutAvailable ? 'Pay the current Branch installment.' : 'An eligible online payment method must be selected for this Branch before online checkout.'}</span>
+              {center.canPay && branch.paymentCheckoutAvailable && branch.nextInstallmentScheduleId
+                ? <button type="button" className="primary-button" disabled={payingOrderId !== null} onClick={() => void pay(order, branch)}>{payingOrderId === branch.obligationId ? 'Opening secure payment…' : 'Pay Branch installment'}</button>
+                : null}
+            </div> : null}
+          </div>)}
+        </div> : null}
+        {!order.isBranchPurchase && !closed && state.outstandingAmount >= 0.005 && paymentReady ? <div className="access-card">
           <span style={{ flex: 1 }}><strong>Amount due now: {money(state.nextPayableAmount, order.currency)}</strong><small>SellerTray calculates this from the confirmed purchase, approved discounts and payments already received.</small></span>
           {canPay ? <button type="button" className="primary-button" disabled={payingOrderId !== null} onClick={() => void pay(order)}>{payingOrderId === order.commercialOrderId ? 'Opening secure payment…' : 'Pay SellerTray'}</button> : center.canPay ? <span className="role-pill">No payable installment</span> : <span className="role-pill">Owner payment</span>}
         </div> : !closed && state.outstandingAmount < 0.005 ? <div className="success-banner">This SellerTray purchase is fully paid.</div> : null}
@@ -206,20 +237,40 @@ function parseHistory(value: unknown): HistoryRow[] {
     return [{ id, amount: numberValue(row.amount), reason: stringOrNull(row.reason) ?? undefined, paymentReference: stringOrNull(row.paymentReference) ?? undefined, paymentMethod: stringOrNull(row.paymentMethod) ?? undefined, provider: stringOrNull(row.provider) ?? undefined, providerReference: stringOrNull(row.providerReference) ?? undefined, paidAt: stringOrNull(row.paidAt) ?? undefined, approvedAt: stringOrNull(row.approvedAt) ?? undefined, recordedAt: stringOrNull(row.recordedAt) ?? undefined }];
   }) : [];
 }
+function parseSettlement(row: Record<string, unknown>): SettlementState {
+  return {
+    grossAmount: numberValue(row.grossAmount), approvedAdjustmentAmount: numberValue(row.approvedAdjustmentAmount),
+    gatewayPaymentAmount: numberValue(row.gatewayPaymentAmount), directPaymentAmount: numberValue(row.directPaymentAmount),
+    totalConfirmedPaymentAmount: numberValue(row.totalConfirmedPaymentAmount), netAmountDue: numberValue(row.netAmountDue),
+    outstandingAmount: numberValue(row.outstandingAmount), overpaymentAmount: numberValue(row.overpaymentAmount),
+    settlementStatus: String(row.settlementStatus ?? 'unsettled'),
+    nextInstallmentScheduleId: stringOrNull(row.nextInstallmentScheduleId), nextPayableAmount: numberValue(row.nextPayableAmount),
+  };
+}
 function parseCenter(value: unknown): BillingCenter {
   const root = record(value);
   const orders = Array.isArray(root.orders) ? root.orders.flatMap((raw) => {
     const row = record(raw); const commercialOrderId = stringOrNull(row.commercialOrderId); if (!commercialOrderId) return [];
     const settlementRaw = record(row.settlement);
-    const settlement: SettlementState = {
-      grossAmount: numberValue(settlementRaw.grossAmount), approvedAdjustmentAmount: numberValue(settlementRaw.approvedAdjustmentAmount), gatewayPaymentAmount: numberValue(settlementRaw.gatewayPaymentAmount), directPaymentAmount: numberValue(settlementRaw.directPaymentAmount), totalConfirmedPaymentAmount: numberValue(settlementRaw.totalConfirmedPaymentAmount), netAmountDue: numberValue(settlementRaw.netAmountDue), outstandingAmount: numberValue(settlementRaw.outstandingAmount), overpaymentAmount: numberValue(settlementRaw.overpaymentAmount), settlementStatus: String(settlementRaw.settlementStatus ?? 'unsettled'), nextInstallmentScheduleId: stringOrNull(settlementRaw.nextInstallmentScheduleId), nextPayableAmount: numberValue(settlementRaw.nextPayableAmount),
-    };
-    const rawOrderFormState = String(row.orderFormState ?? 'legacy');
-    const orderFormState: OrderFormState = rawOrderFormState === 'confirmed' || rawOrderFormState === 'ready_for_review' || rawOrderFormState === 'preparing' ? rawOrderFormState : 'legacy';
+    const settlement = parseSettlement(settlementRaw);
+    const isBranchPurchase = row.orderKind === 'branch_commercial_v2' || Array.isArray(settlementRaw.obligations);
+    const branchObligations: BranchSettlement[] = Array.isArray(row.branchObligations) ? row.branchObligations.flatMap((raw) => {
+      const item = record(raw);
+      const obligationId = stringOrNull(item.installmentObligationId);
+      if (!obligationId || item.commercialOrderId !== commercialOrderId || item.tenantId !== root.tenantId
+        || !stringOrNull(item.branchId)) return [];
+      return [{ ...parseSettlement(item), obligationId, branchName: stringOrNull(item.branchName) ?? 'Branch',
+        methodName: stringOrNull(record(item.paymentMethodSelection).displayName),
+        paymentCheckoutAvailable: item.paymentCheckoutAvailable === true }];
+    }) : [];
+    const rawOrderFormState = String(row.orderFormState ?? '');
+    const orderFormState: OrderFormState = rawOrderFormState === 'confirmed' || rawOrderFormState === 'ready_for_review'
+      || rawOrderFormState === 'preparing' || (rawOrderFormState === 'legacy' && !isBranchPurchase)
+      ? rawOrderFormState : 'preparing';
     const recovery = record(row.purchaseRecovery);
     const recoveryAvailable = ['open', 'cancelled', 'replaced'].includes(String(recovery.purchaseDisposition));
     const purchaseDisposition = recoveryAvailable ? String(recovery.purchaseDisposition) : 'open';
-    return [{ recoveryAvailable, purchaseDisposition, collectibleOutstandingAmount: recoveryAvailable ? numberValue(recovery.collectibleOutstandingAmount) : settlement.outstandingAmount, replacementOrderId: stringOrNull(recovery.replacementOrderId), commercialOrderId, orderReference: String(row.orderReference ?? ''), orderedAt: String(row.orderedAt ?? ''), currency: String(row.currency ?? settlementRaw.currency ?? 'NGN'), grossAmount: numberValue(row.grossAmount), planCode: stringOrNull(row.planCode), billingCycle: stringOrNull(row.billingCycle), installmentObligationId: stringOrNull(row.installmentObligationId), orderFormId: stringOrNull(row.orderFormId), orderFormReference: stringOrNull(row.orderFormReference), orderFormState, settlement, adjustments: parseHistory(row.adjustments), directPayments: parseHistory(row.directPayments), gatewayPayments: parseHistory(row.gatewayPayments) } satisfies CommercialOrder];
+    return [{ isBranchPurchase, branchObligations, recoveryAvailable, purchaseDisposition, collectibleOutstandingAmount: recoveryAvailable ? numberValue(recovery.collectibleOutstandingAmount) : settlement.outstandingAmount, replacementOrderId: stringOrNull(recovery.replacementOrderId), commercialOrderId, orderReference: String(row.orderReference ?? ''), orderedAt: String(row.orderedAt ?? ''), currency: String(row.currency ?? settlementRaw.currency ?? 'NGN'), grossAmount: numberValue(row.grossAmount), planCode: stringOrNull(row.planCode), billingCycle: stringOrNull(row.billingCycle), installmentObligationId: stringOrNull(row.installmentObligationId), orderFormId: stringOrNull(row.orderFormId), orderFormReference: stringOrNull(row.orderFormReference), orderFormState, settlement, adjustments: parseHistory(row.adjustments), directPayments: parseHistory(row.directPayments), gatewayPayments: parseHistory(row.gatewayPayments) } satisfies CommercialOrder];
   }) : [];
   return { tenantId: String(root.tenantId ?? ''), actorRole: root.actorRole === 'owner' ? 'owner' : 'manager', canPay: root.canPay === true, orders };
 }

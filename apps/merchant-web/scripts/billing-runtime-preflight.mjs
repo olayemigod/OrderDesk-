@@ -50,6 +50,12 @@ expect(billing.includes('order.recoveryAvailable ? <PurchaseRecoveryRequest'), '
 expect(recovery.includes("action: 'request_recovery'") && recovery.includes('pending.current.commandId') && recovery.includes('status.canRequestRecovery'), 'Owner request uses governed API, status and stable retry identity');
 expect(!recovery.includes('currentAssessment') && !recovery.includes('p_actor_user_id'), 'merchant does not consume internal evidence or supply actor identity');
 
+expect(billing.includes('pay(order, branch)') && billing.includes('branch.paymentCheckoutAvailable')
+  && billing.includes('branch.nextInstallmentScheduleId') && billing.includes('!order.isBranchPurchase'),
+  'Native Branch purchases must use the exact server-projected obligation and schedule, never a first-obligation fallback');
+expect(billing.includes("rawOrderFormState === 'legacy' && !isBranchPurchase")
+  && billing.includes("item.commercialOrderId !== commercialOrderId"),
+  'A native purchase or mismatched obligation must never become a legacy checkout');
 if (failures.length) {
   console.error('SellerTray billing runtime preflight failed:');
   for (const failure of failures) console.error(`- ${failure}`);

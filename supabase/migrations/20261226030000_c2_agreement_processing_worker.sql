@@ -247,7 +247,7 @@ returns jsonb
 language plpgsql
 security definer
 set search_path=''
-as $
+as $managed$
 declare
   v_subject_kind text;
   v_subject_id uuid;
@@ -409,7 +409,7 @@ begin
 
   return v_result || jsonb_build_object('processingStatus','manual_attention','processingAttempt',v_attempt);
 end;
-$;
+$managed$;
 
 -- Preserve the service-only ACL of the qualified recovery functions.
 revoke all on function public.ensure_sellertray_agreement_package_for_commercial_order(uuid,uuid,uuid,uuid) from public,anon,authenticated;
@@ -512,5 +512,466 @@ $fn$;
 
 revoke all on function sellertray_private.register_agreement_processing_internal(uuid,uuid,uuid) from public,anon,authenticated,service_role;
 revoke all on function sellertray_private.process_next_agreement_package_internal(uuid) from public,anon,authenticated,service_role;
+
+-- One read authority for current legal subject, reused by billing and new
+-- checkout reservation. Preserve legitimate historic whole-order legacy forms,
+-- but never substitute them for a registered exact installment subject.
+create or replace function sellertray_private.get_agreement_subject_readiness_internal(
+  p_tenant_id uuid,p_order_id uuid,p_obligation_id uuid
+) returns jsonb language plpgsql stable set search_path='' as $read$
+declare
+  v_kind text;
+  v_subject uuid;
+  v_form public.sellertray_commercial_order_forms%rowtype;
+  v_processing_status text;
+  v_state text;
+begin
+  select o.order_kind into strict v_kind from public.sellertray_commercial_orders o
+  where o.tenant_id=p_tenant_id and o.id=p_order_id;
+  if p_obligation_id is not null and not exists(
+    select 1 from public.sellertray_commercial_installment_obligations io
+    where io.tenant_id=p_tenant_id and io.commercial_order_id=p_order_id and io.id=p_obligation_id
+  ) then raise exception 'Commercial obligation not found for this purchase' using errcode='42501'; end if;
+  v_subject:=case when v_kind='branch_commercial_v2' then null else p_obligation_id end;
+  select p.status into v_processing_status from public.sellertray_agreement_package_processing p
+  where p.tenant_id=p_tenant_id and p.commercial_order_id=p_order_id
+    and p.installment_obligation_id is not distinct from v_subject;
+  select f.* into v_form from public.sellertray_commercial_order_forms f
+  where f.tenant_id=p_tenant_id and f.commercial_order_id=p_order_id
+    and f.installment_obligation_id is not distinct from v_subject
+    and not exists(select 1 from public.sellertray_commercial_order_forms r
+      where r.tenant_id=f.tenant_id and r.supersedes_order_form_id=f.id)
+  order by f.issued_at desc,f.created_at desc,f.id desc limit 1;
+  if v_form.id is null and v_kind<>'branch_commercial_v2' and v_subject is not null
+      and v_processing_status is null then
+    select f.* into v_form from public.sellertray_commercial_order_forms f
+    where f.tenant_id=p_tenant_id and f.commercial_order_id=p_order_id
+      and f.installment_obligation_id is null
+      and not exists(select 1 from public.sellertray_commercial_order_forms r
+        where r.tenant_id=f.tenant_id and r.supersedes_order_form_id=f.id)
+    order by f.issued_at desc,f.created_at desc,f.id desc limit 1;
+    if found then
+      select p.status into v_processing_status from public.sellertray_agreement_package_processing p
+      where p.tenant_id=p_tenant_id and p.commercial_order_id=p_order_id and p.installment_obligation_id is null;
+    end if;
+  end if;
+  if v_form.id is not null and exists(select 1 from public.sellertray_order_form_confirmations c
+    where c.tenant_id=p_tenant_id and c.order_form_id=v_form.id) then
+    v_state:='confirmed';
+  elsif v_form.id is not null and
+    (v_processing_status is null or v_processing_status='resolved') then
+    v_state:='ready_for_review';
+  elsif v_kind='branch_commercial_v2' or v_processing_status is not null
+    or exists(select 1 from public.sellertray_agreement_package_processing p
+      where p.tenant_id=p_tenant_id and p.commercial_order_id=p_order_id)
+    or exists(select 1 from public.sellertray_commercial_order_forms f
+      where f.tenant_id=p_tenant_id and f.commercial_order_id=p_order_id) then
+    v_state:='preparing';
+  else v_state:='legacy';
+  end if;
+  return jsonb_build_object('orderFormState',v_state,'orderFormId',v_form.id,
+    'orderFormReference',v_form.order_form_reference,'agreementProcessingStatus',v_processing_status);
+end;
+$read$;
+revoke all on function sellertray_private.get_agreement_subject_readiness_internal(uuid,uuid,uuid)
+from public,anon,authenticated,service_role;
+grant execute on function sellertray_private.get_agreement_subject_readiness_internal(uuid,uuid,uuid) to service_role;
+
+CREATE OR REPLACE FUNCTION public.get_sellertray_commercial_settlement_detail_internal(p_tenant_id uuid, p_commercial_order_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare
+  v_order public.sellertray_commercial_orders%rowtype;
+  v_plan_code text;
+  v_billing_cycle text;
+  v_obligation_id uuid;
+  v_settlement jsonb;
+  v_billing jsonb;
+  v_policy jsonb;
+  v_contract jsonb;
+  v_adjustments jsonb;
+  v_direct_payments jsonb;
+  v_gateway_payments jsonb;
+  v_branch_obligations jsonb:='[]'::jsonb;
+begin
+  select o.* into strict v_order
+  from public.sellertray_commercial_orders o
+  where o.tenant_id=p_tenant_id and o.id=p_commercial_order_id;
+
+  select s.plan_code,s.billing_cycle into v_plan_code,v_billing_cycle
+  from public.sellertray_commercial_order_price_snapshots s
+  where s.tenant_id=p_tenant_id and s.commercial_order_id=p_commercial_order_id and s.line_type='subscription'
+  order by s.line_no limit 1;
+
+  if v_order.order_kind<>'branch_commercial_v2' then
+    select io.id into v_obligation_id
+    from public.sellertray_commercial_installment_obligations io
+    where io.tenant_id=p_tenant_id and io.commercial_order_id=p_commercial_order_id
+      and io.obligation_scope='commercial_order'
+    order by io.created_at,io.id limit 1;
+  end if;
+
+  v_settlement := public.get_sellertray_commercial_settlement_state(p_tenant_id,p_commercial_order_id);
+
+  -- The existing settlement authority already returns each native obligation.
+  -- Add labels and the latest selected Paystack method's actual eligibility;
+  -- never call the legacy single-obligation billing reader for C2.
+  if v_order.order_kind='branch_commercial_v2' then
+    select coalesce(jsonb_agg(x.state || jsonb_build_object(
+      'branchName',b.name,
+      'paymentCheckoutAvailable',exists(
+        select 1 from public.sellertray_commercial_payment_method_versions mv
+        join public.sellertray_commercial_payment_methods m on m.id=mv.payment_method_id
+        where mv.id=(x.state#>>'{paymentMethodSelection,paymentMethodVersionId}')::uuid
+          and m.code='paystack' and m.status='active' and mv.method_type='paystack'
+          and mv.confirmation_mode='automatic' and mv.effective_from<=now()
+          and (mv.effective_until is null or mv.effective_until>now())
+      )
+    ) order by b.name,b.id,x.state->>'installmentObligationId'),'[]'::jsonb)
+    into v_branch_obligations
+    from jsonb_array_elements(v_settlement->'obligations') x(state)
+    join public.branches b on b.tenant_id=p_tenant_id and b.id=(x.state->>'branchId')::uuid;
+  end if;
+
+  if v_obligation_id is not null then
+    v_billing := public.get_sellertray_installment_billing_state(p_tenant_id,v_obligation_id);
+    select jsonb_build_object(
+      'id',cs.id,'policyVersionId',cs.policy_version_id,'templateId',cs.template_id,
+      'templateCode',cs.template_code,'templateVersion',cs.template_version,
+      'templateDisplayName',t.display_name,'provisionalEntitlementMonths',cs.provisional_entitlement_months,
+      'qualifyingSettlementSequence',cs.qualifying_settlement_sequence,'snapshottedAt',cs.snapshotted_at
+    ) into v_contract
+    from public.sellertray_installment_contract_snapshots cs
+    join public.sellertray_installment_schedule_templates t on t.id=cs.template_id
+    where cs.tenant_id=p_tenant_id and cs.installment_obligation_id=v_obligation_id;
+  else
+    v_billing := null;
+    v_contract := null;
+  end if;
+
+  if v_plan_code is not null and v_billing_cycle is not null then
+    v_policy := public.resolve_sellertray_installment_policy(
+      p_tenant_id,p_commercial_order_id,v_plan_code,v_billing_cycle,now()
+    );
+  else
+    v_policy := null;
+  end if;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'id',a.id,'commandId',a.command_id,'type',a.adjustment_type,'amount',a.amount,
+    'currency',a.currency,'discountInputType',a.discount_input_type,
+    'discountInputValue',a.discount_input_value,
+    'discountCalculationBaseAmount',a.discount_calculation_base_amount,
+    'reason',a.reason,'evidence',a.evidence,'actorUserId',a.actor_user_id,
+    'approvedAt',a.approved_at,'recordedAt',a.recorded_at
+  ) order by a.approved_at desc,a.recorded_at desc,a.id desc),'[]'::jsonb)
+  into v_adjustments
+  from public.sellertray_commercial_adjustments a
+  where a.tenant_id=p_tenant_id and a.commercial_order_id=p_commercial_order_id;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'id',d.id,'commandId',d.command_id,'paymentReference',d.payment_reference,
+    'paymentMethod',d.payment_method,'amount',d.amount,'currency',d.currency,
+    'reason',d.reason,'evidence',d.evidence,'actorUserId',d.actor_user_id,
+    'paidAt',d.paid_at,'recordedAt',d.recorded_at
+  ) order by d.paid_at desc,d.recorded_at desc,d.id desc),'[]'::jsonb)
+  into v_direct_payments
+  from public.sellertray_commercial_direct_payment_confirmations d
+  where d.tenant_id=p_tenant_id and d.commercial_order_id=p_commercial_order_id;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'id',p.id,'installmentScheduleId',p.installment_schedule_id,'provider',p.provider,
+    'providerReference',p.provider_reference,'amount',p.amount,'currency',p.currency,
+    'paidAt',p.paid_at,'recordedAt',p.recorded_at
+  ) order by p.paid_at desc,p.recorded_at desc,p.id desc),'[]'::jsonb)
+  into v_gateway_payments
+  from public.sellertray_commercial_installment_payment_confirmations p
+  where p.tenant_id=p_tenant_id and p.commercial_order_id=p_commercial_order_id;
+
+  return jsonb_build_object(
+    'tenantId',p_tenant_id,'commercialOrderId',v_order.id,'orderReference',v_order.order_reference,
+    'orderedAt',v_order.ordered_at,'currency',v_order.currency,'grossAmount',v_order.total_gross_amount,
+    'planCode',v_plan_code,'billingCycle',v_billing_cycle,'installmentObligationId',v_obligation_id,
+    'settlement',v_settlement,'billingState',v_billing,'contractSnapshot',v_contract,
+    'currentInstallmentPolicy',v_policy,'adjustments',v_adjustments,
+    'directPayments',v_direct_payments,'gatewayPayments',v_gateway_payments,
+    'purchaseRecovery',public.get_sellertray_commercial_purchase_disposition_internal(p_tenant_id,p_commercial_order_id)-'historicalSettlement',
+    'orderKind',v_order.order_kind,'branchObligations',v_branch_obligations
+  ) || sellertray_private.get_agreement_subject_readiness_internal(p_tenant_id,p_commercial_order_id,v_obligation_id);
+end;
+$function$
+
+CREATE OR REPLACE FUNCTION public.get_sellertray_installment_contract_checkout_policy(p_tenant_id uuid, p_installment_obligation_id uuid, p_as_of timestamp with time zone DEFAULT now())
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare
+  v_obligation public.sellertray_commercial_installment_obligations%rowtype;
+  v_snapshot public.sellertray_installment_contract_snapshots%rowtype;
+  v_plan_code text;
+  v_plan_profile_version_id uuid;
+  v_billing_cycle text;
+  v_policy jsonb;
+  v_policy_enabled boolean:=false;
+  v_policy_template_id uuid;
+  v_master jsonb;
+  v_order_form_id uuid;
+  v_order_form_confirmed boolean:=false;
+  v_agreement_readiness jsonb;
+begin
+  select o.* into strict v_obligation
+  from public.sellertray_commercial_installment_obligations o
+  where o.tenant_id=p_tenant_id and o.id=p_installment_obligation_id;
+  select s.* into strict v_snapshot
+  from public.sellertray_installment_contract_snapshots s
+  where s.tenant_id=p_tenant_id and s.installment_obligation_id=v_obligation.id;
+
+  if v_obligation.obligation_scope='branch_subscription' then
+    select s.plan_profile_version_id,s.billing_cycle
+      into strict v_plan_profile_version_id,v_billing_cycle
+    from public.sellertray_commercial_order_price_snapshots s
+    where s.tenant_id=p_tenant_id and s.id=v_obligation.commercial_order_line_id
+      and s.line_type='branch_subscription';
+    v_policy:=public.resolve_sellertray_installment_policy_v2(
+      p_tenant_id,v_obligation.commercial_order_id,v_plan_profile_version_id,v_billing_cycle,p_as_of
+    );
+  else
+    select s.plan_code,s.billing_cycle into strict v_plan_code,v_billing_cycle
+    from public.sellertray_commercial_order_price_snapshots s
+    where s.tenant_id=p_tenant_id and s.commercial_order_id=v_obligation.commercial_order_id
+      and s.line_type='subscription';
+    v_policy:=public.resolve_sellertray_installment_policy(
+      p_tenant_id,v_obligation.commercial_order_id,v_plan_code,v_billing_cycle,p_as_of
+    );
+  end if;
+
+  v_policy_enabled:=coalesce((v_policy->>'enabled')::boolean,false);
+  v_policy_template_id:=nullif(v_policy->>'defaultTemplateId','')::uuid;
+  v_master:=public.get_sellertray_master_agreement_state(p_tenant_id,p_as_of);
+
+  v_agreement_readiness:=sellertray_private.get_agreement_subject_readiness_internal(
+    p_tenant_id,v_obligation.commercial_order_id,v_obligation.id);
+  v_order_form_id:=nullif(v_agreement_readiness->>'orderFormId','')::uuid;
+  v_order_form_confirmed:=v_agreement_readiness->>'orderFormState'='confirmed';
+
+  return jsonb_build_object(
+    'tenantId',p_tenant_id,'commercialOrderId',v_obligation.commercial_order_id,
+    'installmentObligationId',v_obligation.id,'planCode',v_plan_code,
+    'planProfileVersionId',v_plan_profile_version_id,'billingCycle',v_billing_cycle,
+    'agreementAccepted',true,'agreementAcceptedAt',null,
+    'masterAgreementPublished',coalesce((v_master->>'published')::boolean,false),
+    'masterAgreementAccepted',coalesce((v_master->>'accepted')::boolean,false),
+    'masterAgreementAcceptedAt',v_master->'acceptance'->>'acceptedAt',
+    'contractTemplateId',v_snapshot.template_id,'contractTemplateCode',v_snapshot.template_code,
+    'contractTemplateVersion',v_snapshot.template_version,'currentPolicy',v_policy,
+    'draftEligible',case
+      when v_obligation.obligation_scope='branch_subscription'
+        then v_order_form_confirmed or public.sellertray_c2_installment_template_allowed(v_policy,v_snapshot.template_id)
+      else v_policy_enabled and v_policy_template_id=v_snapshot.template_id end,
+    'orderFormId',v_order_form_id,'orderFormConfirmed',v_order_form_confirmed,
+    'checkoutEligible',case
+      when v_obligation.obligation_scope='branch_subscription' then v_order_form_confirmed
+      else true end
+  );
+end;
+$function$
+
+CREATE OR REPLACE FUNCTION public.reserve_sellertray_installment_checkout(p_tenant_id uuid, p_installment_schedule_id uuid, p_command_id uuid, p_actor_user_id uuid, p_billing_email text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SET search_path TO ''
+AS $function$
+declare
+  v_role text;
+  v_email text:=lower(btrim(coalesce(p_billing_email,'')));
+  v_schedule public.sellertray_commercial_installment_schedule%rowtype;
+  v_obligation public.sellertray_commercial_installment_obligations%rowtype;
+  v_order public.sellertray_commercial_orders%rowtype;
+  v_plan_code text;
+  v_plan_profile_version_id uuid;
+  v_payment_method_version_id uuid;
+  v_state jsonb;
+  v_next_schedule_id uuid;
+  v_next_amount numeric(18,2);
+  v_existing public.billing_checkout_sessions%rowtype;
+  v_reference text;
+  v_session public.billing_checkout_sessions%rowtype;
+  v_agreement_readiness jsonb;
+begin
+  if p_tenant_id is null or p_installment_schedule_id is null
+     or p_command_id is null or p_actor_user_id is null then
+    raise exception 'Business, installment, command and user are required' using errcode='22023';
+  end if;
+  if char_length(v_email) not between 3 and 320 or position('@' in v_email)=0 then
+    raise exception 'A valid billing email is required' using errcode='22023';
+  end if;
+
+  select tm.role into v_role
+  from public.tenant_members tm
+  where tm.tenant_id=p_tenant_id and tm.user_id=p_actor_user_id;
+  if v_role is distinct from 'owner' then
+    raise exception 'Only the business Owner can start installment billing' using errcode='42501';
+  end if;
+
+  select sch.* into strict v_schedule
+  from public.sellertray_commercial_installment_schedule sch
+  where sch.tenant_id=p_tenant_id and sch.id=p_installment_schedule_id;
+  select o.* into strict v_obligation
+  from public.sellertray_commercial_installment_obligations o
+  where o.tenant_id=p_tenant_id and o.id=v_schedule.installment_obligation_id;
+  select o.* into strict v_order
+  from public.sellertray_commercial_orders o
+  where o.tenant_id=p_tenant_id and o.id=v_obligation.commercial_order_id;
+
+  -- Serialize checkout reservation against a concurrent method selection.
+  perform public.lock_sellertray_commercial_order(p_tenant_id,v_order.id);
+  if exists(select 1 from public.sellertray_commercial_purchase_cancellations c
+    where c.tenant_id=p_tenant_id and c.commercial_order_id=v_order.id) then
+    raise exception 'This SellerTray purchase has been cancelled or replaced and cannot be paid' using errcode='23514';
+  end if;
+
+  if v_obligation.obligation_scope='branch_subscription' then
+    select s.plan_profile_version_id into strict v_plan_profile_version_id
+    from public.sellertray_commercial_order_price_snapshots s
+    where s.tenant_id=p_tenant_id and s.id=v_obligation.commercial_order_line_id
+      and s.line_type='branch_subscription';
+
+    -- Selection order is authoritative; do not look backward for an older
+    -- Paystack method after the merchant switches to bank/manual payment.
+    select latest.payment_method_version_id into v_payment_method_version_id
+    from (
+      select sel.payment_method_version_id
+      from public.sellertray_commercial_payment_method_selections sel
+      where sel.tenant_id=p_tenant_id
+        and sel.installment_obligation_id=v_obligation.id
+      order by sel.selected_at desc,sel.created_at desc,sel.id desc
+      limit 1
+    ) latest
+    join public.sellertray_commercial_payment_method_versions mv
+      on mv.id=latest.payment_method_version_id
+    join public.sellertray_commercial_payment_methods m
+      on m.id=mv.payment_method_id
+    where m.code='paystack' and m.status='active'
+      and mv.method_type='paystack' and mv.confirmation_mode='automatic'
+      and mv.effective_from<=now() and (mv.effective_until is null or mv.effective_until>now());
+    if v_payment_method_version_id is null then
+      raise exception 'Select the available Paystack commercial payment method before starting checkout'
+        using errcode='23514';
+    end if;
+  else
+    select s.plan_code into strict v_plan_code
+    from public.sellertray_commercial_order_price_snapshots s
+    where s.tenant_id=p_tenant_id and s.commercial_order_id=v_order.id
+      and s.line_type='subscription';
+  end if;
+
+  perform public.supersede_sellertray_stale_installment_checkouts(p_tenant_id,v_order.id);
+  if v_obligation.obligation_scope='branch_subscription' then
+    v_state:=public.get_sellertray_commercial_obligation_settlement_state(p_tenant_id,v_obligation.id);
+  else
+    v_state:=public.get_sellertray_commercial_settlement_state(p_tenant_id,v_order.id);
+  end if;
+  v_next_schedule_id:=nullif(v_state->>'nextInstallmentScheduleId','')::uuid;
+  v_next_amount:=coalesce((v_state->>'nextPayableAmount')::numeric,0);
+
+  if coalesce((v_state->>'outstandingAmount')::numeric,0)<0.005 then
+    return jsonb_build_object(
+      'status','paid','installmentScheduleId',p_installment_schedule_id,
+      'amount',0,'currency',v_obligation.currency,'planCode',v_plan_code,
+      'planProfileVersionId',v_plan_profile_version_id,
+      'commercialPaymentMethodVersionId',v_payment_method_version_id,
+      'needsProviderInitialization',false
+    );
+  end if;
+
+  select s.* into v_existing
+  from public.billing_checkout_sessions s
+  where s.tenant_id=p_tenant_id and s.checkout_kind='installment' and s.command_id=p_command_id;
+  if found then
+    if v_existing.installment_schedule_id<>v_schedule.id
+       or v_existing.requested_by_user_id<>p_actor_user_id
+       or lower(v_existing.billing_email)<>v_email then
+      raise exception 'Installment checkout command is already used for different facts'
+        using errcode='23505';
+    end if;
+    return jsonb_build_object(
+      'sessionId',v_existing.id,'status',v_existing.status,'reference',v_existing.reference,
+      'authorizationUrl',v_existing.authorization_url,
+      'installmentScheduleId',v_existing.installment_schedule_id,'amount',v_existing.amount,
+      'currency',v_existing.currency,'planCode',v_existing.plan_code,
+      'planProfileVersionId',v_existing.plan_profile_version_id,
+      'commercialPaymentMethodVersionId',v_existing.commercial_payment_method_version_id,
+      'needsProviderInitialization',v_existing.status='preparing' and v_existing.authorization_url is null
+    );
+  end if;
+
+  if v_next_schedule_id is distinct from p_installment_schedule_id then
+    raise exception 'Selected installment is not the current authoritative payable schedule'
+      using errcode='23514';
+  end if;
+
+  select s.* into v_existing
+  from public.billing_checkout_sessions s
+  where s.tenant_id=p_tenant_id and s.checkout_kind='installment'
+    and s.installment_schedule_id=v_schedule.id
+    and s.status in ('preparing','initialized','paid')
+  order by s.created_at desc
+  limit 1;
+  if found then
+    return jsonb_build_object(
+      'sessionId',v_existing.id,'status',v_existing.status,'reference',v_existing.reference,
+      'authorizationUrl',v_existing.authorization_url,
+      'installmentScheduleId',v_existing.installment_schedule_id,'amount',v_existing.amount,
+      'currency',v_existing.currency,'planCode',v_existing.plan_code,
+      'planProfileVersionId',v_existing.plan_profile_version_id,
+      'commercialPaymentMethodVersionId',v_existing.commercial_payment_method_version_id,
+      'needsProviderInitialization',false
+    );
+  end if;
+
+  -- Only a fresh reservation checks current document readiness. Committed
+  -- checkout identities above retain their existing replay semantics.
+  v_agreement_readiness:=sellertray_private.get_agreement_subject_readiness_internal(
+    p_tenant_id,v_order.id,v_obligation.id);
+  if v_agreement_readiness->>'orderFormState'='ready_for_review' then
+    raise exception 'Review and confirm this SellerTray Order Form before payment' using errcode='23514';
+  elsif v_agreement_readiness->>'orderFormState' not in ('confirmed','legacy')
+      or v_agreement_readiness->>'orderFormState' is null then
+    if v_order.order_kind='branch_commercial_v2' then
+      raise exception 'SellerTray Order Form must be issued and confirmed before Branch subscription payment' using errcode='23514';
+    end if;
+    raise exception 'SellerTray is preparing the Order Form for this purchase. Review and confirm it before payment' using errcode='23514';
+  end if;
+
+  v_reference:='sti-'||substr(replace(p_tenant_id::text,'-',''),1,8)
+    ||'-'||replace(p_command_id::text,'-','');
+
+  insert into public.billing_checkout_sessions(
+    tenant_id,plan_code,plan_profile_version_id,commercial_payment_method_version_id,
+    requested_by_user_id,billing_email,provider,reference,status,checkout_kind,command_id,
+    commercial_order_id,installment_obligation_id,installment_schedule_id,amount,currency,
+    created_at,updated_at
+  ) values(
+    p_tenant_id,v_plan_code,v_plan_profile_version_id,v_payment_method_version_id,
+    p_actor_user_id,v_email,'paystack',v_reference,'preparing','installment',p_command_id,
+    v_order.id,v_obligation.id,v_schedule.id,v_next_amount,v_obligation.currency,now(),now()
+  ) returning * into v_session;
+
+  return jsonb_build_object(
+    'sessionId',v_session.id,'status',v_session.status,'reference',v_session.reference,
+    'authorizationUrl',v_session.authorization_url,
+    'installmentScheduleId',v_session.installment_schedule_id,'amount',v_session.amount,
+    'currency',v_session.currency,'planCode',v_session.plan_code,
+    'planProfileVersionId',v_session.plan_profile_version_id,
+    'commercialPaymentMethodVersionId',v_session.commercial_payment_method_version_id,
+    'needsProviderInitialization',true
+  );
+end;
+$function$
 
 commit;
