@@ -68,6 +68,14 @@ expect(billing.includes("action: 'select_payment_method'") && billing.includes('
 expect(commercialGateway.includes('select_sellertray_commercial_payment_method_merchant')
   && commercialGateway.includes('p_actor_user_id: userId'),
   'The merchant selection gateway passes only the verified actor to the scoped command');
+const branchPreview = await readFile(path.resolve(root, 'src/BranchSubscriptionPreview.tsx'), 'utf8');
+expect(commercialGateway.includes("action === 'branch_plan_preview'")
+  && commercialGateway.includes('nativeBranchPurchaseEnabled: false')
+  && billing.includes('nativeBranchPurchaseEnabled === true')
+  && branchPreview.includes("action: 'branch_plan_preview'")
+  && branchPreview.includes('result.purchaseEnabled !== false')
+  && !branchPreview.includes('create_initial_purchase'),
+  'Native Branch comparison remains read-only and not exposed by default before the approved purchase cutover');
 if (failures.length) {
   console.error('SellerTray billing runtime preflight failed:');
   for (const failure of failures) console.error(`- ${failure}`);

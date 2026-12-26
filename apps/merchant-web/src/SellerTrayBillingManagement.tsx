@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { errorMessage, supabase } from './supabase';
 import { SellerTraySelect } from './SellerTrayElements';
 import SellerTrayInitialPurchase from './SellerTrayInitialPurchase';
+import BranchSubscriptionPreview from './BranchSubscriptionPreview';
 import PurchaseRecoveryRequest from './PurchaseRecoveryRequest';
 
 type OrderFormState = 'confirmed' | 'ready_for_review' | 'preparing' | 'legacy';
@@ -207,6 +208,9 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
     {loadError ? <div className="error-banner">{loadError}<button type="button" onClick={() => void load()}>Retry</button></div> : null}
     {error ? <div className="error-banner">{error}<button type="button" onClick={() => setError(null)}>Dismiss</button></div> : null}
     {message ? <div className="success-banner">{message}<button type="button" onClick={() => setMessage(null)}>Dismiss</button></div> : null}
+
+    {center && centerPayload !== null && record(centerPayload).nativeBranchPurchaseEnabled === true
+      ? <BranchSubscriptionPreview key={tenantId} tenantId={tenantId} centerData={centerPayload} /> : null}
 
     {center && centerPayload !== null && center.orders.length === 0 ? <SellerTrayInitialPurchase tenantId={tenantId} centerData={centerPayload} onChanged={load} onContinueToOrderForm={onReviewOrderForm} /> : null}
 

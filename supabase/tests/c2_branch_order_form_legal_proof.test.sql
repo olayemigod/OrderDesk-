@@ -107,6 +107,31 @@ select 'branch_setup','branch_setup',null,null,null::uuid,
  'C2 legal test setup price',admin_id,admin_id,now(),'standard'
 from c2_legal_proof_fixture;
 
+-- Preview resolves the published Branch offer without creating a purchase.
+select extensions.ok(
+ p->>'purchaseEnabled'='false' and p->>'previewOnly'='true'
+ and p->>'branchId'=f.branch_id::text and (p->>'setupRequired')::boolean
+ and exists(select 1 from jsonb_array_elements(p->'options') option
+   where option->>'planVersionId'=f.plan_version_id::text
+     and option->>'billingCycle'='yearly' and option->>'currency'='NGN'
+     and (option->>'subscriptionAmount')::numeric=10000
+     and (option->>'setupAmount')::numeric=5000
+     and (option->>'totalAmount')::numeric=15000
+     and (select sum((line->>'amount')::numeric) from jsonb_array_elements(option->'installments') line)=15000)
+ and not exists(select 1 from public.sellertray_commercial_orders o where o.tenant_id=f.tenant_id),
+ 'Read-only Branch preview resolves exact plan, setup and reconciled installment amounts without purchase creation')
+from c2_legal_proof_fixture f cross join lateral
+ (select public.get_sellertray_branch_purchase_preview_service(f.tenant_id,f.branch_id,f.owner_id) p) q;
+select extensions.throws_ok(format(
+ 'select public.get_sellertray_branch_purchase_preview_service(%L,%L,%L)',tenant_id,branch_id,outsider_id),
+ '42501','Branch plan comparison requires Business and Branch access','Other Business cannot compare a Branch offer')
+from c2_legal_proof_fixture;
+select extensions.ok(
+ has_function_privilege('service_role','public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('authenticated','public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid)','EXECUTE')
+ and not has_function_privilege('anon','public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid)','EXECUTE'),
+ 'Branch comparison uses verified service boundary only');
+
 select set_config('request.jwt.claim.role','service_role',true);
 update c2_legal_proof_fixture f
 set order_result=public.create_sellertray_c2_branch_commercial_order(

@@ -39,6 +39,15 @@ Deno.serve(async (request) => {
       return json({ ok: true, center });
     }
 
+    if (body.action === 'branch_plan_preview') {
+      const branchId = cleanUuid(body.branchId);
+      if (!branchId) return json({ error: 'Select a Branch' }, 400);
+      const preview = await rpc<JsonRecord>('get_sellertray_branch_purchase_preview_service', {
+        p_tenant_id: tenantId, p_branch_id: branchId, p_actor_user_id: userId,
+      });
+      return json({ ok: true, preview });
+    }
+
     if (body.action === 'select_payment_method') {
       const obligationId = cleanUuid(body.installmentObligationId);
       const methodVersionId = cleanUuid(body.paymentMethodVersionId);
@@ -139,7 +148,7 @@ async function billingCenter(tenantId: string, userId: string): Promise<JsonReco
       orderFormReference: stringValue(order.orderFormReference) || null,
     };
   }) : [];
-  return { ...billing, orders };
+  return { ...billing, orders, nativeBranchPurchaseEnabled: false };
 }
 
 async function rpc<T>(name: string, body: JsonRecord): Promise<T> {
@@ -200,6 +209,7 @@ function safeBillingMessage(error: unknown): string {
     /Unsupported installment structure/i,
     /Commercial order reference is already used/i,
     /^Commercial purchase not found for this Business$/i,
+    /^Branch plan comparison requires Business and Branch access$/i,
     /^Recovery request command id already belongs to different facts$/i,
     /^Branch commercial obligation not found for this Business$/i,
     /^This SellerTray purchase is no longer payable$/i,

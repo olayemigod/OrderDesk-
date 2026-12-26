@@ -1799,4 +1799,97 @@ $function$;
 revoke all on function public.get_sellertray_agreement_package_center(uuid,uuid) from public,anon;
 grant execute on function public.get_sellertray_agreement_package_center(uuid,uuid) to authenticated,service_role;
 
+-- Native Branch plan comparison is read-only until the approved purchase
+-- entry/cutover boundary is qualified. Reuse actual plan, price, setup and
+-- installment policy authorities; never trust prices or setup flags from UI.
+create or replace function public.get_sellertray_branch_purchase_preview_service(
+  p_tenant_id uuid,p_branch_id uuid,p_actor_user_id uuid
+) returns jsonb language plpgsql stable security definer set search_path='' as $preview$
+declare
+  v_branch public.branches%rowtype;
+  v_setup_required boolean;
+  v_options jsonb;
+  v_as_of timestamptz:=now();
+begin
+  if not exists(select 1 from public.tenant_members m
+      join public.tenants t on t.id=m.tenant_id and t.retired_at is null
+      where m.tenant_id=p_tenant_id and m.user_id=p_actor_user_id
+        and m.role in ('owner','manager'))
+    or not coalesce(public.sellertray_user_can_read_branch(p_tenant_id,p_branch_id,p_actor_user_id),false) then
+    raise exception 'Branch plan comparison requires Business and Branch access' using errcode='42501';
+  end if;
+  select b.* into strict v_branch from public.branches b
+    where b.tenant_id=p_tenant_id and b.id=p_branch_id;
+  v_setup_required:=public.sellertray_branch_requires_commercial_setup(p_tenant_id,p_branch_id,null);
+  with candidates as (
+    select distinct v.id as plan_id,v.display_name,v.merchant_summary,cycle.code as cycle,
+      p.currency
+    from public.sellertray_plan_profiles profile
+    join public.sellertray_plan_profile_versions v on v.plan_profile_id=profile.id
+    cross join lateral unnest(v.allowed_billing_cycles) cycle(code)
+    join public.sellertray_commercial_price_versions p on p.plan_profile_version_id=v.id
+      and p.price_kind='subscription' and p.billing_cycle=cycle.code
+      and (p.price_scope='standard' or (p.price_scope='merchant_override' and p.tenant_id=p_tenant_id))
+    where profile.status='active' and v.status='published'
+      and v.effective_from<=v_as_of and (v.effective_until is null or v.effective_until>v_as_of)
+      and cycle.code in ('monthly','yearly')
+  ), prices as (
+    select c.*,p.id price_id,p.gross_amount subscription_amount,
+      setup.id setup_id,case when v_setup_required then setup.gross_amount else 0::numeric end setup_amount,
+      public.resolve_sellertray_installment_policy_v2(p_tenant_id,null,c.plan_id,c.cycle,v_as_of) policy
+    from candidates c
+    join public.sellertray_commercial_price_versions p on p.id=
+      public.resolve_sellertray_commercial_v2_price_version(p_tenant_id,'subscription',c.plan_id,null,c.cycle,c.currency,v_as_of)
+    left join public.sellertray_commercial_price_versions setup on v_setup_required and setup.id=
+      public.resolve_sellertray_commercial_v2_price_version(p_tenant_id,'branch_setup',null,null,null,c.currency,v_as_of)
+    where not v_setup_required or setup.id is not null
+  ), offers as (
+    select p.*,t.id template_id,t.display_name template_name,
+      p.subscription_amount+p.setup_amount total_amount,
+      t.id::text=p.policy->>'defaultTemplateId' is_default,
+      coalesce(schedule.lines,'[]'::jsonb) installments
+    from prices p
+    join public.sellertray_installment_schedule_templates t on
+      public.sellertray_c2_installment_template_allowed(p.policy,t.id)
+      and t.status='published' and t.effective_from<=v_as_of
+      and (t.effective_until is null or t.effective_until>v_as_of)
+    cross join lateral (
+      select jsonb_agg(jsonb_build_object('sequence',line.sequence_no,'amount',line.amount,
+        'percentage',line.percentage,'dueOffsetDays',line.due_offset_days)
+        order by line.sequence_no) lines,
+        sum(line.amount) allocated,min(line.amount) minimum_amount
+      from (
+        select x.*,
+          case when x.percentage is not null and x.row_no=x.line_count
+            then p.subscription_amount+p.setup_amount-coalesce(sum(x.raw_amount) over (
+              order by x.sequence_no rows between unbounded preceding and 1 preceding),0)
+            else x.raw_amount end amount
+        from (
+          select l.*,row_number() over(order by l.sequence_no) row_no,
+            count(*) over() line_count,
+            case when l.percentage is not null then
+              round((p.subscription_amount+p.setup_amount)*l.percentage/100,2)
+              else l.fixed_amount end raw_amount
+          from public.sellertray_installment_schedule_template_lines l where l.template_id=t.id
+        ) x
+      ) line
+    ) schedule
+    where schedule.allocated=p.subscription_amount+p.setup_amount and schedule.minimum_amount>=0
+  )
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'planVersionId',plan_id,'planName',display_name,'summary',merchant_summary,
+    'billingCycle',cycle,'currency',currency,'subscriptionAmount',subscription_amount,
+    'setupAmount',setup_amount,'totalAmount',total_amount,'templateId',template_id,
+    'templateName',template_name,'isDefault',is_default,'installments',installments
+  ) order by display_name,cycle,currency,is_default desc,template_name,template_id),'[]'::jsonb)
+  into v_options from offers;
+  return jsonb_build_object('tenantId',p_tenant_id,'branchId',v_branch.id,
+    'branchName',v_branch.name,'setupRequired',v_setup_required,'asOf',v_as_of,
+    'purchaseEnabled',false,'previewOnly',true,'options',v_options);
+end;
+$preview$;
+revoke all on function public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid)
+from public,anon,authenticated;
+grant execute on function public.get_sellertray_branch_purchase_preview_service(uuid,uuid,uuid) to service_role;
+
 commit;
