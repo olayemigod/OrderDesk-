@@ -144,6 +144,15 @@ jobs:
         run: |
           psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -v ON_ERROR_STOP=1 -f supabase/audits/c2-direct-write-surface-census.sql
 
+      # Committed synthetic fixtures are isolated by a fresh local-only replay.
+      # This additional replay is deliberately limited to the worker candidate
+      # and successors containing the dispatcher function.
+      - name: Verify concurrent Agreement Package worker in disposable database
+        timeout-minutes: 3
+        run: |
+          python3 supabase/tests/agreement_worker_concurrency.py
+          supabase db reset --local --no-seed
+
       # Must remain last before teardown. The fixture is visible across sessions.
       - name: Verify concurrent complimentary expiry in disposable database
         timeout-minutes: 2

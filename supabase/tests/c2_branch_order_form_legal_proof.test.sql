@@ -192,6 +192,22 @@ from c2_legal_proof_fixture f;
 
 -- CI agreement dispatcher fixture boundary (the concurrency runner commits
 -- this synthetic prefix only in the disposable database).
+select set_config('request.jwt.claim.role','',true);
+select set_config('request.jwt.claim.sub','',true);
+select set_config('request.jwt.claims',jsonb_build_object('role','authenticated','sub',outsider_id)::text,true)
+from c2_legal_proof_fixture;
+select extensions.throws_ok(
+ format('select public.get_sellertray_agreement_package_center(%L,%L)',tenant_id,owner_id),
+ '42501','Agreement access requires the current authenticated user',
+ 'JWT claims-only authenticated caller cannot impersonate another Business Owner')
+from c2_legal_proof_fixture;
+select set_config('request.jwt.claims','',true);
+select set_config('request.jwt.claim.role','service_role',true);
+select extensions.ok(
+ not has_function_privilege('anon','public.get_sellertray_agreement_package_center(uuid,uuid)','EXECUTE')
+ and has_function_privilege('authenticated','public.get_sellertray_agreement_package_center(uuid,uuid)','EXECUTE')
+ and has_function_privilege('service_role','public.get_sellertray_agreement_package_center(uuid,uuid)','EXECUTE'),
+ 'Merchant center retains authenticated self-read but denies anonymous execution');
 -- Private producer/worker proof. Keep this separate from the original
 -- manually registered exception so the existing compatibility assertions
 -- remain unchanged. No scheduler or hosted test identities are used.

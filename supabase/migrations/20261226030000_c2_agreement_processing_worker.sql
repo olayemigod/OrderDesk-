@@ -1651,7 +1651,7 @@ declare
 begin
   -- The existing authenticated direct-read grant must bind the supplied
   -- actor to the actual JWT, just as the verified service gateway does.
-  if current_setting('request.jwt.claim.role',true)='authenticated'
+  if (current_setting('role',true)='authenticated' or auth.role()='authenticated')
       and auth.uid() is distinct from p_actor_user_id then
     raise exception 'Agreement access requires the current authenticated user' using errcode='42501';
   end if;
