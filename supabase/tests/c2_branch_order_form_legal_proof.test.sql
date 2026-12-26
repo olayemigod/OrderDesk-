@@ -1903,6 +1903,116 @@ select extensions.ok((select jsonb_array_length(d->'branchObligations')=2
  (select public.get_sellertray_commercial_settlement_detail_internal(x.tenant_id,x.purchase) d) q),
  'Merchant billing projects the whole-order confirmation and both exact Branch settlements without a legacy billing reader');
 
+create function pg_temp.prove_recurring_addon_renewal() returns jsonb language plpgsql as $recurring_proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ v_branch uuid:=gen_random_uuid();
+ v_definition uuid:=gen_random_uuid();
+ v_version uuid:=gen_random_uuid();
+ v_price uuid:=gen_random_uuid();
+ v_order uuid;
+ v_form uuid;
+ v_package uuid;
+ v_term public.sellertray_branch_subscriptions%rowtype;
+ v_successor public.sellertray_branch_subscriptions%rowtype;
+ v_method uuid;
+ v_offer jsonb;
+ v_preview jsonb;
+ v_result jsonb;
+ v_cmd uuid:=gen_random_uuid();
+ v_assignment jsonb;
+ v_unpaid boolean;
+ v_omission_denied boolean:=false;
+ v_proof jsonb;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select method into strict v_method from earned;
+ begin
+   insert into public.branches(id,tenant_id,code,name,is_default,is_active)
+     values(v_branch,f.tenant_id,'ADDONEXP','Recurring add-on outlet',false,true);
+   insert into public.sellertray_addon_definitions(id,code,default_display_name,status,created_by_user_id)
+     values(v_definition,'c2_recurring_renewal','Recurring add-on','active',f.admin_id);
+   insert into public.sellertray_addon_versions(id,addon_definition_id,version,status,display_name,description,
+     allowed_billing_cycles,effective_from,change_reason,created_by_user_id,published_by_user_id,published_at)
+     values(v_version,v_definition,1,'published','Recurring add-on','Recurring add-on proof',array['yearly']::text[],
+       now()-interval '1 day','Synthetic add-on proof',f.admin_id,f.admin_id,now());
+   insert into public.sellertray_commercial_price_versions(id,price_kind,charge_type_code,addon_version_id,
+     billing_cycle,currency,gross_amount,effective_from,status,change_reason,created_by_user_id,approved_by_user_id,approved_at,price_scope)
+     values(v_price,'addon','addon',v_version,'yearly','NGN',2500,now()-interval '1 day','published',
+       'Synthetic recurring price',f.admin_id,f.admin_id,now(),'standard');
+   v_order:=(public.create_sellertray_c2_branch_commercial_order(f.tenant_id,'NGN',jsonb_build_array(
+     jsonb_build_object('branchId',v_branch,'planProfileVersionId',f.plan_version_id,'billingCycle','yearly',
+       'setupRequired',true,'addonSelections',jsonb_build_array(jsonb_build_object('addonVersionId',v_version,'billingCycle','yearly')))),
+     'addon-origin-'||left(f.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id)->>'commercialOrderId')::uuid;
+   for step in 1..2 loop
+     perform set_config('request.jwt.claim.role','service_role',true);
+     perform set_config('request.jwt.claim.sub','',true);
+     perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+     v_form:=public.issue_sellertray_commercial_order_form_admin(f.tenant_id,v_order,null,f.template_id,
+       'addon-form-'||step||'-'||left(f.tenant_id::text,8),null,'Recurring add-on proof',f.admin_id);
+     v_package:=public.create_sellertray_agreement_package(f.tenant_id,v_form,f.later_master_id);
+     perform set_config('request.jwt.claim.role','authenticated',true);
+     perform set_config('request.jwt.claim.sub',f.owner_id::text,true);
+     perform set_config('request.jwt.claims',jsonb_build_object('sub',f.owner_id,'role','authenticated','aal','aal2')::text,true);
+     perform public.confirm_sellertray_agreement_package_reviewed(f.tenant_id,v_form,v_package,
+       (select package_fingerprint from public.sellertray_agreement_packages where id=v_package),
+       'Business Owner','{"authority_confirmed":true}',gen_random_uuid(),f.owner_id);
+     perform set_config('request.jwt.claim.role','service_role',true);
+     perform set_config('request.jwt.claim.sub','',true);
+     perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+     if step=1 then
+       select s.* into strict v_term from public.sellertray_branch_subscriptions s
+         where s.tenant_id=f.tenant_id and s.commercial_order_id=v_order;
+       f.branch_id:=v_branch;
+       perform pg_temp.complete_c2_setup(f,v_order,gen_random_uuid(),'ADD');
+       set constraints public.c2_after_branch_readiness immediate;
+       v_unpaid:=not exists(select 1 from public.sellertray_branch_subscription_addons a where a.branch_subscription_id=v_term.id);
+       perform public.select_sellertray_commercial_payment_method(f.tenant_id,v_term.installment_obligation_id,v_method,gen_random_uuid(),f.admin_id);
+       perform public.record_sellertray_c2_direct_payment_confirmation(f.tenant_id,v_term.installment_obligation_id,v_method,
+         'addon-origin-payment-'||left(f.tenant_id::text,8),17500,now(),'Synthetic add-on payment','{}',gen_random_uuid(),f.admin_id);
+       set constraints public.c2_after_direct_confirmation immediate;
+       select s.* into strict v_term from public.sellertray_branch_subscriptions s where s.id=v_term.id;
+       select to_jsonb(a) into strict v_assignment from public.sellertray_branch_subscription_addons a
+         where a.tenant_id=f.tenant_id and a.branch_subscription_id=v_term.id;
+       v_preview:=public.get_sellertray_branch_purchase_preview_service(f.tenant_id,v_branch,f.owner_id);
+       select a into strict v_offer from jsonb_array_elements(v_preview->'renewal'->'options') a where a->>'isDefault'='true';
+       begin
+         perform sellertray_private.create_merchant_branch_renewal_internal(f.tenant_id,v_branch,v_term.id,
+           v_offer-'addonLines',gen_random_uuid(),f.owner_id);
+       exception when check_violation then v_omission_denied:=true;
+       end;
+       v_result:=sellertray_private.create_merchant_branch_renewal_internal(f.tenant_id,v_branch,v_term.id,v_offer,v_cmd,f.owner_id);
+       v_order:=(v_result->>'commercialOrderId')::uuid;
+     else
+       select s.* into strict v_successor from public.sellertray_branch_subscriptions s
+         where s.tenant_id=f.tenant_id and s.commercial_order_id=v_order;
+       perform public.select_sellertray_commercial_payment_method(f.tenant_id,v_successor.installment_obligation_id,v_method,gen_random_uuid(),f.admin_id);
+       perform public.record_sellertray_c2_direct_payment_confirmation(f.tenant_id,v_successor.installment_obligation_id,v_method,
+         'addon-renew-payment-'||left(f.tenant_id::text,8),12500,now(),'Synthetic add-on renewal payment','{}',gen_random_uuid(),f.admin_id);
+       set constraints public.c2_after_direct_confirmation immediate;
+     end if;
+   end loop;
+   v_proof:=jsonb_build_object('unpaidNoAddon',v_unpaid,'active',v_term.lifecycle_status='active',
+     'exactAssignment',v_assignment @> jsonb_build_object('branch_id',v_branch,'addon_version_id',v_version,
+       'entitlement_from',v_term.entitlement_period_start,'entitlement_until',v_term.entitlement_period_end),
+     'offer',(v_offer->>'totalAmount')::numeric=12500 and v_offer->'addonLines' @>
+       jsonb_build_array(jsonb_build_object('addonVersionId',v_version,'priceVersionId',v_price,'amount',2500)),
+     'omissionDenied',v_omission_denied,'exactTotal',(v_result->>'totalGrossAmount')::numeric=12500,
+     'replay',sellertray_private.create_merchant_branch_renewal_internal(f.tenant_id,v_branch,v_term.id,v_offer,v_cmd,f.owner_id)
+       @>jsonb_build_object('commercialOrderId',v_order,'idempotentReplay',true),
+     'pending',exists(select 1 from sellertray_private.prepaid_branch_renewals q
+       where q.successor_id=v_successor.id and q.predecessor_id=v_term.id and q.due_at=v_term.entitlement_period_end),
+     'noEarlyAddon',not exists(select 1 from public.sellertray_branch_subscription_addons a where a.branch_subscription_id=v_successor.id),
+     'historyUnchanged',v_assignment=(select to_jsonb(a) from public.sellertray_branch_subscription_addons a where a.branch_subscription_id=v_term.id));
+   raise exception 'Rollback recurring add-on proof' using errcode='ZX920';
+ exception when sqlstate 'ZX920' then return v_proof;
+ end;
+end;
+$recurring_proof$;
+select extensions.ok(pg_temp.prove_recurring_addon_renewal() @>
+ '{"unpaidNoAddon":true,"active":true,"exactAssignment":true,"offer":true,"omissionDenied":true,"exactTotal":true,"replay":true,"pending":true,"noEarlyAddon":true,"historyUnchanged":true}',
+ 'Paid recurring add-on assignment and exact same-plan renewal use signed lines without early or duplicate access');
+
 -- A second signed purchase renews only A. Its receipt cannot grant early access.
 create temp table renewal as select x.tenant_id,sa.id prior_id,sa.branch_id,sa.entitlement_period_end deadline,
  to_jsonb(sa) old_a,to_jsonb(sb) old_b,null::uuid purchase,null::uuid form_id,null::uuid package_id

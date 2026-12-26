@@ -2335,6 +2335,125 @@ begin
 end;
 $patch_plan_boundary$;
 
+-- Recurring paid add-on lines are materialized only after the canonical
+-- agreement, payment, setup and term transition succeed. Never reinterpret
+-- one-time purchases as recurring entitlements. The caller acquires the
+-- deterministic add-on command locks before the Branch lifecycle lock.
+create function sellertray_private.materialize_paid_recurring_addons_internal(
+ p_tenant_id uuid,p_term_id uuid,p_from timestamptz
+) returns void language plpgsql set search_path='' as $paid_addons$
+declare
+ v_term public.sellertray_branch_subscriptions%rowtype;
+ v_line record;
+begin
+ select s.* into strict v_term from public.sellertray_branch_subscriptions s
+ where s.tenant_id=p_tenant_id and s.id=p_term_id
+   and s.provenance_kind='commercial_order' and s.lifecycle_status='active'
+   and s.fully_settled_at is not null;
+ if p_from is null or p_from<v_term.entitlement_period_start or p_from>=v_term.entitlement_period_end then
+   raise exception 'Recurring add-on release requires an eligible paid term window' using errcode='23514';
+ end if;
+ for v_line in select l.* from public.sellertray_commercial_order_price_snapshots l
+   where l.tenant_id=p_tenant_id and l.commercial_order_id=v_term.commercial_order_id
+     and l.branch_id=v_term.branch_id and l.line_type='branch_addon'
+     and l.billing_cycle=v_term.billing_cycle order by l.id
+ loop
+   perform public.register_sellertray_branch_subscription_addon(p_tenant_id,v_term.id,
+     v_line.addon_version_id,v_line.billing_cycle,p_from,v_term.entitlement_period_end,
+     v_term.commercial_order_id,v_line.id,md5('sellertray-paid-addon|'||v_term.id::text||'|'||v_line.id::text)::uuid,
+     null,jsonb_build_object('source','paid_branch_settlement','orderLineId',v_line.id));
+ end loop;
+end;
+$paid_addons$;
+revoke all on function sellertray_private.materialize_paid_recurring_addons_internal(uuid,uuid,timestamptz)
+ from public,anon,authenticated,service_role;
+
+do $patch_paid_addons$
+declare
+ body text:=pg_get_functiondef('sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure);
+ branch_lock text:=' perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(''sellertray-branch-subscription|''||p_tenant_id::text||''|''||term.branch_id::text,0));';
+ restore_guard text:=' perform set_config(''sellertray.branch_subscription_mutation'',coalesce(previous_guard,''''),true);';
+begin
+ if length(body)-length(replace(body,branch_lock,''))<>length(branch_lock)
+   or length(body)-length(replace(body,restore_guard,''))<>length(restore_guard) then
+   raise exception 'Unexpected paid Branch add-on activation authority';
+ end if;
+ body:=replace(body,branch_lock,' if target=''active'' then
+   perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+     ''sellertray-branch-addon-command|''||md5(''sellertray-paid-addon|''||term.id::text||''|''||l.id::text)::uuid::text,0))
+   from public.sellertray_commercial_order_price_snapshots l
+   where l.tenant_id=p_tenant_id and l.commercial_order_id=term.commercial_order_id
+     and l.branch_id=term.branch_id and l.line_type=''branch_addon'' and l.billing_cycle=term.billing_cycle
+   order by l.id;
+ end if;
+'||branch_lock);
+ execute replace(body,restore_guard,' if target=''active'' and exists(select 1 from public.sellertray_commercial_order_price_snapshots l
+   where l.tenant_id=p_tenant_id and l.commercial_order_id=term.commercial_order_id
+     and l.branch_id=term.branch_id and l.line_type=''branch_addon'' and l.billing_cycle=term.billing_cycle) then
+   perform sellertray_private.materialize_paid_recurring_addons_internal(p_tenant_id,term.id,
+     case when term.lifecycle_status=''pending'' then first_at else checked_at end);
+ end if;
+'||restore_guard);
+end;
+$patch_paid_addons$;
+
+-- Exact same-plan recurring continuity only. A changed price, unavailable
+-- version, missing paid assignment, one-time line, or separate entitlement
+-- is not silently carried or dropped. NULL means a separate review is needed.
+create function sellertray_private.branch_recurring_renewal_lines_internal(
+ p_tenant_id uuid,p_predecessor_id uuid,p_as_of timestamptz
+) returns jsonb language plpgsql stable set search_path='' as $recurring_renewal$
+declare
+ v_term public.sellertray_branch_subscriptions%rowtype;
+ v_lines jsonb;
+ v_expected integer;
+ v_matched integer;
+begin
+ select s.* into v_term from public.sellertray_branch_subscriptions s
+ where s.tenant_id=p_tenant_id and s.id=p_predecessor_id
+   and s.provenance_kind='commercial_order' and s.lifecycle_status='active'
+   and s.fully_settled_at is not null;
+ if not found then return null; end if;
+ select count(*) into v_expected from public.sellertray_commercial_order_price_snapshots l
+ where l.tenant_id=p_tenant_id and l.commercial_order_id=v_term.commercial_order_id
+   and l.branch_id=v_term.branch_id and l.line_type='branch_addon';
+ if exists(select 1 from public.sellertray_branch_subscription_addons a
+   where a.tenant_id=p_tenant_id and a.branch_subscription_id=v_term.id
+     and a.entitlement_until>p_as_of
+     and (a.commercial_order_id is distinct from v_term.commercial_order_id
+       or not exists(select 1 from public.sellertray_commercial_order_price_snapshots l
+         where l.tenant_id=p_tenant_id and l.commercial_order_id=v_term.commercial_order_id
+           and l.branch_id=v_term.branch_id and l.line_type='branch_addon' and l.id=a.commercial_order_line_id))) then
+   return null;
+ end if;
+ select count(*),coalesce(jsonb_agg(jsonb_build_object('addonVersionId',l.addon_version_id,
+   'billingCycle',l.billing_cycle,'priceVersionId',l.source_price_version_id,'amount',l.gross_amount,
+   'displayName',l.description_snapshot) order by l.addon_version_id),'[]'::jsonb)
+ into v_matched,v_lines
+ from public.sellertray_commercial_order_price_snapshots l
+ join public.sellertray_addon_versions av on av.id=l.addon_version_id
+ join public.sellertray_addon_definitions ad on ad.id=av.addon_definition_id
+ where l.tenant_id=p_tenant_id and l.commercial_order_id=v_term.commercial_order_id
+   and l.branch_id=v_term.branch_id and l.line_type='branch_addon'
+   and l.billing_cycle=v_term.billing_cycle and l.quantity=1
+   and av.status='published' and ad.status='active'
+   and av.effective_from<=p_as_of and (av.effective_until is null or av.effective_until>v_term.entitlement_period_end)
+   and l.billing_cycle=any(av.allowed_billing_cycles)
+   and l.source_price_version_id=public.resolve_sellertray_commercial_v2_price_version(
+     p_tenant_id,'addon',null,l.addon_version_id,l.billing_cycle,l.currency,p_as_of)
+   and exists(select 1 from public.sellertray_branch_subscription_addons a
+     where a.tenant_id=p_tenant_id and a.branch_subscription_id=v_term.id
+       and a.branch_id=v_term.branch_id and a.commercial_order_id=v_term.commercial_order_id
+       and a.commercial_order_line_id=l.id and a.addon_version_id=l.addon_version_id
+       and a.billing_cycle=l.billing_cycle and a.entitlement_from<=clock_timestamp()
+       and a.entitlement_until=v_term.entitlement_period_end);
+ if v_expected<>v_matched then return null; end if;
+ return v_lines;
+end;
+$recurring_renewal$;
+revoke all on function sellertray_private.branch_recurring_renewal_lines_internal(uuid,uuid,timestamptz)
+ from public,anon,authenticated,service_role;
+
 -- Read-only exact renewal offers, independently of generic purchase comparison.
 create function sellertray_private.project_branch_renewal_internal(
  p_tenant_id uuid,p_branch_id uuid,p_options jsonb,p_setup_required boolean
@@ -2346,6 +2465,8 @@ declare
  v_now timestamptz:=clock_timestamp();
  v_count integer;
  v_options jsonb:='[]'::jsonb;
+ v_addons jsonb;
+ v_addon_total numeric;
  v_base jsonb:=jsonb_build_object('renewalEnabled',false,'options','[]'::jsonb);
 begin
  select count(*) into v_count from public.sellertray_branch_subscriptions s
@@ -2380,9 +2501,8 @@ begin
        and (s.entitlement_period_end is null or s.entitlement_period_end>v_now)) then
    return v_base||jsonb_build_object('status','renewal_pending');
  end if;
- if p_setup_required or exists(select 1 from public.sellertray_commercial_order_price_snapshots l
-   where l.tenant_id=p_tenant_id and l.commercial_order_id=v_prior.commercial_order_id
-     and l.branch_id=p_branch_id and l.line_type='branch_addon') then
+ v_addons:=sellertray_private.branch_recurring_renewal_lines_internal(p_tenant_id,v_prior.id,now());
+ if p_setup_required or v_addons is null then
    return v_base||jsonb_build_object('status','subscription_review');
  end if;
  select d.* into v_decision from sellertray_private.branch_renewal_price_decisions d
@@ -2398,6 +2518,16 @@ begin
        and a->>'planVersionId'=v_decision.plan_impact->>'targetPlanVersionId'
        and v_decision.plan_impact=sellertray_private.branch_scoped_plan_impact_internal(
          p_tenant_id,v_prior.id,(a->>'planVersionId')::uuid)));
+ if jsonb_array_length(v_addons)>0 then
+   select sum((a->>'amount')::numeric) into v_addon_total from jsonb_array_elements(v_addons) a;
+   select coalesce(jsonb_agg(
+     jsonb_set(a||jsonb_build_object('addonLines',v_addons,'addonAmount',v_addon_total,
+       'totalAmount',(a->>'totalAmount')::numeric+v_addon_total),'{installments,0,amount}',
+       to_jsonb((a->>'totalAmount')::numeric+v_addon_total)) order by a->>'templateId'),'[]'::jsonb)
+   into v_options from jsonb_array_elements(v_options) a
+   where a->>'planVersionId'=v_prior.plan_profile_version_id::text
+     and (a#>>'{installments,0,percentage}')::numeric=100;
+ end if;
  return v_base||jsonb_build_object('status',case when jsonb_array_length(v_options)>0 then 'offer_available'
    else 'subscriber_treatment_required' end,'options',v_options,'planMigrationImpact',
    case when exists(select 1 from jsonb_array_elements(v_options) a
@@ -2614,6 +2744,8 @@ declare
   v_policy_id uuid;
   v_prior public.sellertray_branch_subscriptions%rowtype;
   v_prior_price uuid;
+  v_renewal_addons jsonb;
+  v_actual_addons jsonb;
   v_eligibility_at timestamptz;
   v_price_decision sellertray_private.branch_renewal_price_decisions%rowtype;
 begin
@@ -2642,6 +2774,9 @@ begin
   if p_predecessor_id is not null then
     v_commitment:=jsonb_build_array(v_commitment->0||jsonb_build_object(
       'supersedesBranchSubscriptionId',p_predecessor_id));
+    if jsonb_typeof(p_offer->'addonLines')='array' and jsonb_array_length(p_offer->'addonLines')>0 then
+      v_commitment:=jsonb_build_array(v_commitment->0||jsonb_build_object('addonSelections',p_offer->'addonLines'));
+    end if;
   end if;
   perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
     'sellertray-c2-commercial-order|'||p_tenant_id::text||'|'||p_command_id::text,0));
@@ -2691,13 +2826,14 @@ begin
       where l.tenant_id=p_tenant_id and l.commercial_order_id=v_prior.commercial_order_id
         and l.id=v_prior.commercial_order_line_id and l.branch_id=p_branch_id
         and l.line_type='branch_subscription' and l.currency=p_offer->>'currency';
+    v_renewal_addons:=sellertray_private.branch_recurring_renewal_lines_internal(p_tenant_id,p_predecessor_id,now());
     if v_prior_price is null
       or v_prior.billing_cycle is distinct from p_offer->>'billingCycle'
       or nullif(p_offer->>'setupPriceVersionId','') is not null
       or public.sellertray_branch_requires_commercial_setup(p_tenant_id,p_branch_id,null)
-      or exists(select 1 from public.sellertray_commercial_order_price_snapshots l
-        where l.tenant_id=p_tenant_id and l.commercial_order_id=v_prior.commercial_order_id
-          and l.branch_id=p_branch_id and l.line_type='branch_addon') then
+      or v_renewal_addons is null
+      or v_renewal_addons is distinct from coalesce(p_offer->'addonLines','[]'::jsonb)
+      or (jsonb_array_length(v_renewal_addons)>0 and v_prior.plan_profile_version_id::text is distinct from p_offer->>'planVersionId') then
       raise exception 'Renewal requires governed subscriber treatment for changed terms or add-ons' using errcode='23514';
     end if;
     if v_prior.plan_profile_version_id::text is distinct from p_offer->>'planVersionId'
@@ -2768,6 +2904,11 @@ begin
     from public.sellertray_commercial_installment_schedule s
     join public.sellertray_commercial_orders o on o.tenant_id=s.tenant_id and o.id=v_order_id
     where s.tenant_id=p_tenant_id and s.installment_obligation_id=v_obligation_id;
+  select coalesce(jsonb_agg(jsonb_build_object('addonVersionId',l.addon_version_id,
+    'billingCycle',l.billing_cycle,'priceVersionId',l.source_price_version_id,'amount',l.gross_amount,
+    'displayName',l.description_snapshot) order by l.addon_version_id),'[]'::jsonb) into v_actual_addons
+  from public.sellertray_commercial_order_price_snapshots l
+  where l.tenant_id=p_tenant_id and l.commercial_order_id=v_order_id and l.branch_id=p_branch_id and l.line_type='branch_addon';
   -- Check the persisted commercial authority, not merely the preview. Any
   -- difference (including a concurrent configuration publication) aborts
   -- the entire purchase and its processing registration.
@@ -2776,6 +2917,7 @@ begin
     or v_policy_id is distinct from (p_offer->>'installmentPolicyVersionId')::uuid
     or (v_result->>'totalGrossAmount')::numeric is distinct from (p_offer->>'totalAmount')::numeric
     or v_actual_schedule is distinct from p_offer->'installments'
+    or v_actual_addons is distinct from coalesce(p_offer->'addonLines','[]'::jsonb)
     or v_result->'subjects'->0->>'installmentTemplateId' is distinct from p_offer->>'templateId' then
     raise exception 'Branch offer changed during purchase preparation; refresh and review current commercial terms' using errcode='23514';
   end if;

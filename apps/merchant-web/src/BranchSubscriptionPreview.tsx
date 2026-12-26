@@ -75,7 +75,9 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
         {rows(record(renewal.planMigrationImpact).limitChanges).map((change, index) => <p key={index}>{text(change.name)}: {change.priorUnlimited === true ? 'Unlimited' : String(change.priorLimit ?? 'Not specified')} → {change.targetUnlimited === true ? 'Unlimited' : String(change.targetLimit ?? 'Not specified')}</p>)}
       </div> : null}
       {rows(renewal.options).map((offer) => <div className="access-card" key={[offer.planVersionId,offer.templateId,offer.currency].map(text).join(':')}>
-        <span>{text(offer.planName)} · {text(offer.templateName)}</span>
+        <div><span>{text(offer.planName)} · {text(offer.templateName)}</span>
+          {rows(offer.addonLines).map((addon) => <p className="muted" key={text(addon.addonVersionId)}>{text(addon.displayName)} · {money(addon.amount,text(offer.currency))}</p>)}
+        </div>
         <strong>{money(offer.totalAmount,text(offer.currency))}</strong>
       </div>)}
     </section>
