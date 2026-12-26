@@ -889,6 +889,71 @@ select extensions.is(
  '[]'::jsonb,
  'Legacy Admin billing reader ignores a native Branch installment obligation');
 
+-- An exhausted historical queue must recognize already confirmed legal
+-- evidence, even after another Master becomes current. Never reissue,
+-- consume an attempt, or change the registered pending Branch term.
+create function pg_temp.prove_confirmed_retry_exhaustion() returns jsonb
+language plpgsql as $proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ v_order uuid;
+ v_processing uuid;
+ v_before jsonb;
+ v_after jsonb;
+ v_result jsonb;
+ v_proof jsonb;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ v_order:=(f.order_result->>'commercialOrderId')::uuid;
+ begin
+   select id into strict v_processing
+     from public.sellertray_agreement_package_processing
+     where tenant_id=f.tenant_id and commercial_order_id=v_order
+       and installment_obligation_id is null;
+   update public.sellertray_agreement_package_processing
+     set status='retryable',attempt_count=8,next_retry_at=now()-interval '1 second',resolved_at=null
+     where id=v_processing;
+   select jsonb_build_object(
+     'forms',(select jsonb_agg(to_jsonb(o) order by o.id) from public.sellertray_commercial_order_forms o
+       where o.tenant_id=f.tenant_id and o.commercial_order_id=v_order),
+     'packages',(select jsonb_agg(to_jsonb(p) order by p.id) from public.sellertray_agreement_packages p
+       where p.tenant_id=f.tenant_id and p.commercial_order_id=v_order),
+     'confirmations',(select jsonb_agg(to_jsonb(c) order by c.id) from public.sellertray_order_form_confirmations c
+       where c.tenant_id=f.tenant_id and c.order_form_id=f.form_id),
+     'terms',(select jsonb_agg(to_jsonb(s) order by s.id) from public.sellertray_branch_subscriptions s
+       where s.tenant_id=f.tenant_id and s.commercial_order_id=v_order),
+     'legacy',(select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id)
+   ) into v_before;
+   v_result:=sellertray_private.process_next_agreement_package_internal(f.tenant_id);
+   select jsonb_build_object(
+     'forms',(select jsonb_agg(to_jsonb(o) order by o.id) from public.sellertray_commercial_order_forms o
+       where o.tenant_id=f.tenant_id and o.commercial_order_id=v_order),
+     'packages',(select jsonb_agg(to_jsonb(p) order by p.id) from public.sellertray_agreement_packages p
+       where p.tenant_id=f.tenant_id and p.commercial_order_id=v_order),
+     'confirmations',(select jsonb_agg(to_jsonb(c) order by c.id) from public.sellertray_order_form_confirmations c
+       where c.tenant_id=f.tenant_id and c.order_form_id=f.form_id),
+     'terms',(select jsonb_agg(to_jsonb(s) order by s.id) from public.sellertray_branch_subscriptions s
+       where s.tenant_id=f.tenant_id and s.commercial_order_id=v_order),
+     'legacy',(select to_jsonb(t) from public.tenant_subscriptions t where t.tenant_id=f.tenant_id)
+   ) into v_after;
+   v_proof:=jsonb_build_object(
+     'resolved',v_result @> '{"processed":1,"processingStatus":"resolved"}'
+       and v_result->>'processingId'=v_processing::text,
+     'noNewAttempt',(select attempt_count=8 and status='resolved' and next_retry_at is null
+       and resolved_at is not null and last_result_code='existing_confirmation_verified'
+       from public.sellertray_agreement_package_processing where id=v_processing),
+     'evidenceUnchanged',v_before=v_after,
+     'noSecondWork',sellertray_private.process_next_agreement_package_internal(f.tenant_id) @> '{"processed":0}'
+   );
+   raise exception 'Rollback confirmed exhausted retry proof' using errcode='ZX912';
+ exception when sqlstate 'ZX912' then return v_proof;
+ end;
+end;
+$proof$;
+select extensions.ok(pg_temp.prove_confirmed_retry_exhaustion() @>
+ '{"resolved":true,"noNewAttempt":true,"evidenceUnchanged":true,"noSecondWork":true}',
+ 'Confirmed purchase at retry limit resolves without reissuance, new attempt or change to legal/entitlement history');
+
 -- Configure a versioned ProcessEdge payment method in the rollback-only
 -- fixture, then select and confirm payment through the native governed RPCs.
 insert into public.sellertray_commercial_payment_method_versions(
