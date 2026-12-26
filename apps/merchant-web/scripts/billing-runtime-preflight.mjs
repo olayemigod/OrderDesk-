@@ -60,6 +60,8 @@ const workerMigration = await readFile(path.resolve(root, '../../supabase/migrat
 const commercialGateway = await readFile(path.resolve(root, '../../supabase/functions/commercial-billing/index.ts'), 'utf8');
 expect(!/^\$function\$$/m.test(workerMigration) && !/^as \$$/im.test(workerMigration),
   'Every copied PostgreSQL function definition must retain its terminating semicolon and valid dollar quote');
+expect(billing.includes('<SellerTraySelect value={methodDrafts[branch.obligationId]') && !/<\s*select\b/.test(billing),
+  'Branch commercial method selector must use the shared SellerTray control');
 expect(billing.includes("action: 'select_payment_method'") && billing.includes('window.sessionStorage.setItem(storageKey, commandId)')
   && billing.includes('branch.paymentMethodChangeBlocked') && billing.includes('branch.availablePaymentMethods'),
   'Branch payment selection uses server-published methods and stable command identities');

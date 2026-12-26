@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage, supabase } from './supabase';
+import { SellerTraySelect } from './SellerTrayElements';
 import SellerTrayInitialPurchase from './SellerTrayInitialPurchase';
 import PurchaseRecoveryRequest from './PurchaseRecoveryRequest';
 
@@ -251,12 +252,12 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
             {!closed && paymentReady && branch.outstandingAmount >= 0.005 ? <div className="page-stack">
               {center.canPay && branch.availablePaymentMethods.length > 0 && !branch.paymentMethodChangeBlocked ? <div className="access-card">
                 <label style={{ flex: 1 }}>Payment method for {branch.branchName}
-                  <select value={methodDrafts[branch.obligationId] ?? (branch.availablePaymentMethods.some((method) => method.id === branch.selectedMethodId) ? branch.selectedMethodId ?? '' : '')}
+                  <SellerTraySelect value={methodDrafts[branch.obligationId] ?? (branch.availablePaymentMethods.some((method) => method.id === branch.selectedMethodId) ? branch.selectedMethodId ?? '' : '')}
                     disabled={loading || selectingMethod !== null || payingOrderId !== null}
                     onChange={(event) => setMethodDrafts((current) => ({ ...current, [branch.obligationId]: event.target.value }))}>
                     <option value="">Choose a payment method</option>
                     {branch.availablePaymentMethods.map((method) => <option key={method.id} value={method.id}>{method.displayName}</option>)}
-                  </select>
+                  </SellerTraySelect>
                 </label>
                 <button type="button" className="secondary-button"
                   disabled={loading || selectingMethod !== null || payingOrderId !== null || !methodDrafts[branch.obligationId] || methodDrafts[branch.obligationId] === branch.selectedMethodId}
