@@ -26,6 +26,7 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
     subscription_review: 'This Branch needs a subscription review before renewal.',
     renewal_pending: 'A renewal commitment already exists. Review it in your billing records.',
     subscriber_treatment_required: 'No approved renewal offer is currently available. Contact support to review your subscription terms.',
+    recovery_offer_available: 'This Branch subscription has expired. Review the available offer to restore access. A new term starts after verified settlement and agreement confirmation; the expired period is not backdated.',
     offer_available: 'These are the currently approved renewal offers for this Branch, including any authorised retained subscription price.',
   };
   const due = typeof renewal.renewalDueAt === 'string' ? new Date(renewal.renewalDueAt) : null;
@@ -67,8 +68,8 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
     {preview ? <><section className="panel page-stack">
       <h3>Branch renewal preview</h3>
       <p>{renewalMessages[text(renewal.status)] || 'Renewal status is unavailable.'}</p>
-      {due && Number.isFinite(due.getTime()) ? <p className="muted">Current term ends: {due.toLocaleDateString('en-NG')}</p> : null}
-      {renewal.currentSubscriptionAmount != null ? <p>Current subscription: {money(renewal.currentSubscriptionAmount,text(renewal.currency))}</p> : null}
+      {due && Number.isFinite(due.getTime()) ? <p className="muted">{renewal.expiredRecovery === true ? 'Previous term ended:' : 'Current term ends:'} {due.toLocaleDateString('en-NG')}</p> : null}
+      {renewal.currentSubscriptionAmount != null ? <p>{renewal.expiredRecovery === true ? 'Previous subscription:' : 'Current subscription:'} {money(renewal.currentSubscriptionAmount,text(renewal.currency))}</p> : null}
       {record(renewal.planMigrationImpact).targetPlanVersionId ? <div className="role-lock">
         <strong>Approved change at your next renewal</strong>
         <p className="muted">Your current plan remains unchanged until the term ends. No historical records will be removed. Usage verification is not yet available for restrictive changes.</p>
@@ -83,7 +84,7 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
     </section>
     <section className="panel page-stack">
       <h3>Current Branch usage evidence</h3>
-      <p className="muted">Recorded activity and current configuration only. These figures are not commercial quota balances. Report export usage is not connected.</p>
+      <p className="muted">Recorded activity and current configuration only. These figures are not commercial quota balances. Report export usage is not connected.{renewal.expiredRecovery === true ? ' Current-term activity is unavailable while the Branch subscription is expired.' : ''}</p>
       <div className="settings-grid two">
         {[
           ['Staff with Branch access',usage.staffWithReadAccess],

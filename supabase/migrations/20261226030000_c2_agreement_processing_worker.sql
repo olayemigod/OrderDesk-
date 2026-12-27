@@ -2040,6 +2040,7 @@ declare
   v_existing sellertray_private.branch_renewal_price_decisions%rowtype;
   v_revision integer;
   v_id uuid;
+  v_recovery boolean:=false;
 begin
   if v_actor is null or v_claims->>'sub' is distinct from v_actor::text
     or v_claims->>'role' is distinct from 'authenticated'
@@ -2070,14 +2071,24 @@ begin
   select s.* into v_prior from public.sellertray_branch_subscriptions s
     where s.tenant_id=p_tenant_id and s.id=p_predecessor_id for share;
   if not found or v_prior.provenance_kind is distinct from 'commercial_order'
-    or v_prior.lifecycle_status is distinct from 'active' or v_prior.fully_settled_at is null
-    or v_prior.entitlement_period_start is null or v_prior.entitlement_period_start>clock_timestamp()
-    or v_prior.entitlement_period_end is null or v_prior.entitlement_period_end<=clock_timestamp() then
+    or v_prior.fully_settled_at is null or v_prior.entitlement_period_start is null
+    or v_prior.entitlement_period_start>clock_timestamp() or v_prior.entitlement_period_end is null then
+    raise exception 'Renewal price decision requires an active fully settled native subscription' using errcode='23514';
+  end if;
+  v_recovery:=v_prior.entitlement_period_end<=clock_timestamp();
+  if (not v_recovery and v_prior.lifecycle_status is distinct from 'active')
+    or (v_recovery and not sellertray_private.branch_expired_recovery_eligible_internal(
+      p_tenant_id,p_predecessor_id,clock_timestamp())) then
     raise exception 'Renewal price decision requires an active fully settled native subscription' using errcode='23514';
   end if;
   select l.currency into strict v_currency from public.sellertray_commercial_order_price_snapshots l
     where l.tenant_id=p_tenant_id and l.commercial_order_id=v_prior.commercial_order_id
       and l.id=v_prior.commercial_order_line_id and l.branch_id=v_prior.branch_id and l.line_type='branch_subscription';
+  if v_recovery and (p_reviewed_impact is not null or (p_price_version_id is not null
+      and p_price_version_id is distinct from public.resolve_sellertray_commercial_v2_price_version(
+        p_tenant_id,'subscription',v_prior.plan_profile_version_id,null,v_prior.billing_cycle,v_currency,now()))) then
+    raise exception 'Expired subscription price review requires the current governed same-plan price' using errcode='23514';
+  end if;
   if p_reviewed_impact is not null then
     if not coalesce(public.platform_admin_has_capability(v_actor,'admin.plans.manage',p_tenant_id,now()),false) then
       raise exception 'Verified scoped plan management authority is required' using errcode='42501';
@@ -2397,6 +2408,70 @@ begin
 end;
 $patch_paid_addons$;
 
+-- A fresh paid term may follow a naturally expired paid native term. Neither
+-- elapsed provisional access nor elapsed security suspension is a renewal
+-- entitlement. The effective event history, not a raw lifecycle label, decides.
+-- The optional successor is only the exact pending term being reconciled.
+create function sellertray_private.branch_expired_recovery_eligible_internal(
+ p_tenant_id uuid,p_predecessor_id uuid,p_as_of timestamptz,p_successor_id uuid default null
+) returns boolean language sql stable set search_path='' as $expired_recovery$
+ select exists(
+   select 1 from public.sellertray_branch_subscriptions s
+   join public.tenants t on t.id=s.tenant_id and t.retired_at is null
+   join public.branches b on b.tenant_id=s.tenant_id and b.id=s.branch_id and b.is_active
+   where s.tenant_id=p_tenant_id and s.id=p_predecessor_id
+     and s.provenance_kind='commercial_order' and s.lifecycle_status in ('active','expired')
+     and s.fully_settled_at is not null and s.entitlement_period_start is not null
+     and s.entitlement_period_end<=p_as_of and s.entitlement_period_end=s.expected_full_term_end
+     and public.sellertray_branch_subscription_effective_status(s.id,s.entitlement_period_end-interval '1 microsecond')='active'
+     and public.sellertray_branch_subscription_effective_status(s.id,p_as_of)='expired'
+     and not exists(select 1 from public.tenant_subscriptions ts
+       where ts.tenant_id=s.tenant_id and ts.status='suspended')
+     and not exists(select 1 from public.sellertray_commercial_purchase_cancellations c
+       where c.tenant_id=s.tenant_id and c.commercial_order_id=s.commercial_order_id)
+     and not exists(select 1 from public.sellertray_branch_subscriptions other
+       where other.tenant_id=s.tenant_id and other.branch_id=s.branch_id and other.id<>s.id
+         and other.id is distinct from p_successor_id and other.lifecycle_status<>'cancelled'
+         and (other.entitlement_period_start>=s.entitlement_period_start
+           or other.committed_at>s.committed_at or other.lifecycle_status in ('pending','provisional','suspended')))
+     and not exists(select 1 from public.sellertray_branch_commercial_order_subjects subject
+       where subject.tenant_id=s.tenant_id and subject.branch_id=s.branch_id
+         and subject.commercial_order_id<>s.commercial_order_id
+         and not exists(select 1 from public.sellertray_commercial_purchase_cancellations c
+           where c.tenant_id=subject.tenant_id and c.commercial_order_id=subject.commercial_order_id)
+         and not exists(select 1 from public.sellertray_branch_subscriptions registered
+           where registered.tenant_id=subject.tenant_id and registered.branch_id=subject.branch_id
+             and registered.commercial_order_id=subject.commercial_order_id))
+ );
+$expired_recovery$;
+revoke all on function sellertray_private.branch_expired_recovery_eligible_internal(uuid,uuid,timestamptz,uuid)
+ from public,anon,authenticated,service_role;
+
+-- Apply these prerequisites again under the existing reconciliation locks.
+-- A late, unqueued renewal cannot backdate to a missed anniversary, release
+-- provisional entitlement, or treat an expired suspension as a paid renewal.
+do $patch_expired_recovery$
+declare
+ body text:=pg_get_functiondef('sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure);
+ anchor text:='     if prior.plan_profile_version_id is distinct from term.plan_profile_version_id then';
+begin
+ if length(body)-length(replace(body,anchor,''))<>length(anchor) then
+   raise exception 'Unexpected expired Branch recovery authority';
+ end if;
+ execute replace(body,anchor,'     if queued_at is not null and queued_at<=checked_at
+       and public.sellertray_branch_subscription_effective_status(prior.id,queued_at-interval ''1 microsecond'') is distinct from ''active'' then
+       return summary||jsonb_build_object(''outcome'',''renewal_review'');
+     end if;
+     if queued_at is null and prior.entitlement_period_end<=checked_at
+       and (not sellertray_private.branch_expired_recovery_eligible_internal(p_tenant_id,prior.id,checked_at,term.id)
+         or target<>''active'' or term.setup_required or prior.plan_profile_version_id<>term.plan_profile_version_id
+         or prior.billing_cycle<>term.billing_cycle) then
+       return summary||jsonb_build_object(''outcome'',''renewal_review'');
+     end if;
+'||anchor);
+end;
+$patch_expired_recovery$;
+
 -- Exact same-plan recurring continuity only. A changed price, unavailable
 -- version, missing paid assignment, one-time line, or separate entitlement
 -- is not silently carried or dropped. NULL means a separate review is needed.
@@ -2411,15 +2486,16 @@ declare
 begin
  select s.* into v_term from public.sellertray_branch_subscriptions s
  where s.tenant_id=p_tenant_id and s.id=p_predecessor_id
-   and s.provenance_kind='commercial_order' and s.lifecycle_status='active'
-   and s.fully_settled_at is not null;
+   and s.provenance_kind='commercial_order' and s.fully_settled_at is not null
+   and (s.lifecycle_status='active' or (s.lifecycle_status='expired'
+      and s.entitlement_period_end<=clock_timestamp()));
  if not found then return null; end if;
  select count(*) into v_expected from public.sellertray_commercial_order_price_snapshots l
  where l.tenant_id=p_tenant_id and l.commercial_order_id=v_term.commercial_order_id
    and l.branch_id=v_term.branch_id and l.line_type='branch_addon';
  if exists(select 1 from public.sellertray_branch_subscription_addons a
    where a.tenant_id=p_tenant_id and a.branch_subscription_id=v_term.id
-     and a.entitlement_until>p_as_of
+     and a.entitlement_until>least(p_as_of,v_term.entitlement_period_end-interval '1 microsecond')
      and (a.commercial_order_id is distinct from v_term.commercial_order_id
        or not exists(select 1 from public.sellertray_commercial_order_price_snapshots l
          where l.tenant_id=p_tenant_id and l.commercial_order_id=v_term.commercial_order_id
@@ -2437,7 +2513,7 @@ begin
    and l.branch_id=v_term.branch_id and l.line_type='branch_addon'
    and l.billing_cycle=v_term.billing_cycle and l.quantity=1
    and av.status='published' and ad.status='active'
-   and av.effective_from<=p_as_of and (av.effective_until is null or av.effective_until>v_term.entitlement_period_end)
+   and av.effective_from<=p_as_of and (av.effective_until is null or av.effective_until>greatest(p_as_of,v_term.entitlement_period_end))
    and l.billing_cycle=any(av.allowed_billing_cycles)
    and l.source_price_version_id=public.resolve_sellertray_commercial_v2_price_version(
      p_tenant_id,'addon',null,l.addon_version_id,l.billing_cycle,l.currency,p_as_of)
@@ -2464,6 +2540,7 @@ declare
  v_decision sellertray_private.branch_renewal_price_decisions%rowtype;
  v_now timestamptz:=clock_timestamp();
  v_count integer;
+ v_recovery boolean:=false;
  v_options jsonb:='[]'::jsonb;
  v_addons jsonb;
  v_addon_total numeric;
@@ -2472,15 +2549,26 @@ begin
  select count(*) into v_count from public.sellertray_branch_subscriptions s
  where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.lifecycle_status='active'
    and s.entitlement_period_start<=v_now and s.entitlement_period_end>v_now;
- if v_count<>1 then
+ if v_count=1 then
+   select s.* into strict v_prior from public.sellertray_branch_subscriptions s
+   where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.lifecycle_status='active'
+     and s.entitlement_period_start<=v_now and s.entitlement_period_end>v_now;
+ elsif v_count=0 then
+   -- Use the most recent completed interval, never an older historical plan
+   -- when a later term or a conflicting pending purchase exists.
+   select s.* into v_prior from public.sellertray_branch_subscriptions s
+   where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id
+     and s.lifecycle_status<>'cancelled' and s.entitlement_period_end<=v_now
+   order by s.entitlement_period_end desc,s.committed_at desc,s.id limit 1;
+   v_recovery:=found;
+ end if;
+ if v_prior.id is null then
    return v_base||jsonb_build_object('status',case when exists(
      select 1 from public.sellertray_branch_subscriptions s where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id)
      then 'subscription_review' else 'no_subscription' end);
  end if;
- select s.* into strict v_prior from public.sellertray_branch_subscriptions s
- where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.lifecycle_status='active'
-   and s.entitlement_period_start<=v_now and s.entitlement_period_end>v_now;
- v_base:=v_base||jsonb_build_object('predecessorId',v_prior.id,'renewalDueAt',v_prior.entitlement_period_end);
+ v_base:=v_base||jsonb_build_object('predecessorId',v_prior.id,'renewalDueAt',v_prior.entitlement_period_end,
+   'expiredRecovery',v_recovery);
  if v_prior.provenance_kind is distinct from 'commercial_order' or v_prior.fully_settled_at is null then
    return v_base||jsonb_build_object('status','subscription_review');
  end if;
@@ -2500,6 +2588,9 @@ begin
        and s.lifecycle_status in ('pending','provisional','active')
        and (s.entitlement_period_end is null or s.entitlement_period_end>v_now)) then
    return v_base||jsonb_build_object('status','renewal_pending');
+ end if;
+ if v_recovery and not sellertray_private.branch_expired_recovery_eligible_internal(p_tenant_id,v_prior.id,v_now) then
+   return v_base||jsonb_build_object('status','subscription_review');
  end if;
  v_addons:=sellertray_private.branch_recurring_renewal_lines_internal(p_tenant_id,v_prior.id,now());
  if p_setup_required or v_addons is null then
@@ -2528,7 +2619,18 @@ begin
    where a->>'planVersionId'=v_prior.plan_profile_version_id::text
      and (a#>>'{installments,0,percentage}')::numeric=100;
  end if;
- return v_base||jsonb_build_object('status',case when jsonb_array_length(v_options)>0 then 'offer_available'
+ if v_recovery then
+   -- Fresh access at settlement; no invented backdated debt, plan migration,
+   -- or automatic grandfathering after a lapse. Changed terms still need review.
+   select coalesce(jsonb_agg(a||jsonb_build_object('termStartPolicy','after_verified_settlement')
+     order by a->>'templateId'),'[]'::jsonb) into v_options
+   from jsonb_array_elements(v_options) a
+   where a->>'planVersionId'=v_prior.plan_profile_version_id::text
+     and a->>'subscriptionPriceVersionId'=public.resolve_sellertray_commercial_v2_price_version(
+       p_tenant_id,'subscription',v_prior.plan_profile_version_id,null,v_prior.billing_cycle,v_price.currency,now())::text;
+ end if;
+ return v_base||jsonb_build_object('status',case when jsonb_array_length(v_options)>0 then
+     case when v_recovery then 'recovery_offer_available' else 'offer_available' end
    else 'subscriber_treatment_required' end,'options',v_options,'planMigrationImpact',
    case when exists(select 1 from jsonb_array_elements(v_options) a
      where a->>'subscriptionPriceVersionId'=v_decision.price_version_id::text) then v_decision.plan_impact else null end);
@@ -2747,6 +2849,7 @@ declare
   v_renewal_addons jsonb;
   v_actual_addons jsonb;
   v_eligibility_at timestamptz;
+  v_recovery boolean:=false;
   v_price_decision sellertray_private.branch_renewal_price_decisions%rowtype;
 begin
   if p_tenant_id is null or p_branch_id is null or p_command_id is null
@@ -2806,7 +2909,8 @@ begin
     -- same plan/cycle, fulfilled setup and a currently allowed single
     -- full-payment offer. A changed price requires an explicit decision.
     -- Explicit eligible prior-price grandfathering uses the canonical snapshot.
-    -- Plan migration, add-ons and expired/provisional terms remain separate.
+    -- An expired paid term uses the same exact offer path but starts anew only
+    -- after settlement. Provisional/suspended terms require separate review.
     select s.* into v_prior from public.sellertray_branch_subscriptions s
       where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.id=p_predecessor_id
       for share;
@@ -2814,12 +2918,19 @@ begin
     -- The transaction start can precede a settlement in this transaction;
     -- pricing/order snapshots still use the canonical creator's own clock.
     v_eligibility_at:=clock_timestamp();
-    if not found or v_prior.lifecycle_status is distinct from 'active'
-      or v_prior.provenance_kind is distinct from 'commercial_order'
+    if not found or v_prior.provenance_kind is distinct from 'commercial_order'
       or v_prior.fully_settled_at is null or v_prior.entitlement_period_end is null
-      or v_prior.entitlement_period_end<=v_eligibility_at or v_prior.entitlement_period_start is null
-      or v_prior.entitlement_period_start>v_eligibility_at then
+      or v_prior.entitlement_period_start is null or v_prior.entitlement_period_start>v_eligibility_at
+      or (v_prior.entitlement_period_end>v_eligibility_at and v_prior.lifecycle_status is distinct from 'active')
+      or (v_prior.entitlement_period_end<=v_eligibility_at and v_prior.lifecycle_status not in ('active','expired')) then
       raise exception 'Renewal requires the exact active fully settled Branch subscription' using errcode='23514';
+    end if;
+    v_recovery:=v_prior.entitlement_period_end<=v_eligibility_at;
+    if v_recovery and (
+      p_offer->>'termStartPolicy' is distinct from 'after_verified_settlement'
+      or v_prior.plan_profile_version_id::text is distinct from p_offer->>'planVersionId'
+      or not sellertray_private.branch_expired_recovery_eligible_internal(p_tenant_id,p_predecessor_id,v_eligibility_at)) then
+      raise exception 'Expired Branch subscription requires an eligible freshly reviewed recovery offer' using errcode='23514';
     end if;
     select l.source_price_version_id into v_prior_price
       from public.sellertray_commercial_order_price_snapshots l

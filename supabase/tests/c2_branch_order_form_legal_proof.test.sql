@@ -2050,6 +2050,191 @@ select extensions.ok(pg_temp.prove_recurring_addon_renewal() @>
 create temp table renewal as select x.tenant_id,sa.id prior_id,sa.branch_id,sa.entitlement_period_end deadline,
  to_jsonb(sa) old_a,to_jsonb(sb) old_b,null::uuid purchase,null::uuid form_id,null::uuid package_id
  from expansion x join expansion_terms sa on sa.branch_id=x.a join expansion_terms sb on sb.branch_id=x.b;
+-- Qualify late recovery independently from prepaid renewal. Only candidate
+-- eligibility/reconciliation clocks are advanced inside a rolled-back
+-- subtransaction; existing payment, setup, agreement and term validators stay
+-- enabled. No injectable clock ships in the candidate.
+create function pg_temp.c2_recovery_event_time() returns trigger language plpgsql as $event$
+begin
+ new.recorded_at:=current_setting('test.c2_recovery_at')::timestamptz;
+ return new;
+end;
+$event$;
+create function pg_temp.prove_expired_branch_recovery(p_record_expiry boolean) returns jsonb language plpgsql as $recovery_proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ r renewal%rowtype;
+ v_now timestamptz;
+ v_fn regprocedure;
+ v_body text;
+ v_active_offer jsonb;
+ v_offer jsonb;
+ v_preview jsonb;
+ v_result jsonb;
+ v_order uuid;
+ v_form uuid;
+ v_package uuid;
+ v_term public.sellertray_branch_subscriptions%rowtype;
+ v_prior_before jsonb;
+ v_sibling_before jsonb;
+ v_method uuid;
+ v_cmd uuid:=gen_random_uuid();
+ v_stale_denied boolean:=false;
+ v_outsider_denied boolean:=false;
+ v_duplicate_denied boolean:=false;
+ v_suspension_denied boolean:=false;
+ v_unpaid boolean:=false;
+ v_pending boolean:=false;
+ v_repriced boolean:=false;
+ v_new_price uuid;
+ v_price_decision uuid;
+ v_repriced_before jsonb;
+ v_repriced_after jsonb;
+ v_proof jsonb;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select * into strict r from renewal;
+ select method into strict v_method from earned;
+ v_now:=r.deadline+interval '2 days';
+ select a into strict v_active_offer
+   from jsonb_array_elements(public.get_sellertray_branch_purchase_preview_service(
+     r.tenant_id,r.branch_id,f.owner_id)->'renewal'->'options') a where a->>'isDefault'='true';
+ begin
+   perform set_config('test.c2_recovery_at',v_now::text,true);
+   create trigger c2_test_recovery_event_clock before insert on public.sellertray_branch_subscription_events
+     for each row execute function pg_temp.c2_recovery_event_time();
+   -- An elapsed suspension must not masquerade as normal expiry even after
+   -- its stored status advances to expired.
+   begin
+     perform public.transition_sellertray_branch_subscription(r.tenant_id,r.prior_id,'suspended',
+       r.deadline-interval '1 second',null,null,gen_random_uuid(),'Synthetic suspension proof','system',null);
+     perform public.transition_sellertray_branch_subscription(r.tenant_id,r.prior_id,'expired',
+       r.deadline,null,null,gen_random_uuid(),'Synthetic suspended expiry proof','system',null);
+     v_suspension_denied:=not sellertray_private.branch_expired_recovery_eligible_internal(r.tenant_id,r.prior_id,v_now);
+     raise exception 'Restore prior state' using errcode='ZX921';
+   exception when sqlstate 'ZX921' then null;
+   end;
+   if p_record_expiry then
+     perform public.transition_sellertray_branch_subscription(r.tenant_id,r.prior_id,'expired',
+       r.deadline,null,null,gen_random_uuid(),'Synthetic normal expiry proof','system',null);
+   end if;
+   select to_jsonb(s) into strict v_prior_before from expansion_terms s where s.id=r.prior_id;
+   select to_jsonb(s) into strict v_sibling_before from expansion_terms s where s.branch_id<>r.branch_id;
+   foreach v_fn in array array[
+     'sellertray_private.project_branch_renewal_internal(uuid,uuid,jsonb,boolean)'::regprocedure,
+     'sellertray_private.prepare_merchant_branch_commitment_internal(uuid,uuid,jsonb,uuid,uuid,uuid)'::regprocedure,
+     'sellertray_private.branch_recurring_renewal_lines_internal(uuid,uuid,timestamptz)'::regprocedure,
+     'sellertray_private.branch_usage_evidence_internal(uuid,uuid,uuid)'::regprocedure,
+     'sellertray_private.record_branch_renewal_treatment_internal(uuid,uuid,uuid,text,uuid,jsonb)'::regprocedure
+   ] loop
+     v_body:=pg_get_functiondef(v_fn);
+     if strpos(v_body,'clock_timestamp()')=0 then raise exception 'Missing recovery eligibility clock'; end if;
+     execute replace(v_body,'clock_timestamp()',format('%L::timestamptz',v_now));
+   end loop;
+   v_body:=pg_get_functiondef('sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure);
+   execute replace(v_body,'statement_timestamp()',format('%L::timestamptz',v_now));
+   -- Prove the existing scoped pricing decision also handles a lapse with a
+   -- changed current price. Roll back the override before the unchanged-price
+   -- end-to-end purchase to preserve its deterministic historical fixture.
+   begin
+     v_new_price:=public.publish_sellertray_commercial_v2_price_override_admin(
+       f.tenant_id,(select source_price_version_id from public.sellertray_commercial_order_price_snapshots
+         where id=(v_prior_before->>'commercial_order_line_id')::uuid),
+       9500,now()-interval '1 second',null,'Synthetic expired renewal override proof',gen_random_uuid(),f.admin_id);
+     v_repriced_before:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal';
+     perform set_config('request.jwt.claim.sub',f.admin_id::text,true);
+     perform set_config('request.jwt.claim.role','authenticated',true);
+     perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal2')::text,true);
+     v_price_decision:=sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,
+       v_new_price,'Synthetic late renewal price treatment',gen_random_uuid());
+     v_repriced_after:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal';
+     v_repriced:=v_repriced_before @> '{"status":"subscriber_treatment_required","options":[]}'
+       and v_repriced_after @> '{"status":"recovery_offer_available"}'
+       and exists(select 1 from jsonb_array_elements(v_repriced_after->'options') a
+         where a @> jsonb_build_object('subscriptionPriceVersionId',v_new_price,'totalAmount',9500,
+           'termStartPolicy','after_verified_settlement'))
+       and exists(select 1 from public.platform_admin_audit a where a.tenant_id=r.tenant_id
+         and a.actor_user_id=f.admin_id and a.action='sellertray_record_branch_renewal_price_decision'
+         and a.detail->>'decisionId'=v_price_decision::text);
+     raise exception 'Restore original price' using errcode='ZX923';
+   exception when sqlstate 'ZX923' then null;
+   end;
+   v_preview:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id);
+   select a into strict v_offer from jsonb_array_elements(v_preview->'renewal'->'options') a where a->>'isDefault'='true';
+   begin
+     perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,
+       v_active_offer,gen_random_uuid(),f.owner_id);
+   exception when check_violation then v_stale_denied:=true;
+   end;
+   begin
+     perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,
+       v_offer,gen_random_uuid(),f.outsider_id);
+   exception when insufficient_privilege then v_outsider_denied:=true;
+   end;
+   v_result:=sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,v_cmd,f.owner_id);
+   v_order:=(v_result->>'commercialOrderId')::uuid;
+   v_pending:=(public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal') @>
+     '{"status":"renewal_pending","options":[],"expiredRecovery":true}'::jsonb;
+   begin
+     perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,gen_random_uuid(),f.owner_id);
+   exception when check_violation then v_duplicate_denied:=true;
+   end;
+   perform set_config('request.jwt.claim.role','service_role',true);
+   perform set_config('request.jwt.claim.sub','',true);
+   perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+   v_form:=public.issue_sellertray_commercial_order_form_admin(r.tenant_id,v_order,null,f.template_id,
+     'expired-recovery-'||left(r.tenant_id::text,8),null,'Synthetic late Branch renewal',f.admin_id);
+   v_package:=public.create_sellertray_agreement_package(r.tenant_id,v_form,f.later_master_id);
+   perform set_config('request.jwt.claim.role','authenticated',true);
+   perform set_config('request.jwt.claim.sub',f.owner_id::text,true);
+   perform set_config('request.jwt.claims',jsonb_build_object('sub',f.owner_id,'role','authenticated','aal','aal2')::text,true);
+   perform public.confirm_sellertray_agreement_package_reviewed(r.tenant_id,v_form,v_package,
+     (select package_fingerprint from public.sellertray_agreement_packages where id=v_package),
+     'Business Owner','{"authority_confirmed":true}',gen_random_uuid(),f.owner_id);
+   perform set_config('request.jwt.claim.role','service_role',true);
+   perform set_config('request.jwt.claim.sub','',true);
+   perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+   select s.* into strict v_term from public.sellertray_branch_subscriptions s
+     where s.tenant_id=r.tenant_id and s.commercial_order_id=v_order and s.branch_id=r.branch_id;
+   v_unpaid:=v_term.lifecycle_status='pending' and v_term.entitlement_period_start is null
+     and sellertray_private.reconcile_paid_branch_internal(r.tenant_id,v_term.installment_obligation_id)->>'outcome'='payment_required';
+   perform public.select_sellertray_commercial_payment_method(r.tenant_id,v_term.installment_obligation_id,v_method,gen_random_uuid(),f.admin_id);
+   perform public.record_sellertray_c2_direct_payment_confirmation(r.tenant_id,v_term.installment_obligation_id,v_method,
+     'expired-renewal-'||left(r.tenant_id::text,8),10000,now(),'Synthetic late renewal settlement','{}',gen_random_uuid(),f.admin_id);
+   set constraints public.c2_after_direct_confirmation immediate;
+   select s.* into strict v_term from public.sellertray_branch_subscriptions s where s.id=v_term.id;
+   v_proof:=jsonb_build_object(
+     'preview',v_preview->'renewal' @> jsonb_build_object('status','recovery_offer_available','expiredRecovery',true,
+       'predecessorId',r.prior_id,'renewalEnabled',false),
+     'freshOffer',v_offer @> '{"termStartPolicy":"after_verified_settlement","setupPriceVersionId":null,"totalAmount":10000}',
+     'unpaid',v_unpaid,'staleDenied',v_stale_denied,'outsiderDenied',v_outsider_denied,
+     'duplicateDenied',v_duplicate_denied,'pending',v_pending,'suspensionDenied',v_suspension_denied,'repriced',v_repriced,
+     'newTerm',v_term.lifecycle_status='active' and v_term.supersedes_branch_subscription_id=r.prior_id
+       and v_term.entitlement_period_start=v_now and v_term.entitlement_period_end=v_now+interval '1 year',
+     'gap',public.sellertray_branch_subscription_effective_status(r.prior_id,r.deadline)='expired'
+       and public.sellertray_branch_subscription_effective_status(v_term.id,v_now-interval '1 second')<>'active'
+       and public.sellertray_branch_subscription_effective_status(v_term.id,v_now)='active',
+     'noQueue',not exists(select 1 from sellertray_private.prepaid_branch_renewals q where q.successor_id=v_term.id),
+     'history',v_prior_before=(select to_jsonb(s) from expansion_terms s where s.id=r.prior_id)
+       and v_sibling_before=(select to_jsonb(s) from expansion_terms s where s.branch_id<>r.branch_id),
+     'replay',sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,v_cmd,f.owner_id)
+       @> jsonb_build_object('commercialOrderId',v_order,'idempotentReplay',true)
+       and sellertray_private.reconcile_paid_branch_internal(r.tenant_id,v_term.installment_obligation_id)->>'outcome'='unchanged');
+   raise exception 'Rollback expired recovery proof' using errcode='ZX922';
+ exception when sqlstate 'ZX922' then return v_proof;
+ end;
+end;
+$recovery_proof$;
+create temp table expired_recovery_proof as
+ select recorded,pg_temp.prove_expired_branch_recovery(recorded) proof from (values(false),(true)) x(recorded);
+select extensions.ok(proof @>
+ '{"preview":true,"freshOffer":true,"unpaid":true,"staleDenied":true,"outsiderDenied":true,"duplicateDenied":true,"pending":true,"suspensionDenied":true,"repriced":true,"newTerm":true,"gap":true,"noQueue":true,"history":true,"replay":true}',
+ 'Expired paid Branch recovery preserves the gap, isolates siblings and requires settlement; recorded expiry='||recorded::text)
+ from expired_recovery_proof;
+select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.branch_expired_recovery_eligible_internal(uuid,uuid,timestamptz,uuid)','EXECUTE')),
+ 'Expired recovery eligibility remains private until approved runtime cutover');
+
 -- Reuse current native terms and the immutable source-message Branch.
 -- A different Branch's usage, past-term activity and management membership
 -- must not be counted as the selected Branch's current staff/activity evidence.
