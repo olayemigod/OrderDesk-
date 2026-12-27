@@ -20,6 +20,7 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
   const [busy, setBusy] = useState(false);
   const renewal = record(preview?.renewal);
   const usage = record(preview?.usageEvidence);
+  const meterReadiness = record(usage.meterReadiness);
   const changeReviews = rows(preview?.planChangeReviews);
   const renewalMessages: Record<string, string> = {
     no_subscription: 'No native Branch subscription is available to renew.',
@@ -50,6 +51,14 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
           || record(result.usageEvidence).enforcementReady !== false
           || record(result.usageEvidence).quotaMeasurementVerified !== false || !Array.isArray(result.planChangeReviews)) {
         throw new Error('Branch plan comparison could not be verified.');
+      }
+      const readiness = record(record(result.usageEvidence).meterReadiness);
+      if (record(result.usageEvidence).meterReadiness != null && (
+          readiness.contractVersion !== 1 || readiness.enforcementReady !== false
+          || readiness.quotaMeasurementVerified !== false || !Array.isArray(readiness.limits)
+          || rows(readiness.limits).some((limit) => limit.enforcementReady !== false
+            || limit.commercialUsage !== null || limit.available !== null || !Array.isArray(limit.observations)))) {
+        throw new Error('Branch usage evidence could not be verified.');
       }
       setPreview(result);
     } catch (cause) {
@@ -89,7 +98,14 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
     </section>
     <section className="panel page-stack">
       <h3>Current Branch usage evidence</h3>
-      <p className="muted">Recorded activity and current configuration only. These figures are not commercial quota balances. Report export usage is not connected.{renewal.expiredRecovery === true ? ' Current-term activity is unavailable while the Branch subscription is expired.' : ''}</p>
+      <p className="muted">Recorded activity and current configuration only. These figures are not commercial quota balances.{renewal.expiredRecovery === true ? ' Current-term activity is unavailable while the Branch subscription is expired.' : ''}</p>
+      {meterReadiness.contractVersion === 1 ? <div className="settings-grid two">
+        {rows(meterReadiness.limits).map((limit) => <div className="role-lock" key={text(limit.code)}>
+          <strong>{text(limit.displayName)}</strong>
+          <p className="muted">{limit.commercialState === 'definition_not_active' || limit.commercialState === 'meter_unbound' ? 'Usage allowance not configured' : 'Usage allowance not verified'}</p>
+          {rows(limit.observations).length === 0 ? <p>Recorded activity unavailable</p> : rows(limit.observations).map((observation) => <p key={text(observation.sourceCode)}>{text(observation.displayName)}: {observation.observationState === 'observed' && typeof observation.observedValue === 'number' ? observation.observedValue.toLocaleString('en-NG') : 'Unavailable'}</p>)}
+        </div>)}
+      </div> : <><p className="muted">Commercial usage allowances and report export usage are unavailable.</p>
       <div className="settings-grid two">
         {[
           ['Staff with Branch access',usage.staffWithReadAccess],
@@ -98,7 +114,7 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
           ['Inbound messages this term',usage.recordedInboundMessages],
           ['Recorded AI order activity this term',usage.recordedAiOrderActivityUnits],
         ].map(([name,value]) => <div className="role-lock" key={String(name)}><span>{String(name)}</span><strong>{typeof value === 'number' ? value.toLocaleString('en-NG') : 'Unavailable'}</strong></div>)}
-      </div>
+      </div></>}
     </section>
     <h3>General plan comparison (not a renewal offer)</h3><p className="muted">{preview.setupRequired === true ? 'Branch setup is included.' : 'Existing eligible setup evidence means no repeat setup charge is included.'} Add-ons and new adjustments are not included in this comparison. Final purchase terms must be confirmed separately.</p>
       {rows(preview.options).length === 0 ? <div className="empty-state">No complete plan and payment schedule is currently available.</div> : null}

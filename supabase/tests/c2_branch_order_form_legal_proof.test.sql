@@ -2331,6 +2331,10 @@ declare
  v_a jsonb;
  v_other jsonb;
  v_missing jsonb;
+ v_contract jsonb;
+ v_other_contract jsonb;
+ v_missing_contract jsonb;
+ v_configured_contract jsonb;
  v_proof jsonb;
 begin
  select * into strict f from c2_legal_proof_fixture;
@@ -2356,6 +2360,13 @@ begin
    v_a:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'usageEvidence';
    v_other:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,v_b,f.owner_id)->'usageEvidence';
    v_missing:=sellertray_private.branch_usage_evidence_internal(r.tenant_id,r.branch_id,null);
+   v_contract:=v_a->'meterReadiness';
+   v_other_contract:=v_other->'meterReadiness';
+   v_missing_contract:=v_missing->'meterReadiness';
+   -- A configured catalogue string and reset period are not a verified meter.
+   update public.sellertray_limit_definitions set status='active',meter_code='recorded_ai_order_activity',reset_period='billing_cycle'
+     where code='ai_usage';
+   v_configured_contract:=sellertray_private.branch_meter_readiness_internal(v_a);
    v_proof:=jsonb_build_object(
      'a',v_a @> jsonb_build_object('termId',r.prior_id,'staffWithReadAccess',1,
        'recordedInboundMessages',1,'recordedAiOrderActivityUnits',2,'quotaMeasurementVerified',false,'enforcementReady',false,'reportExports',null),
@@ -2364,17 +2375,47 @@ begin
        where tenant_id=r.tenant_id and branch_id=r.branch_id and is_active)
        and (v_a->>'activePrinterRecords')::bigint=(select count(*) from public.sellertray_printers
          where tenant_id=r.tenant_id and branch_id=r.branch_id and is_active),
-     'unknown',v_missing @> '{"termId":null,"recordedInboundMessages":null,"recordedAiOrderActivityUnits":null,"reportExports":null,"enforcementReady":false}'::jsonb);
+     'unknown',v_missing @> '{"termId":null,"recordedInboundMessages":null,"recordedAiOrderActivityUnits":null,"reportExports":null,"enforcementReady":false}'::jsonb,
+     'contract',v_contract @> '{"contractVersion":1,"quotaMeasurementVerified":false,"enforcementReady":false}'::jsonb
+       and (select count(*) from jsonb_array_elements(v_contract->'limits') x where x->>'code' in
+         ('ai_usage','whatsapp_usage','staff_seats','device_count','report_exports'))=5
+       and not exists(select 1 from jsonb_array_elements(v_contract->'limits') x
+         where x->>'code' in ('ai_usage','whatsapp_usage','staff_seats','device_count','report_exports')
+           and not (x @> '{"commercialUsage":null,"available":null,"meterCode":null,"resetPeriod":null,"enforcementReady":false,"commercialState":"definition_not_active"}'::jsonb)),
+     'sourceUnits',v_contract->'limits' @> '[
+       {"code":"staff_seats","observations":[{"sourceCode":"staff_branch_read_access","unitCode":"users","windowKind":"current_snapshot","coverage":"seat_population_unapproved","observedValue":1}]},
+       {"code":"device_count","observations":[{"unitCode":"registers","coverage":"not_physical_device_identity"},{"unitCode":"printer_records","coverage":"not_physical_device_identity"}]},
+       {"code":"ai_usage","unitCode":"requests","observations":[{"unitCode":"order_activity_units","observedValue":2,"coverage":"not_all_ai_requests","windowKind":"settled_term_to_observation"}]},
+       {"code":"whatsapp_usage","unitCode":"events","observations":[{"unitCode":"inbound_messages","observedValue":1,"coverage":"not_all_governed_whatsapp_events"}]},
+       {"code":"report_exports","blockers":["no_observation_source"]}]'::jsonb
+       and (select x->'observations'='[]'::jsonb from jsonb_array_elements(v_contract->'limits') x where x->>'code'='report_exports'),
+     'sibling',v_other_contract->'limits' @> '[{"code":"ai_usage","observations":[{"observedValue":3}]},{"code":"staff_seats","observations":[{"observedValue":0,"observationState":"observed"}]}]'::jsonb,
+     'missingWindow',v_missing_contract->'limits' @> '[
+       {"code":"ai_usage","observations":[{"observedValue":null,"observationState":"no_settled_current_term"}]},
+       {"code":"whatsapp_usage","observations":[{"observedValue":null,"observationState":"no_settled_current_term"}]},
+       {"code":"staff_seats","observations":[{"observedValue":1,"observationState":"observed"}]}]'::jsonb,
+     'bindingNotVerified',v_configured_contract->'limits' @> '[{"code":"ai_usage","meterCode":"recorded_ai_order_activity","resetPeriod":"billing_cycle","commercialState":"meter_not_verified","commercialUsage":null,"available":null,"enforcementReady":false,"blockers":["binding_not_verified","source_coverage_unverified"]}]'::jsonb);
    raise exception 'Rollback Branch usage proof' using errcode='ZX917';
  exception when sqlstate 'ZX917' then return v_proof;
  end;
 end;
 $usage_proof$;
-select extensions.ok(pg_temp.prove_branch_usage_evidence() @> '{"a":true,"b":true,"resources":true,"unknown":true}',
+create temp table branch_meter_proof as select pg_temp.prove_branch_usage_evidence() proof;
+select extensions.ok((select proof @> '{"a":true,"b":true,"resources":true,"unknown":true}' from branch_meter_proof),
  'Current Branch usage evidence uses exact tenant, immutable message Branch and term, not a quota or invented zero');
+select extensions.ok((select proof @> '{"contract":true,"sourceUnits":true,"sibling":true,"missingWindow":true,"bindingNotVerified":true}' from branch_meter_proof),
+ 'Candidate meter contract preserves source units, exact Branch, absent term versus measured zero, and never promotes an unverified binding');
+select extensions.ok(not exists(select 1 from public.sellertray_limit_definitions
+ where code in ('staff_seats','device_count','ai_usage','whatsapp_usage','report_exports')
+ and (status<>'candidate' or meter_code is not null or reset_period is not null)),
+ 'No candidate limit activation, binding or commercial reset period seeded by the meter foundation');
+select extensions.throws_ok(
+ $update public.sellertray_limit_definitions set reset_period='invented' where code='ai_usage'$,
+ '23514',null,'Unsupported commercial reset periods are rejected');
 select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
  where has_function_privilege(role_name,'sellertray_private.branch_usage_evidence_internal(uuid,uuid,uuid)','EXECUTE')
- or has_function_privilege(role_name,'sellertray_private.branch_plan_change_reviews_internal(uuid,uuid,uuid,jsonb)','EXECUTE')),
+ or has_function_privilege(role_name,'sellertray_private.branch_plan_change_reviews_internal(uuid,uuid,uuid,jsonb)','EXECUTE')
+ or has_function_privilege(role_name,'sellertray_private.branch_meter_readiness_internal(jsonb)','EXECUTE')),
  'Usage and proposed impact helpers remain private behind existing verified comparison boundary');
 
 -- Qualify explicit changed-price treatment in a subtransaction, retaining

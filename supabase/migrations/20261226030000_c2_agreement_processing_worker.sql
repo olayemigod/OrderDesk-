@@ -2792,6 +2792,62 @@ $renewal_preview$;
 revoke all on function sellertray_private.project_branch_renewal_internal(uuid,uuid,jsonb,boolean)
  from public,anon,authenticated,service_role;
 
+-- Define the reset vocabulary without choosing a commercial reset policy.
+-- Historical catalogue seeds and grants are unchanged; NULL means undecided.
+alter table public.sellertray_limit_definitions
+ add column reset_period text,
+ add constraint sellertray_limit_definitions_reset_period_check
+   check (reset_period in ('daily','monthly','billing_cycle','annual','lifetime','current_count'));
+comment on column public.sellertray_limit_definitions.reset_period is
+ 'Governed commercial reset period. NULL means policy has not been configured; an observation window is not a reset policy.';
+
+-- Versioned, source-owned candidate meter contract. The source inventory maps
+-- actual observation semantics to a proposed limit, NOT a commercial binding.
+-- A source can never be promoted merely by matching its unit or having data.
+-- There is deliberately no consumption, overage, settlement or access gate.
+create function sellertray_private.branch_meter_readiness_internal(p_evidence jsonb)
+returns jsonb language sql stable set search_path='' as $meter_readiness$
+ with sources(limit_code,source_code,display_name,unit_code,window_kind,evidence_key,coverage) as (
+   values
+    ('staff_seats','staff_branch_read_access','Staff with Branch access','users','current_snapshot','staffWithReadAccess','seat_population_unapproved'),
+    ('device_count','active_register_records','Active registers','registers','current_snapshot','activeRegisters','not_physical_device_identity'),
+    ('device_count','active_printer_records','Active printer records','printer_records','current_snapshot','activePrinterRecords','not_physical_device_identity'),
+    ('ai_usage','recorded_ai_order_activity','Recorded AI order activity this term','order_activity_units','settled_term_to_observation','recordedAiOrderActivityUnits','not_all_ai_requests'),
+    ('whatsapp_usage','recorded_inbound_messages','Inbound messages this term','inbound_messages','settled_term_to_observation','recordedInboundMessages','not_all_governed_whatsapp_events')
+ ), observations as (
+   select s.limit_code,jsonb_agg(jsonb_build_object(
+     'sourceCode',s.source_code,'displayName',s.display_name,'unitCode',s.unit_code,
+     'windowKind',s.window_kind,'coverage',s.coverage,
+     'observationState',case
+       when jsonb_typeof(p_evidence->s.evidence_key)='number' then 'observed'
+       when s.window_kind='settled_term_to_observation' and p_evidence->>'termId' is null then 'no_settled_current_term'
+       else 'unavailable' end,
+     'observedValue',case when jsonb_typeof(p_evidence->s.evidence_key)='number' then p_evidence->s.evidence_key else null end
+   ) order by s.source_code) as items
+   from sources s group by s.limit_code
+ )
+ select jsonb_build_object('contractVersion',1,'quotaMeasurementVerified',false,'enforcementReady',false,
+   'limits',coalesce(jsonb_agg(jsonb_build_object(
+     'code',d.code,'displayName',d.display_name,'unitCode',d.unit_code,
+     'scopeKind',d.scope_kind,'measurementKind',d.measurement_kind,'definitionStatus',d.status,
+     'resetPeriod',d.reset_period,'meterCode',d.meter_code,
+     'commercialUsage',null,'available',null,'enforcementReady',false,
+     'commercialState',case when d.status<>'active' then 'definition_not_active'
+       when d.meter_code is null then 'meter_unbound' else 'meter_not_verified' end,
+     'blockers',to_jsonb(array_remove(array[
+       case when d.status<>'active' then 'definition_not_active' end,
+       case when d.reset_period is null then 'reset_policy_unconfigured' end,
+       case when d.meter_code is null then 'meter_unbound' else 'binding_not_verified' end,
+       case when o.items is null then 'no_observation_source' else 'source_coverage_unverified' end
+     ]::text[],null)),
+     'observations',coalesce(o.items,'[]'::jsonb)
+   ) order by d.code),'[]'::jsonb))
+ from public.sellertray_limit_definitions d left join observations o on o.limit_code=d.code
+ where d.status<>'retired';
+$meter_readiness$;
+revoke all on function sellertray_private.branch_meter_readiness_internal(jsonb)
+ from public,anon,authenticated,service_role;
+
 -- Current resource inventory and exact, existing Branch-attributed activity.
 -- These are observations, not activated quota meters. In particular, a
 -- configured register is not necessarily a physical device, staff assignment
@@ -2808,6 +2864,7 @@ declare
  v_printers bigint;
  v_messages bigint;
  v_ai numeric;
+ v_evidence jsonb;
 begin
  if not exists(select 1 from public.branches b where b.tenant_id=p_tenant_id and b.id=p_branch_id) then
    raise exception 'Branch usage scope not found' using errcode='42501';
@@ -2835,11 +2892,12 @@ begin
      where e.tenant_id=p_tenant_id and m.branch_id=p_branch_id and e.event_code='AI_ORDER_ACTIVITY'
        and e.occurred_at>=v_term.entitlement_period_start and e.occurred_at<v_observed_at;
  end if;
- return jsonb_build_object('observedAt',v_observed_at,'termId',v_term.id,
+ v_evidence:=jsonb_build_object('observedAt',v_observed_at,'termId',v_term.id,
    'periodStart',v_term.entitlement_period_start,'periodEndExclusive',case when v_term.id is not null then v_observed_at else null end,
    'staffWithReadAccess',v_staff,'activeRegisters',v_registers,'activePrinterRecords',v_printers,
    'recordedInboundMessages',v_messages,'recordedAiOrderActivityUnits',v_ai,
    'quotaMeasurementVerified',false,'enforcementReady',false,'reportExports',null);
+ return v_evidence || jsonb_build_object('meterReadiness',sellertray_private.branch_meter_readiness_internal(v_evidence));
 end;
 $usage_evidence$;
 revoke all on function sellertray_private.branch_usage_evidence_internal(uuid,uuid,uuid)
