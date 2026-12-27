@@ -3032,6 +3032,58 @@ $whatsapp_observations$;
 revoke all on function sellertray_private.branch_whatsapp_activity_internal(uuid,uuid,timestamptz,timestamptz)
  from public,anon,authenticated,service_role;
 
+-- Current Cashier membership and Branch-scope observations. Reuse the
+-- existing read/operate authorities, rather than treating a membership,
+-- historical access, default fallback or Business management as a seat.
+-- These are current permission/configuration facts, not authentication,
+-- commercial availability, seat reservation or historical consumption.
+create function sellertray_private.branch_staff_population_internal(
+ p_tenant_id uuid,p_branch_id uuid,p_observed_at timestamptz
+) returns jsonb language sql stable set search_path='' as $staff_population$
+ with branch as (
+   select b.id,b.is_default from public.branches b where b.tenant_id=p_tenant_id and b.id=p_branch_id
+ ), members as materialized (
+   select m.user_id,m.role from public.tenant_members m where m.tenant_id=p_tenant_id
+ ), scoped_cashiers as materialized (
+   select public.sellertray_user_can_read_branch(p_tenant_id,b.id,m.user_id) as read_scope,
+     public.sellertray_user_can_operate_branch(p_tenant_id,b.id,m.user_id) as operate_scope,
+     exists(select 1 from public.branch_user_access a
+       where a.tenant_id=p_tenant_id and a.branch_id=b.id and a.user_id=m.user_id and a.can_operate) as explicit_assignment,
+     b.is_default and not exists(select 1 from public.branch_user_access a
+       where a.tenant_id=p_tenant_id and a.user_id=m.user_id) as default_fallback
+   from members m cross join branch b where m.role='staff'
+ ), cashier_scope as (
+   select count(*) filter(where read_scope) as read_count,
+     count(*) filter(where operate_scope) as operate_count,
+     count(*) filter(where operate_scope and explicit_assignment) as explicit_count,
+     count(*) filter(where operate_scope and default_fallback) as fallback_count,
+     count(*) filter(where read_scope and not operate_scope) as read_only_count
+   from scoped_cashiers
+ ), business_members as (
+   select count(*) filter(where role='staff') as cashiers,
+     count(*) filter(where role='manager') as managers,
+     count(*) filter(where role='owner') as owners from members
+ ), pending as (
+   -- Invitations have Business scope, not Branch ownership. A still-pending
+   -- unexpired record is not proof of sender eligibility, acceptance or a
+   -- reserved seat; expired/cancelled/declined/accepted offers are excluded.
+   select count(*) filter(where i.role='staff') as cashiers,
+     count(*) filter(where i.role='manager') as managers
+   from public.tenant_invitations i
+   where i.tenant_id=p_tenant_id and i.status='pending' and i.expires_at>p_observed_at
+ )
+ select jsonb_build_object(
+   'staffWithReadAccess',s.read_count,'staffWithOperatingScope',s.operate_count,
+   'staffWithExplicitOperatingScope',s.explicit_count,'staffWithDefaultOperatingScope',s.fallback_count,
+   'staffWithReadScopeOnly',s.read_only_count,
+   'staffPopulationContext',jsonb_build_object('scopeKind','business',
+     'currentCashierMemberships',m.cashiers,'currentManagerMemberships',m.managers,'currentOwnerMemberships',m.owners,
+     'unexpiredPendingCashierInvitations',i.cashiers,'unexpiredPendingManagerInvitations',i.managers))
+ from branch b cross join cashier_scope s cross join business_members m cross join pending i;
+$staff_population$;
+revoke all on function sellertray_private.branch_staff_population_internal(uuid,uuid,timestamptz)
+ from public,anon,authenticated,service_role;
+
 -- Versioned, source-owned candidate meter contract. The source inventory maps
 -- actual observation semantics to a proposed limit, NOT a commercial binding.
 -- A source can never be promoted merely by matching its unit or having data.
@@ -3040,9 +3092,16 @@ create function sellertray_private.branch_meter_readiness_internal(p_evidence js
 returns jsonb language sql stable set search_path='' as $meter_readiness$
  with sources(limit_code,source_code,display_name,unit_code,window_kind,evidence_key,coverage) as (
    values
-    ('staff_seats','staff_branch_read_access','Staff with Branch access','users','current_snapshot','staffWithReadAccess','seat_population_unapproved'),
-    ('device_count','active_register_records','Active registers','registers','current_snapshot','activeRegisters','not_physical_device_identity'),
+    ('staff_seats','staff_branch_read_access','Cashiers with Branch read scope','users','current_snapshot','staffWithReadAccess','seat_population_unapproved'),
+    ('staff_seats','staff_branch_operating_scope','Cashiers with Branch operating scope','users','current_snapshot','staffWithOperatingScope','branch_permission_not_commercial_availability'),
+    ('staff_seats','staff_explicit_operating_scope','Operating scope — explicit assignment','users','current_snapshot','staffWithExplicitOperatingScope','operating_scope_explicit_subset'),
+    ('staff_seats','staff_default_operating_scope','Operating scope — default Branch fallback','users','current_snapshot','staffWithDefaultOperatingScope','operating_scope_default_subset'),
+    ('staff_seats','staff_branch_read_scope_only','Cashiers with read scope only','users','current_snapshot','staffWithReadScopeOnly','historical_read_not_operating_scope'),
+    ('device_count','active_register_records','Active register records','registers','current_snapshot','activeRegisters','not_physical_device_identity'),
+    ('device_count','register_records_with_open_shift','Registers with an open shift','registers','current_snapshot','registersWithOpenShifts','logical_register_shift_not_physical_device'),
     ('device_count','active_printer_records','Active printer records','printer_records','current_snapshot','activePrinterRecords','not_physical_device_identity'),
+    ('device_count','active_printers_on_active_registers','Active printers on active registers','printer_records','current_snapshot','activePrintersOnActiveRegisters','printer_configuration_subset_not_pos_device'),
+    ('device_count','verified_pos_installations','Verified POS installations','installations','current_snapshot','verifiedPosInstallations','durable_branch_installation_identity_unavailable'),
     ('ai_usage','recorded_ai_order_activity','Recorded AI order activity this term','order_activity_units','settled_term_to_observation','recordedAiOrderActivityUnits','not_all_ai_requests'),
     ('ai_usage','recorded_branch_ai_insight_attempts','Branch-attributed AI Insights records this term','insight_attempt_records','settled_term_to_observation','recordedBranchAiInsightAttempts','recorded_attributed_attempts_only'),
     ('ai_usage','recorded_branch_ai_insight_successes','Successful Branch-attributed AI Insights records this term','successful_insight_records','settled_term_to_observation','recordedBranchAiInsightSuccesses','recorded_attributed_successes_only'),
@@ -3070,6 +3129,12 @@ returns jsonb language sql stable set search_path='' as $meter_readiness$
        else 'unavailable' end,
      'observedValue',case when jsonb_typeof(p_evidence->s.evidence_key)='number' then p_evidence->s.evidence_key else null end
    ) order by case s.source_code
+     when 'staff_branch_read_access' then 1 when 'staff_branch_operating_scope' then 2
+     when 'staff_explicit_operating_scope' then 3 when 'staff_default_operating_scope' then 4
+     when 'staff_branch_read_scope_only' then 5
+     when 'active_register_records' then 1 when 'register_records_with_open_shift' then 2
+     when 'active_printer_records' then 3 when 'active_printers_on_active_registers' then 4
+     when 'verified_pos_installations' then 5
      when 'recorded_inbound_messages' then 1 when 'recorded_inbound_completed' then 2
      when 'recorded_inbound_failed' then 3 when 'recorded_inbound_awaiting' then 4 when 'recorded_inbound_retried' then 5
      when 'recorded_outbound_queued' then 6 when 'recorded_outbound_sent_state' then 7
@@ -3111,9 +3176,11 @@ create function sellertray_private.branch_usage_evidence_internal(
 declare
  v_observed_at timestamptz:=clock_timestamp();
  v_term public.sellertray_branch_subscriptions%rowtype;
- v_staff bigint;
+ v_staff jsonb;
  v_registers bigint;
+ v_open_shift_registers bigint;
  v_printers bigint;
+ v_printers_on_active_registers bigint;
  v_whatsapp jsonb;
  v_ai numeric;
  v_ai_insight_attempts bigint;
@@ -3124,13 +3191,19 @@ begin
  if not exists(select 1 from public.branches b where b.tenant_id=p_tenant_id and b.id=p_branch_id) then
    raise exception 'Branch usage scope not found' using errcode='42501';
  end if;
- select count(*) into v_staff from public.tenant_members m
-   where m.tenant_id=p_tenant_id and m.role='staff'
-     and public.sellertray_user_can_read_branch(p_tenant_id,p_branch_id,m.user_id);
+ v_staff:=sellertray_private.branch_staff_population_internal(p_tenant_id,p_branch_id,v_observed_at);
  select count(*) into v_registers from public.sellertray_registers r
    where r.tenant_id=p_tenant_id and r.branch_id=p_branch_id and r.is_active;
- select count(*) into v_printers from public.sellertray_printers p
-   where p.tenant_id=p_tenant_id and p.branch_id=p_branch_id and p.is_active;
+ -- Shifts identify a logical register, not an installation. Keep the
+ -- open-state observation distinct even if its register was deactivated.
+ select count(distinct s.register_id) into v_open_shift_registers from public.sellertray_cash_shifts s
+   where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.status='open';
+ select count(*),count(*) filter(where r.is_active)
+   into v_printers,v_printers_on_active_registers
+ from public.sellertray_printers p
+ join public.sellertray_registers r
+   on r.tenant_id=p.tenant_id and r.branch_id=p.branch_id and r.id=p.register_id
+ where p.tenant_id=p_tenant_id and p.branch_id=p_branch_id and p.is_active;
  select s.* into v_term from public.sellertray_branch_subscriptions s
    where s.tenant_id=p_tenant_id and s.branch_id=p_branch_id and s.id=p_predecessor_id
      and s.lifecycle_status='active' and s.fully_settled_at is not null
@@ -3162,7 +3235,9 @@ begin
  end if;
  v_evidence:=jsonb_build_object('observedAt',v_observed_at,'termId',v_term.id,
    'periodStart',v_term.entitlement_period_start,'periodEndExclusive',case when v_term.id is not null then v_observed_at else null end,
-   'staffWithReadAccess',v_staff,'activeRegisters',v_registers,'activePrinterRecords',v_printers,
+   'activeRegisters',v_registers,'registersWithOpenShifts',v_open_shift_registers,
+   'activePrinterRecords',v_printers,'activePrintersOnActiveRegisters',v_printers_on_active_registers,
+   'verifiedPosInstallations',null,
    'recordedInboundMessages',null,'recordedInboundCompleted',null,'recordedInboundFailed',null,
    'recordedInboundAwaiting',null,'recordedInboundRetried',null,
    'recordedOutboundQueued',null,'recordedOutboundSentState',null,'recordedOutboundFailed',null,
@@ -3172,7 +3247,7 @@ begin
    'recordedBranchAiInsightAttempts',v_ai_insight_attempts,'recordedBranchAiInsightSuccesses',v_ai_insight_successes,
    'recordedWhatsappAiParserAttempts',v_parser_attempts,
    'quotaMeasurementVerified',false,'enforcementReady',false,'reportExports',null);
- v_evidence:=v_evidence || coalesce(v_whatsapp,'{}'::jsonb);
+ v_evidence:=v_evidence || v_staff || coalesce(v_whatsapp,'{}'::jsonb);
  return v_evidence || jsonb_build_object('meterReadiness',sellertray_private.branch_meter_readiness_internal(v_evidence));
 end;
 $usage_evidence$;

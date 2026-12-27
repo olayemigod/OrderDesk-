@@ -21,6 +21,7 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
   const renewal = record(preview?.renewal);
   const usage = record(preview?.usageEvidence);
   const meterReadiness = record(usage.meterReadiness);
+  const staffPopulation = record(usage.staffPopulationContext);
   const changeReviews = rows(preview?.planChangeReviews);
   const renewalMessages: Record<string, string> = {
     no_subscription: 'No native Branch subscription is available to renew.',
@@ -103,13 +104,26 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
         {rows(meterReadiness.limits).map((limit) => <div className="role-lock" key={text(limit.code)}>
           <strong>{text(limit.displayName)}</strong>
           <p className="muted">{limit.commercialState === 'definition_not_active' || limit.commercialState === 'meter_unbound' ? 'Usage allowance not configured' : 'Usage allowance not verified'}</p>
+          {limit.code === 'staff_seats' && <p className="muted">Operating scope describes current Branch permissions, not subscription availability. Explicit and default assignments are subsets, and read-only access is not operating access.</p>}
+          {limit.code === 'device_count' && <p className="muted">Registers, open shifts and printers are configuration and activity records, not verified POS installations. Physical POS device usage is unavailable.</p>}
           {limit.code === 'whatsapp_usage' && <p className="muted">Processing and queue states describe the same recorded messages, not additional usage. Provider acknowledgement does not confirm recipient delivery.</p>}
           {rows(limit.observations).length === 0 ? <p>Recorded activity unavailable</p> : rows(limit.observations).map((observation) => <p key={text(observation.sourceCode)}>{text(observation.displayName)}: {observation.observationState === 'observed' && typeof observation.observedValue === 'number' ? observation.observedValue.toLocaleString('en-NG') : 'Unavailable'}</p>)}
+          {limit.code === 'staff_seats' && staffPopulation.scopeKind === 'business' && <div className="page-stack">
+            <strong>Business-wide team context</strong>
+            <p className="muted">These memberships and pending invitation records are not assigned to this Branch as seats.</p>
+            {[
+              ['Cashier memberships',staffPopulation.currentCashierMemberships],
+              ['Manager memberships',staffPopulation.currentManagerMemberships],
+              ['Owner memberships',staffPopulation.currentOwnerMemberships],
+              ['Unexpired pending Cashier invitations',staffPopulation.unexpiredPendingCashierInvitations],
+              ['Unexpired pending Manager invitations',staffPopulation.unexpiredPendingManagerInvitations],
+            ].map(([label,value]) => <p key={String(label)}>{String(label)}: {typeof value === 'number' ? value.toLocaleString('en-NG') : 'Unavailable'}</p>)}
+          </div>}
         </div>)}
       </div> : <><p className="muted">Commercial usage allowances and report export usage are unavailable.</p>
       <div className="settings-grid two">
         {[
-          ['Staff with Branch access',usage.staffWithReadAccess],
+          ['Cashiers with Branch read scope',usage.staffWithReadAccess],
           ['Active registers',usage.activeRegisters],
           ['Active printer records',usage.activePrinterRecords],
           ['Inbound messages this term',usage.recordedInboundMessages],

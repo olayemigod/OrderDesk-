@@ -2691,6 +2691,174 @@ select extensions.ok(not exists(select 1 from (values('anon'),('authenticated'),
    or has_table_privilege(role_name,'sellertray_private.whatsapp_outbound_observation_sources','SELECT')),
  'WhatsApp observation authority remains private behind the existing verified Branch preview');
 
+-- Current resource observations are deliberately separate from the unresolved
+-- commercial seat/device definition. Exercise a clean synthetic Business and
+-- its real invitation/role lifecycle entirely inside one rollback.
+create function pg_temp.prove_branch_staff_and_device_evidence() returns jsonb language plpgsql as $resource_proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ v_tenant uuid:=gen_random_uuid();
+ v_main uuid;
+ v_sibling uuid:=gen_random_uuid();
+ v_inactive uuid:=gen_random_uuid();
+ v_other_branch uuid;
+ v_fallback uuid:=gen_random_uuid();
+ v_multi uuid:=gen_random_uuid();
+ v_deny uuid:=gen_random_uuid();
+ v_removed uuid:=gen_random_uuid();
+ v_promoted uuid:=gen_random_uuid();
+ v_manager uuid:=gen_random_uuid();
+ v_pending uuid:=gen_random_uuid();
+ v_other_staff uuid:=gen_random_uuid();
+ v_invitation uuid;
+ v_reg_main uuid;
+ v_reg_sibling uuid;
+ v_reg_extra uuid:=gen_random_uuid();
+ v_reg_inactive uuid:=gen_random_uuid();
+ v_a jsonb;
+ v_b jsonb;
+ v_inactive_evidence jsonb;
+ v_other jsonb;
+ v_after jsonb;
+ v_result jsonb;
+ v_missing_scope_denied boolean:=false;
+ v_staff_denied boolean:=false;
+ v_other_denied boolean:=false;
+ v_audit_before bigint;
+ v_invites_before jsonb;
+ v_members_before jsonb;
+ v_read_only boolean;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select id into strict v_other_branch from public.branches where tenant_id=f.other_tenant_id and is_default;
+ begin
+   insert into public.tenants(id,name,slug,merchant_code,subscription_status)
+     values(v_tenant,'Synthetic seat proof','c2-seat-'||left(v_tenant::text,8),'CST','active');
+   update public.tenant_subscriptions set status='active',trial_ends_at=null,grace_ends_at=null where tenant_id=v_tenant;
+   select id into strict v_main from public.branches where tenant_id=v_tenant and is_default;
+   insert into public.branches(id,tenant_id,code,name,is_default,is_active)
+     values(v_sibling,v_tenant,'SECOND','Sibling',false,true),(v_inactive,v_tenant,'INACTIVE','Inactive',false,false);
+   insert into auth.users(id,email,aud,role,created_at,updated_at)
+     select x,'seat-proof-'||x::text||'@example.com','authenticated','authenticated',now(),now()
+     from unnest(array[v_fallback,v_multi,v_deny,v_removed,v_promoted,v_manager,v_pending,v_other_staff]) x;
+   insert into public.tenant_members(tenant_id,user_id,role)
+     values(v_tenant,f.owner_id,'owner'),(v_tenant,v_fallback,'staff'),(v_tenant,v_multi,'staff'),
+       (v_tenant,v_deny,'staff'),(v_tenant,v_removed,'staff'),(v_tenant,v_promoted,'staff'),
+       (v_tenant,v_manager,'manager'),(f.other_tenant_id,v_other_staff,'staff'),(f.other_tenant_id,v_multi,'staff');
+   insert into public.branch_user_access(tenant_id,branch_id,user_id,can_operate)
+     values(v_tenant,v_main,v_multi,true),(v_tenant,v_sibling,v_multi,true),(v_tenant,v_inactive,v_multi,true),
+       (v_tenant,v_main,v_deny,false),(v_tenant,v_sibling,v_deny,true),
+       (v_tenant,v_main,v_removed,true),(v_tenant,v_main,v_promoted,true);
+   -- Invite an existing Auth identity through the actual invitation command.
+   -- Its existence does not itself grant membership or Branch scope.
+   v_invitation:=(public.invite_orderdesk_team_member(v_tenant,f.owner_id,
+       'seat-proof-'||v_pending::text||'@example.com','staff')->>'invitationId')::uuid;
+   perform public.invite_orderdesk_team_member(v_tenant,f.owner_id,'seat-manager-pending@example.com','manager');
+   insert into public.tenant_invitations(tenant_id,email,role,status,invited_by_user_id,expires_at,accepted_user_id)
+     values(v_tenant,'seat-expired-pending@example.com','staff','pending',f.owner_id,now()-interval '1 day',null),
+       (v_tenant,'seat-expired@example.com','staff','expired',f.owner_id,now()-interval '1 day',null),
+       (v_tenant,'seat-cancelled@example.com','staff','cancelled',f.owner_id,now()+interval '1 day',null),
+       (v_tenant,'seat-declined@example.com','staff','declined',f.owner_id,now()+interval '1 day',null),
+       (v_tenant,'seat-accepted@example.com','staff','accepted',f.owner_id,now()+interval '1 day',v_removed),
+       (f.other_tenant_id,'seat-other-pending@example.com','staff','pending',f.outsider_id,now()+interval '1 day',null);
+
+   select id into strict v_reg_main from public.sellertray_registers where tenant_id=v_tenant and branch_id=v_main and is_default;
+   select id into strict v_reg_sibling from public.sellertray_registers where tenant_id=v_tenant and branch_id=v_sibling and is_default;
+   insert into public.sellertray_registers(id,tenant_id,branch_id,code,name,is_default,is_active)
+     values(v_reg_extra,v_tenant,v_main,'EXTRA','Extra register',false,true),
+       (v_reg_inactive,v_tenant,v_main,'RETIRED','Inactive register',false,false);
+   -- A register can retain an active printer flag after deactivation.
+   -- Count configuration accurately rather than claiming installed devices.
+   insert into public.sellertray_printers(tenant_id,branch_id,register_id,display_name,transport,
+       hardware_identifier,paper_width_mm,is_default,is_active,created_by_user_id)
+     values(v_tenant,v_main,v_reg_main,'Printer one','bluetooth','seat-printer-1',58,false,true,f.owner_id),
+       (v_tenant,v_main,v_reg_inactive,'Printer on inactive register','bluetooth','seat-printer-2',58,false,true,f.owner_id),
+       (v_tenant,v_main,v_reg_extra,'Inactive printer','bluetooth','seat-printer-3',58,false,false,f.owner_id),
+       (v_tenant,v_sibling,v_reg_sibling,'Sibling printer','bluetooth','seat-printer-4',58,false,true,f.owner_id);
+   insert into public.sellertray_cash_shifts(tenant_id,branch_id,register_id,status,currency,opening_cash,opened_by_user_id)
+     values(v_tenant,v_main,v_reg_main,'open','NGN',0,v_fallback),
+       (v_tenant,v_sibling,v_reg_sibling,'open','NGN',0,v_multi);
+   insert into public.sellertray_cash_shifts(tenant_id,branch_id,register_id,status,currency,opening_cash,
+       opened_by_user_id,expected_cash,declared_cash,variance,closed_by_user_id,closed_at)
+     values(v_tenant,v_main,v_reg_extra,'closed','NGN',0,v_manager,0,0,0,v_manager,now());
+
+   select count(*) into v_audit_before from public.sellertray_membership_events where tenant_id=v_tenant;
+   select jsonb_agg(to_jsonb(i) order by i.id) into v_invites_before from public.tenant_invitations i where i.tenant_id=v_tenant;
+   select jsonb_agg(to_jsonb(m) order by m.user_id) into v_members_before from public.tenant_members m where m.tenant_id=v_tenant;
+   v_a:=public.get_sellertray_branch_purchase_preview_service(v_tenant,v_main,f.owner_id)->'usageEvidence';
+   v_b:=sellertray_private.branch_usage_evidence_internal(v_tenant,v_sibling,null);
+   v_inactive_evidence:=sellertray_private.branch_usage_evidence_internal(v_tenant,v_inactive,null);
+   v_other:=sellertray_private.branch_usage_evidence_internal(f.other_tenant_id,v_other_branch,null);
+   v_read_only:=v_audit_before=(select count(*) from public.sellertray_membership_events where tenant_id=v_tenant)
+     and v_invites_before=(select jsonb_agg(to_jsonb(i) order by i.id) from public.tenant_invitations i where i.tenant_id=v_tenant)
+     and v_members_before=(select jsonb_agg(to_jsonb(m) order by m.user_id) from public.tenant_members m where m.tenant_id=v_tenant);
+   begin
+     perform sellertray_private.branch_usage_evidence_internal(f.other_tenant_id,v_main,null);
+   exception when insufficient_privilege then v_missing_scope_denied:=true; end;
+   begin
+     perform public.get_sellertray_branch_purchase_preview_service(v_tenant,v_main,v_multi);
+   exception when insufficient_privilege then v_staff_denied:=true; end;
+   begin
+     perform public.get_sellertray_branch_purchase_preview_service(v_tenant,v_main,v_other_staff);
+   exception when insufficient_privilege then v_other_denied:=true; end;
+
+   -- Acceptance grants a current membership, with the existing fallback;
+   -- the invitation ceases to be pending. Role/removal use canonical writes.
+   perform public.accept_orderdesk_team_invitation(v_invitation,v_pending);
+   perform public.change_orderdesk_team_member(v_tenant,f.owner_id,v_removed,'remove',null);
+   perform public.change_orderdesk_team_member(v_tenant,f.owner_id,v_promoted,'set_role','manager');
+   perform set_config('request.jwt.claim.role','authenticated',true);
+   perform set_config('request.jwt.claim.sub',f.owner_id::text,true);
+   perform set_config('request.jwt.claims',jsonb_build_object('sub',f.owner_id,'role','authenticated','aal','aal2')::text,true);
+   perform public.set_sellertray_member_branch_access(v_tenant,v_fallback,v_main,false);
+   v_after:=sellertray_private.branch_usage_evidence_internal(v_tenant,v_main,null);
+   v_result:=jsonb_build_object(
+     'branchScope',v_a @> '{"staffWithReadAccess":4,"staffWithOperatingScope":4,"staffWithExplicitOperatingScope":3,"staffWithDefaultOperatingScope":1,"staffWithReadScopeOnly":0}'::jsonb
+       and v_b @> '{"staffWithReadAccess":2,"staffWithOperatingScope":2,"staffWithExplicitOperatingScope":2,"staffWithDefaultOperatingScope":0,"staffWithReadScopeOnly":0}'::jsonb
+       and v_inactive_evidence @> '{"staffWithReadAccess":1,"staffWithOperatingScope":0,"staffWithExplicitOperatingScope":0,"staffWithDefaultOperatingScope":0,"staffWithReadScopeOnly":1}'::jsonb
+       and v_other @> '{"staffWithReadAccess":2,"staffWithOperatingScope":2,"staffWithDefaultOperatingScope":2}'::jsonb,
+     'businessContext',v_a->'staffPopulationContext' @> '{"scopeKind":"business","currentCashierMemberships":5,"currentManagerMemberships":1,"currentOwnerMemberships":1,"unexpiredPendingCashierInvitations":1,"unexpiredPendingManagerInvitations":1}'::jsonb
+       and v_a->'staffPopulationContext'=v_b->'staffPopulationContext'
+       and v_other->'staffPopulationContext' @> '{"currentCashierMemberships":2,"currentManagerMemberships":0,"currentOwnerMemberships":1,"unexpiredPendingCashierInvitations":1,"unexpiredPendingManagerInvitations":0}'::jsonb,
+     'lifecycle',v_after @> '{"staffWithReadAccess":2,"staffWithOperatingScope":2,"staffWithExplicitOperatingScope":1,"staffWithDefaultOperatingScope":1,"staffWithReadScopeOnly":0}'::jsonb
+       and v_after->'staffPopulationContext' @> '{"currentCashierMemberships":4,"currentManagerMemberships":2,"currentOwnerMemberships":1,"unexpiredPendingCashierInvitations":0,"unexpiredPendingManagerInvitations":1}'::jsonb
+       and not exists(select 1 from public.branch_user_access a where a.tenant_id=v_tenant and a.user_id=v_removed)
+       and exists(select 1 from public.sellertray_membership_events m where m.tenant_id=v_tenant and m.invitation_id=v_invitation and m.event_type='invitation_accepted'),
+     'devices',v_a @> '{"activeRegisters":2,"registersWithOpenShifts":1,"activePrinterRecords":2,"activePrintersOnActiveRegisters":1,"verifiedPosInstallations":null}'::jsonb
+       and v_b @> '{"activeRegisters":1,"registersWithOpenShifts":1,"activePrinterRecords":1,"activePrintersOnActiveRegisters":1,"verifiedPosInstallations":null}'::jsonb
+       and v_inactive_evidence @> '{"registersWithOpenShifts":0,"activePrinterRecords":0,"activePrintersOnActiveRegisters":0,"verifiedPosInstallations":null}'::jsonb,
+     'authority',v_missing_scope_denied and v_staff_denied and v_other_denied and v_read_only,
+     'contract',v_a @> '{"termId":null,"quotaMeasurementVerified":false,"enforcementReady":false}'::jsonb
+       and v_a->'meterReadiness'->'limits' @> '[
+         {"code":"staff_seats","commercialUsage":null,"available":null,"enforcementReady":false,"observations":[
+           {"sourceCode":"staff_branch_operating_scope","observedValue":4,"coverage":"branch_permission_not_commercial_availability"},
+           {"sourceCode":"staff_default_operating_scope","observedValue":1,"coverage":"operating_scope_default_subset"}]},
+         {"code":"device_count","commercialUsage":null,"available":null,"enforcementReady":false,"observations":[
+           {"sourceCode":"register_records_with_open_shift","observedValue":1,"unitCode":"registers"},
+           {"sourceCode":"verified_pos_installations","observationState":"unavailable","observedValue":null,"coverage":"durable_branch_installation_identity_unavailable"}]}]'::jsonb,
+     'diagnostics',jsonb_build_object('main',v_a,'sibling',v_b,'inactive',v_inactive_evidence,'other',v_other,'after',v_after));
+   raise exception 'Rollback current resource observation proof' using errcode='ZX927';
+ exception when sqlstate 'ZX927' then return v_result;
+ end;
+end;
+$resource_proof$;
+create temp table branch_resource_proof as select pg_temp.prove_branch_staff_and_device_evidence() proof;
+select extensions.diag((proof->'diagnostics')::text) from branch_resource_proof
+ where not (proof @> '{"branchScope":true,"businessContext":true,"lifecycle":true,"devices":true,"authority":true,"contract":true}'::jsonb);
+select extensions.ok((select proof @> '{"branchScope":true}' from branch_resource_proof),
+ 'Cashier scope is exact to Business and Branch, partitions explicit/default operating permissions, and distinguishes inactive historical read access');
+select extensions.ok((select proof @> '{"businessContext":true}' from branch_resource_proof),
+ 'Business membership roles and unexpired pending invitation records are separate from Branch seats and exclude other Businesses and nonpending or expired invitations');
+select extensions.ok((select proof @> '{"lifecycle":true}' from branch_resource_proof),
+ 'Governed invitation acceptance, staff removal, manager promotion and explicit denial update the current scope without erasing membership history');
+select extensions.ok((select proof @> '{"devices":true}' from branch_resource_proof),
+ 'Logical registers, open shifts and printer configuration preserve exact Branch scope and never assert physical POS installation usage');
+select extensions.ok((select proof @> '{"authority":true,"contract":true}' from branch_resource_proof),
+ 'Current resource observations are read-only, deny unauthorized preview, distinguish unavailable installation evidence and never activate a quota');
+select extensions.ok(not exists(select 1 from (values('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.branch_staff_population_internal(uuid,uuid,timestamptz)','EXECUTE')),
+ 'Staff population helper remains private behind the existing verified Branch preview');
+
 -- Qualify explicit changed-price treatment in a subtransaction, retaining
 -- the original unchanged-price renewal fixture for the full lifecycle proof.
 create function pg_temp.prove_renewal_price_treatment() returns jsonb language plpgsql as $proof$
