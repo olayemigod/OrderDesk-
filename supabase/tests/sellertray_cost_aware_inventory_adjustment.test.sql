@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(29);
+select extensions.plan(35);
 
 select extensions.ok(
  to_regprocedure('public.apply_sellertray_stock_adjustment_with_cost(uuid,uuid,uuid,uuid,numeric,text,text,text,text,uuid,numeric,text,text)') is not null,
@@ -11,6 +11,28 @@ select extensions.ok(
  and not has_function_privilege('authenticated','public.apply_sellertray_stock_adjustment_with_cost(uuid,uuid,uuid,uuid,numeric,text,text,text,text,uuid,numeric,text,text)','EXECUTE')
  and not has_function_privilege('authenticated','public.record_sellertray_inventory_cost_basis_for_actor(uuid,uuid,numeric,text,text,uuid,uuid,uuid)','EXECUTE'),
  'Only service authority can submit actor-attributed adjustments'
+);
+
+select extensions.ok(
+ (select relrowsecurity from pg_class where oid='public.sellertray_inventory_adjustment_cost_intents'::regclass),
+ 'Cost intent table retains RLS'
+);
+select extensions.ok(
+ has_table_privilege('service_role','public.sellertray_inventory_adjustment_cost_intents','SELECT')
+ and has_table_privilege('service_role','public.sellertray_inventory_adjustment_cost_intents','INSERT')
+ and not exists (
+  select 1 from unnest(array['UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) as p(privilege)
+  where has_table_privilege('service_role','public.sellertray_inventory_adjustment_cost_intents',p.privilege)
+ ),
+ 'Service role can only read and insert retry intents, not mutate or delete them'
+);
+select extensions.ok(
+ not exists (
+  select 1 from unnest(array['anon','authenticated']) as r(role_name)
+  cross join unnest(array['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) as p(privilege)
+  where has_table_privilege(r.role_name,'public.sellertray_inventory_adjustment_cost_intents',p.privilege)
+ ),
+ 'Merchant and anonymous roles have no direct intent-table privileges'
 );
 
 create temp table cost_adjust_fixture (
@@ -45,10 +67,14 @@ select product_id,tenant_id,'Atomic Cost QA Product','ATOMIC-COST-QA',200,true,'
 update cost_adjust_fixture f set uom_id=u.id
 from public.catalog_item_uoms u where u.tenant_id=f.tenant_id and u.catalog_item_id=f.product_id and lower(u.uom_name)='each';
 
+grant select, update on cost_adjust_fixture to service_role;
+set local request.jwt.claim.role='service_role';
+set local role service_role;
 update cost_adjust_fixture f set movement=public.apply_sellertray_stock_adjustment_with_cost(
  f.tenant_id,f.branch_id,f.product_id,f.uom_id,5,'increase','COST-ADJ-001',
  'Data correction','cost-adjust-001',f.actor_id,20,'INVOICE-001','Documented cost for recovered inventory'
 );
+reset role;
 select extensions.is((select movement->>'costEvidenceStatus' from cost_adjust_fixture),'valued','Verified cost submitted with the adjustment');
 select extensions.ok((select movement->>'costEvidenceId' is not null from cost_adjust_fixture),'Cost evidence identity returned');
 select extensions.is(
@@ -75,13 +101,26 @@ select extensions.throws_ok($q$select public.apply_sellertray_stock_adjustment(
  tenant_id,branch_id,product_id,uom_id,1,'decrease','COST-BLOCK-002',
  'Damage','blocked-decrease-001',actor_id) from cost_adjust_fixture$q$,
  '42501','Active Branch access required for stock changes','Direct reduction requires Branch coverage');
+set local role service_role;
 update cost_adjust_fixture f set replay=public.apply_sellertray_stock_adjustment_with_cost(
  f.tenant_id,f.branch_id,f.product_id,f.uom_id,5,'increase','COST-ADJ-001',
  'Data correction','cost-adjust-001',f.actor_id,20,'INVOICE-001','Documented cost for recovered inventory'
 );
+reset role;
 select extensions.ok(
  (select replay->>'idempotentReplay'='true' and replay->>'costEvidenceId'=movement->>'costEvidenceId' from cost_adjust_fixture),
  'Exact-command replay is safe for stock and cost');
+
+select extensions.is(
+ (select count(*)::int from public.sellertray_inventory_adjustment_cost_intents i join cost_adjust_fixture f on i.tenant_id=f.tenant_id),
+ 1,'Service-role command and replay retain exactly one immutable intent'
+);
+set local role service_role;
+select extensions.throws_ok($q$update public.sellertray_inventory_adjustment_cost_intents
+ set cost_present=cost_present where false$q$,'42501',null::text,'Service role cannot directly update an immutable cost intent');
+select extensions.throws_ok($q$delete from public.sellertray_inventory_adjustment_cost_intents
+ where false$q$,'42501',null::text,'Service role cannot directly delete an immutable cost intent');
+reset role;
 
 create or replace function sellertray_private.management_candidate_enforced()
  returns boolean language sql immutable security invoker set search_path='' as $$select false$$;
