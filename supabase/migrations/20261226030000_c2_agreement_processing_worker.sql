@@ -2447,6 +2447,69 @@ $expired_recovery$;
 revoke all on function sellertray_private.branch_expired_recovery_eligible_internal(uuid,uuid,timestamptz,uuid)
  from public,anon,authenticated,service_role;
 
+-- A service-side order creator must not bypass the same reviewed-price
+-- treatment or silently drop/replace paid recurring add-on lines. Compare the
+-- committed snapshots, not the current catalogue at settlement: a later
+-- publication must not rewrite an already signed purchase.
+create function sellertray_private.branch_expired_recovery_commitment_valid_internal(
+ p_tenant_id uuid,p_predecessor_id uuid,p_successor_id uuid
+) returns boolean language sql stable set search_path='' as $recovery_commitment$
+ select exists(
+   select 1 from public.sellertray_branch_subscriptions prior
+   join public.sellertray_branch_subscriptions successor
+     on successor.tenant_id=prior.tenant_id and successor.branch_id=prior.branch_id
+     and successor.supersedes_branch_subscription_id=prior.id
+   join public.sellertray_commercial_order_price_snapshots old_line
+     on old_line.tenant_id=prior.tenant_id and old_line.commercial_order_id=prior.commercial_order_id
+     and old_line.branch_id=prior.branch_id and old_line.id=prior.commercial_order_line_id
+     and old_line.line_type='branch_subscription'
+   join public.sellertray_commercial_order_price_snapshots new_line
+     on new_line.tenant_id=successor.tenant_id and new_line.commercial_order_id=successor.commercial_order_id
+     and new_line.branch_id=successor.branch_id and new_line.id=successor.commercial_order_line_id
+     and new_line.line_type='branch_subscription'
+   where prior.tenant_id=p_tenant_id and prior.id=p_predecessor_id and successor.id=p_successor_id
+     and prior.plan_profile_version_id=successor.plan_profile_version_id
+     and prior.billing_cycle=successor.billing_cycle and old_line.currency=new_line.currency
+     and old_line.source_price_version_id is not null and new_line.source_price_version_id is not null
+     and (old_line.source_price_version_id=new_line.source_price_version_id
+       or exists(select 1 from sellertray_private.branch_renewal_price_receipts r
+         join sellertray_private.branch_renewal_price_decisions d on d.tenant_id=r.tenant_id and d.id=r.decision_id
+         where r.tenant_id=successor.tenant_id and r.commercial_order_id=successor.commercial_order_id
+           and d.predecessor_id=prior.id and d.plan_impact is null and d.price_version_id=new_line.source_price_version_id))
+     and not exists(select 1 from public.sellertray_commercial_order_price_snapshots l
+       where l.tenant_id=prior.tenant_id and l.branch_id=prior.branch_id
+         and l.commercial_order_id in (prior.commercial_order_id,successor.commercial_order_id)
+         and l.line_type='branch_addon' and l.billing_cycle is distinct from prior.billing_cycle)
+     and not exists(select 1 from public.sellertray_branch_subscription_addons a
+       where a.tenant_id=prior.tenant_id and a.branch_subscription_id=prior.id
+         and a.entitlement_until>prior.entitlement_period_end-interval '1 microsecond'
+         and (a.commercial_order_id is distinct from prior.commercial_order_id
+           or not exists(select 1 from public.sellertray_commercial_order_price_snapshots l
+             where l.tenant_id=prior.tenant_id and l.commercial_order_id=prior.commercial_order_id
+               and l.branch_id=prior.branch_id and l.line_type='branch_addon' and l.id=a.commercial_order_line_id)))
+     and not exists(select 1 from public.sellertray_commercial_order_price_snapshots l
+       where l.tenant_id=prior.tenant_id and l.commercial_order_id=prior.commercial_order_id
+         and l.branch_id=prior.branch_id and l.line_type='branch_addon'
+         and not exists(select 1 from public.sellertray_branch_subscription_addons a
+           where a.tenant_id=prior.tenant_id and a.branch_subscription_id=prior.id and a.branch_id=prior.branch_id
+             and a.commercial_order_id=prior.commercial_order_id and a.commercial_order_line_id=l.id
+             and a.addon_version_id=l.addon_version_id and a.billing_cycle=l.billing_cycle
+             and a.entitlement_from<prior.entitlement_period_end and a.entitlement_until=prior.entitlement_period_end))
+     and (select coalesce(jsonb_agg(jsonb_build_array(l.addon_version_id,l.billing_cycle,l.source_price_version_id,
+         l.currency,l.quantity,l.gross_amount) order by l.addon_version_id),'[]'::jsonb)
+       from public.sellertray_commercial_order_price_snapshots l
+       where l.tenant_id=prior.tenant_id and l.branch_id=prior.branch_id
+         and l.commercial_order_id=prior.commercial_order_id and l.line_type='branch_addon')
+       =(select coalesce(jsonb_agg(jsonb_build_array(l.addon_version_id,l.billing_cycle,l.source_price_version_id,
+         l.currency,l.quantity,l.gross_amount) order by l.addon_version_id),'[]'::jsonb)
+       from public.sellertray_commercial_order_price_snapshots l
+       where l.tenant_id=successor.tenant_id and l.branch_id=successor.branch_id
+         and l.commercial_order_id=successor.commercial_order_id and l.line_type='branch_addon')
+ );
+$recovery_commitment$;
+revoke all on function sellertray_private.branch_expired_recovery_commitment_valid_internal(uuid,uuid,uuid)
+ from public,anon,authenticated,service_role;
+
 -- Apply these prerequisites again under the existing reconciliation locks.
 -- A late, unqueued renewal cannot backdate to a missed anniversary, release
 -- provisional entitlement, or treat an expired suspension as a paid renewal.
@@ -2465,7 +2528,8 @@ begin
      if queued_at is null and prior.entitlement_period_end<=checked_at
        and (not sellertray_private.branch_expired_recovery_eligible_internal(p_tenant_id,prior.id,checked_at,term.id)
          or target<>''active'' or term.setup_required or prior.plan_profile_version_id<>term.plan_profile_version_id
-         or prior.billing_cycle<>term.billing_cycle) then
+         or prior.billing_cycle<>term.billing_cycle
+         or not sellertray_private.branch_expired_recovery_commitment_valid_internal(p_tenant_id,prior.id,term.id)) then
        return summary||jsonb_build_object(''outcome'',''renewal_review'');
      end if;
 '||anchor);

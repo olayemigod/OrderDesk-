@@ -1911,7 +1911,7 @@ begin
  return new;
 end;
 $test_clock$;
-create function pg_temp.prove_recurring_addon_renewal() returns jsonb language plpgsql as $recurring_proof$
+create function pg_temp.prove_recurring_addon_renewal(p_recovery boolean default false) returns jsonb language plpgsql as $recurring_proof$
 declare
  f c2_legal_proof_fixture%rowtype;
  v_branch uuid:=gen_random_uuid();
@@ -1935,6 +1935,8 @@ declare
  v_fn regprocedure;
  v_body text;
  v_proof jsonb;
+ v_recovery_at timestamptz;
+ v_no_early boolean;
 begin
  select * into strict f from c2_legal_proof_fixture;
  select method into strict v_method from earned;
@@ -1985,6 +1987,22 @@ begin
        select s.* into strict v_term from public.sellertray_branch_subscriptions s where s.id=v_term.id;
        select to_jsonb(a) into strict v_assignment from public.sellertray_branch_subscription_addons a
          where a.tenant_id=f.tenant_id and a.branch_subscription_id=v_term.id;
+       if p_recovery then
+         v_recovery_at:=v_term.entitlement_period_end+interval '2 days';
+         perform set_config('test.c2_recurring_due',v_recovery_at::text,true);
+         create trigger c2_test_recurring_event_clock before insert on public.sellertray_branch_subscription_events
+           for each row execute function pg_temp.c2_recurring_addon_event_clock();
+         foreach v_fn in array array[
+           'sellertray_private.project_branch_renewal_internal(uuid,uuid,jsonb,boolean)'::regprocedure,
+           'sellertray_private.prepare_merchant_branch_commitment_internal(uuid,uuid,jsonb,uuid,uuid,uuid)'::regprocedure,
+           'sellertray_private.branch_recurring_renewal_lines_internal(uuid,uuid,timestamptz)'::regprocedure
+         ] loop
+           v_body:=pg_get_functiondef(v_fn);
+           execute replace(v_body,'clock_timestamp()',format('%L::timestamptz',v_recovery_at));
+         end loop;
+         v_body:=pg_get_functiondef('sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure);
+         execute replace(v_body,'statement_timestamp()',format('%L::timestamptz',v_recovery_at));
+       end if;
        v_preview:=public.get_sellertray_branch_purchase_preview_service(f.tenant_id,v_branch,f.owner_id);
        select a into strict v_offer from jsonb_array_elements(v_preview->'renewal'->'options') a where a->>'isDefault'='true';
        begin
@@ -1997,6 +2015,8 @@ begin
      else
        select s.* into strict v_successor from public.sellertray_branch_subscriptions s
          where s.tenant_id=f.tenant_id and s.commercial_order_id=v_order;
+       v_no_early:=not exists(select 1 from public.sellertray_branch_subscription_addons a where a.branch_subscription_id=v_successor.id)
+         and v_successor.lifecycle_status='pending';
        perform public.select_sellertray_commercial_payment_method(f.tenant_id,v_successor.installment_obligation_id,v_method,gen_random_uuid(),f.admin_id);
        perform public.record_sellertray_c2_direct_payment_confirmation(f.tenant_id,v_successor.installment_obligation_id,v_method,
          'addon-renew-payment-'||left(f.tenant_id::text,8),12500,now(),'Synthetic add-on renewal payment','{}',gen_random_uuid(),f.admin_id);
@@ -2015,6 +2035,22 @@ begin
        where q.successor_id=v_successor.id and q.predecessor_id=v_term.id and q.due_at=v_term.entitlement_period_end),
      'noEarlyAddon',not exists(select 1 from public.sellertray_branch_subscription_addons a where a.branch_subscription_id=v_successor.id),
      'historyUnchanged',v_assignment=(select to_jsonb(a) from public.sellertray_branch_subscription_addons a where a.branch_subscription_id=v_term.id));
+   if p_recovery then
+     v_proof:=v_proof||jsonb_build_object(
+       'recoveryOffer',v_preview->'renewal' @> '{"status":"recovery_offer_available","expiredRecovery":true}'
+         and v_offer->>'termStartPolicy'='after_verified_settlement',
+       'noEarlyAddon',v_no_early,
+       'newWindow',exists(select 1 from public.sellertray_branch_subscription_addons a
+         join public.sellertray_branch_subscriptions s on s.tenant_id=a.tenant_id and s.id=a.branch_subscription_id
+         where a.tenant_id=f.tenant_id and a.branch_subscription_id=v_successor.id
+           and s.lifecycle_status='active' and a.addon_version_id=v_version and a.billing_cycle='yearly'
+           and a.entitlement_from=v_recovery_at and a.entitlement_until=v_recovery_at+interval '1 year'
+           and a.entitlement_from=s.entitlement_period_start and a.entitlement_until=s.entitlement_period_end),
+       'noQueue',not exists(select 1 from sellertray_private.prepaid_branch_renewals q where q.successor_id=v_successor.id),
+       'paidCommitment',sellertray_private.branch_expired_recovery_commitment_valid_internal(f.tenant_id,v_term.id,v_successor.id),
+       'settlementReplay',sellertray_private.reconcile_paid_branch_internal(f.tenant_id,v_successor.installment_obligation_id)->>'outcome'='unchanged');
+     raise exception 'Rollback expired recurring add-on proof' using errcode='ZX920';
+   end if;
    perform set_config('test.c2_recurring_due',v_term.entitlement_period_end::text,true);
    foreach v_fn in array array[
      'sellertray_private.process_due_branch_renewals_internal(uuid,integer)'::regprocedure,
@@ -2045,6 +2081,9 @@ $recurring_proof$;
 select extensions.ok(pg_temp.prove_recurring_addon_renewal() @>
  '{"unpaidNoAddon":true,"active":true,"exactAssignment":true,"offer":true,"omissionDenied":true,"exactTotal":true,"replay":true,"pending":true,"noEarlyAddon":true,"historyUnchanged":true,"dueActivation":true,"continuousAddon":true,"dueReplay":true,"priorStillImmutable":true}',
  'Paid recurring add-on assignment and exact same-plan renewal use signed lines with anniversary continuity and no early or duplicate access');
+select extensions.ok(pg_temp.prove_recurring_addon_renewal(true) @>
+ '{"unpaidNoAddon":true,"active":true,"exactAssignment":true,"offer":true,"omissionDenied":true,"exactTotal":true,"replay":true,"recoveryOffer":true,"noEarlyAddon":true,"historyUnchanged":true,"newWindow":true,"noQueue":true,"paidCommitment":true,"settlementReplay":true}',
+ 'Expired recurring bundle starts a fresh paid Branch and add-on window without bridging the lapse or rewriting prior assignments');
 
 -- A second signed purchase renews only A. Its receipt cannot grant early access.
 create temp table renewal as select x.tenant_id,sa.id prior_id,sa.branch_id,sa.entitlement_period_end deadline,
@@ -2086,6 +2125,7 @@ declare
  v_unpaid boolean:=false;
  v_pending boolean:=false;
  v_repriced boolean:=false;
+ v_unreviewed_denied boolean:=false;
  v_new_price uuid;
  v_price_decision uuid;
  v_repriced_before jsonb;
@@ -2142,6 +2182,45 @@ begin
          where id=(v_prior_before->>'commercial_order_line_id')::uuid),
        9500,now()-interval '1 second',null,'Synthetic expired renewal override proof',gen_random_uuid(),f.admin_id);
      v_repriced_before:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'renewal';
+     -- Bypass attempt through the older service-only canonical creator: its
+     -- price is current, but it has no reviewed renewal price receipt. Even
+     -- a signed and settled purchase must stay pending for review.
+     begin
+       perform set_config('request.jwt.claim.role','service_role',true);
+       perform set_config('request.jwt.claim.sub','',true);
+       perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+       v_result:=public.create_sellertray_c2_branch_commercial_order(r.tenant_id,'NGN',jsonb_build_array(
+         jsonb_build_object('branchId',r.branch_id,'planProfileVersionId',(v_prior_before->>'plan_profile_version_id')::uuid,
+           'billingCycle','yearly','setupRequired',false,'supersedesBranchSubscriptionId',r.prior_id,
+           'installmentTemplateId',(v_active_offer->>'templateId')::uuid)),
+         'unreviewed-expired-'||left(r.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id);
+       v_order:=(v_result->>'commercialOrderId')::uuid;
+       v_form:=public.issue_sellertray_commercial_order_form_admin(r.tenant_id,v_order,null,f.template_id,
+         'unreviewed-expired-form-'||left(r.tenant_id::text,8),null,'Synthetic service bypass proof',f.admin_id);
+       v_package:=public.create_sellertray_agreement_package(r.tenant_id,v_form,f.later_master_id);
+       perform set_config('request.jwt.claim.role','authenticated',true);
+       perform set_config('request.jwt.claim.sub',f.owner_id::text,true);
+       perform set_config('request.jwt.claims',jsonb_build_object('sub',f.owner_id,'role','authenticated','aal','aal2')::text,true);
+       perform public.confirm_sellertray_agreement_package_reviewed(r.tenant_id,v_form,v_package,
+         (select package_fingerprint from public.sellertray_agreement_packages where id=v_package),
+         'Business Owner','{"authority_confirmed":true}',gen_random_uuid(),f.owner_id);
+       perform set_config('request.jwt.claim.role','service_role',true);
+       perform set_config('request.jwt.claim.sub','',true);
+       perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+       select s.* into strict v_term from public.sellertray_branch_subscriptions s
+         where s.tenant_id=r.tenant_id and s.commercial_order_id=v_order and s.branch_id=r.branch_id;
+       perform public.select_sellertray_commercial_payment_method(r.tenant_id,v_term.installment_obligation_id,v_method,gen_random_uuid(),f.admin_id);
+       perform public.record_sellertray_c2_direct_payment_confirmation(r.tenant_id,v_term.installment_obligation_id,v_method,
+         'unreviewed-expired-payment-'||left(r.tenant_id::text,8),9500,now(),'Synthetic unreviewed settlement','{}',gen_random_uuid(),f.admin_id);
+       set constraints public.c2_after_direct_confirmation immediate;
+       v_unreviewed_denied:=not sellertray_private.branch_expired_recovery_commitment_valid_internal(
+         r.tenant_id,r.prior_id,v_term.id)
+         and exists(select 1 from public.sellertray_branch_subscriptions s where s.id=v_term.id
+           and s.lifecycle_status='pending' and s.entitlement_period_start is null)
+         and sellertray_private.reconcile_paid_branch_internal(r.tenant_id,v_term.installment_obligation_id)->>'outcome'='renewal_review';
+       raise exception 'Rollback unreviewed service order' using errcode='ZX924';
+     exception when sqlstate 'ZX924' then null;
+     end;
      perform set_config('request.jwt.claim.sub',f.admin_id::text,true);
      perform set_config('request.jwt.claim.role','authenticated',true);
      perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal2')::text,true);
@@ -2208,7 +2287,7 @@ begin
        'predecessorId',r.prior_id,'renewalEnabled',false),
      'freshOffer',v_offer @> '{"termStartPolicy":"after_verified_settlement","setupPriceVersionId":null,"totalAmount":10000}',
      'unpaid',v_unpaid,'staleDenied',v_stale_denied,'outsiderDenied',v_outsider_denied,
-     'duplicateDenied',v_duplicate_denied,'pending',v_pending,'suspensionDenied',v_suspension_denied,'repriced',v_repriced,
+     'duplicateDenied',v_duplicate_denied,'pending',v_pending,'suspensionDenied',v_suspension_denied,'repriced',v_repriced,'unreviewedDenied',v_unreviewed_denied,
      'newTerm',v_term.lifecycle_status='active' and v_term.supersedes_branch_subscription_id=r.prior_id
        and v_term.entitlement_period_start=v_now and v_term.entitlement_period_end=v_now+interval '1 year',
      'gap',public.sellertray_branch_subscription_effective_status(r.prior_id,r.deadline)='expired'
@@ -2228,11 +2307,12 @@ $recovery_proof$;
 create temp table expired_recovery_proof as
  select recorded,pg_temp.prove_expired_branch_recovery(recorded) proof from (values(false),(true)) x(recorded);
 select extensions.ok(proof @>
- '{"preview":true,"freshOffer":true,"unpaid":true,"staleDenied":true,"outsiderDenied":true,"duplicateDenied":true,"pending":true,"suspensionDenied":true,"repriced":true,"newTerm":true,"gap":true,"noQueue":true,"history":true,"replay":true}',
+ '{"preview":true,"freshOffer":true,"unpaid":true,"staleDenied":true,"outsiderDenied":true,"duplicateDenied":true,"pending":true,"suspensionDenied":true,"repriced":true,"unreviewedDenied":true,"newTerm":true,"gap":true,"noQueue":true,"history":true,"replay":true}',
  'Expired paid Branch recovery preserves the gap, isolates siblings and requires settlement; recorded expiry='||recorded::text)
  from expired_recovery_proof;
 select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
- where has_function_privilege(role_name,'sellertray_private.branch_expired_recovery_eligible_internal(uuid,uuid,timestamptz,uuid)','EXECUTE')),
+ where has_function_privilege(role_name,'sellertray_private.branch_expired_recovery_eligible_internal(uuid,uuid,timestamptz,uuid)','EXECUTE')
+ or has_function_privilege(role_name,'sellertray_private.branch_expired_recovery_commitment_valid_internal(uuid,uuid,uuid)','EXECUTE')),
  'Expired recovery eligibility remains private until approved runtime cutover');
 
 -- Reuse current native terms and the immutable source-message Branch.
