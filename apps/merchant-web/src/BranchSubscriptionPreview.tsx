@@ -25,6 +25,7 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
     no_subscription: 'No native Branch subscription is available to renew.',
     subscription_review: 'This Branch needs a subscription review before renewal.',
     renewal_pending: 'A renewal commitment already exists. Review it in your billing records.',
+    withdrawn_plan_review_required: 'The previous plan is no longer offered. Contact support for a reviewed replacement before renewing.',
     subscriber_treatment_required: 'No approved renewal offer is currently available. Contact support to review your subscription terms.',
     recovery_offer_available: 'This Branch subscription has expired. Review the available offer to restore access. A new term starts after verified settlement and agreement confirmation; the expired period is not backdated.',
     offer_available: 'These are the currently approved renewal offers for this Branch, including any authorised retained subscription price.',
@@ -68,11 +69,15 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
     {preview ? <><section className="panel page-stack">
       <h3>Branch renewal preview</h3>
       <p>{renewalMessages[text(renewal.status)] || 'Renewal status is unavailable.'}</p>
+      {renewal.priorPlanWithdrawn === true ? <div className="role-lock">
+        <strong>{text(renewal.priorPlanName) || 'Previous plan'} is no longer offered</strong>
+        <p className="muted">{renewal.expiredRecovery === true ? 'Your past subscription and records are preserved. A replacement must be reviewed before access can restart.' : 'Your purchased term is unchanged. A replacement plan requires review before the next term.'}</p>
+      </div> : null}
       {due && Number.isFinite(due.getTime()) ? <p className="muted">{renewal.expiredRecovery === true ? 'Previous term ended:' : 'Current term ends:'} {due.toLocaleDateString('en-NG')}</p> : null}
       {renewal.currentSubscriptionAmount != null ? <p>{renewal.expiredRecovery === true ? 'Previous subscription:' : 'Current subscription:'} {money(renewal.currentSubscriptionAmount,text(renewal.currency))}</p> : null}
       {record(renewal.planMigrationImpact).targetPlanVersionId ? <div className="role-lock">
-        <strong>Approved change at your next renewal</strong>
-        <p className="muted">Your current plan remains unchanged until the term ends. No historical records will be removed. Usage verification is not yet available for restrictive changes.</p>
+        <strong>{renewal.priorPlanWithdrawn === true ? 'Approved replacement plan' : 'Approved change at your next renewal'}</strong>
+        <p className="muted">{renewal.expiredRecovery === true ? 'The replacement starts a new term after verified settlement.' : 'Your current plan remains unchanged until the term ends.'} No historical records will be removed. Restrictive changes require further review.</p>
         {rows(record(renewal.planMigrationImpact).limitChanges).map((change, index) => <p key={index}>{text(change.name)}: {change.priorUnlimited === true ? 'Unlimited' : String(change.priorLimit ?? 'Not specified')} → {change.targetUnlimited === true ? 'Unlimited' : String(change.targetLimit ?? 'Not specified')}</p>)}
       </div> : null}
       {rows(renewal.options).map((offer) => <div className="access-card" key={[offer.planVersionId,offer.templateId,offer.currency].map(text).join(':')}>

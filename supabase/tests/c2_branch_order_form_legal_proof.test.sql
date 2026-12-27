@@ -2661,6 +2661,245 @@ select extensions.ok(pg_temp.prove_branch_plan_migration() @>
  '{"unapprovedDenied":true,"staleImpactDenied":true,"preview":true,"scopeDenied":true,"scopePreview":true,"afterApprovalDenied":true,"exactPrice":true,"receipt":true,"pending":true,"historyUnchanged":true,"noEarlyActivation":true}',
  'Explicit nonrestrictive plan change needs exact reviewed impact, settles at the next Branch anniversary and preserves history');
 
+-- A catalogue withdrawal is not a revocation of an already bought term.
+-- Prove the active/prepaid, expired/fresh and active-commitment/late-payment
+-- paths using the same approved replacement and immutable receipt. The test
+-- clock is advanced only inside this rollback subtransaction.
+create function pg_temp.prove_withdrawn_plan_replacement(p_mode text) returns jsonb language plpgsql as $withdrawal_proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ r renewal%rowtype;
+ v_plan uuid:=gen_random_uuid();
+ v_version uuid:=gen_random_uuid();
+ v_price uuid:=gen_random_uuid();
+ v_old_version uuid;
+ v_old_price uuid;
+ v_offer jsonb;
+ v_preview jsonb;
+ v_impact jsonb;
+ v_decision uuid;
+ v_order uuid;
+ v_form uuid;
+ v_package uuid;
+ v_cmd uuid:=gen_random_uuid();
+ v_term public.sellertray_branch_subscriptions%rowtype;
+ v_method uuid;
+ v_old_cutoff timestamptz;
+ v_target_cutoff timestamptz;
+ v_start timestamptz;
+ v_fn regprocedure;
+ v_body text;
+ v_before jsonb;
+ v_after jsonb;
+ v_prior_before jsonb;
+ v_sibling_before jsonb;
+ v_pending boolean:=false;
+ v_guard_denied boolean:=false;
+ v_new_order_denied boolean:=false;
+ v_old_price_denied boolean:=false;
+ v_unapproved_denied boolean:=false;
+ v_mfa_denied boolean:=false;
+ v_target_guard_denied boolean:=false;
+ v_no_unapproved_offer boolean:=false;
+ v_active_unchanged boolean:=false;
+ v_impact_visible boolean:=false;
+ v_reviewed boolean:=false;
+ v_replay boolean:=false;
+ v_paid_result jsonb;
+ v_proof jsonb;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select * into strict r from renewal;
+ select method into strict v_method from earned;
+ select s.plan_profile_version_id,l.source_price_version_id,to_jsonb(s) into strict v_old_version,v_old_price,v_prior_before
+   from expansion_terms s join public.sellertray_commercial_order_price_snapshots l on l.id=s.commercial_order_line_id
+   where s.id=r.prior_id;
+ select to_jsonb(s) into strict v_sibling_before from expansion_terms s where s.branch_id<>r.branch_id;
+ v_start:=case when p_mode='prepaid' then r.deadline else r.deadline+interval '2 days' end;
+ begin
+   perform set_config('request.jwt.claim.role','service_role',true);
+   perform set_config('request.jwt.claim.sub','',true);
+   perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+   v_before:=public.resolve_sellertray_branch_entitlement(r.tenant_id,r.branch_id,clock_timestamp());
+   begin
+     perform public.retire_sellertray_plan_profile_version_admin(v_old_version,
+       (v_prior_before->>'committed_at')::timestamptz,'Synthetic retroactive cutoff attempt',f.admin_id);
+   exception when check_violation then v_guard_denied:=true;
+   end;
+   -- The existing catalogue convention withdraws new offers on actual
+   -- retirement even if the historical cutoff is scheduled for tomorrow.
+   v_old_cutoff:=clock_timestamp()+interval '1 day';
+   perform public.retire_sellertray_plan_profile_version_admin(v_old_version,v_old_cutoff,
+     'Synthetic withdrawn predecessor',f.admin_id);
+   v_after:=public.resolve_sellertray_branch_entitlement(r.tenant_id,r.branch_id,clock_timestamp());
+   v_active_unchanged:=v_before @> jsonb_build_object('effectiveStatus','active','planProfileVersionId',v_old_version)
+     and v_after @> jsonb_build_object('effectiveStatus','active','planProfileVersionId',v_old_version)
+     and v_before->'features'=v_after->'features' and v_before->'capabilities'=v_after->'capabilities'
+     and v_before->'limits'=v_after->'limits'
+     and v_prior_before=(select to_jsonb(s) from expansion_terms s where s.id=r.prior_id)
+     and v_sibling_before=(select to_jsonb(s) from expansion_terms s where s.branch_id<>r.branch_id);
+   -- Old price rows are still valid historical identities: the canonical
+   -- new-order gate, not mere browser filtering, must prevent reuse.
+   begin
+     perform public.create_sellertray_c2_branch_commercial_order(r.tenant_id,'NGN',jsonb_build_array(
+       jsonb_build_object('branchId',r.branch_id,'planProfileVersionId',v_old_version,'billingCycle','yearly',
+         'setupRequired',false,'supersedesBranchSubscriptionId',r.prior_id)),
+       'withdrawn-old-attempt-'||left(r.tenant_id::text,8),gen_random_uuid(),'system',f.admin_id);
+   exception when check_violation then v_new_order_denied:=true;
+   end;
+   insert into public.sellertray_plan_profiles(id,code,default_display_name,status,created_by_user_id)
+     values(v_plan,'c2_withdrawn_replacement','Reviewed replacement','active',f.admin_id);
+   insert into public.sellertray_plan_profile_versions(id,plan_profile_id,version,status,display_name,description,merchant_summary,
+     allowed_billing_cycles,effective_from,change_reason,created_by_user_id,published_by_user_id,published_at)
+     values(v_version,v_plan,1,'published','Reviewed replacement','Replacement for withdrawn plan','Reviewed replacement',
+       array['yearly']::text[],now()-interval '1 day','Synthetic replacement proof',f.admin_id,f.admin_id,now());
+   insert into public.sellertray_commercial_price_versions(id,price_kind,charge_type_code,plan_profile_version_id,
+     billing_cycle,currency,gross_amount,effective_from,status,change_reason,created_by_user_id,approved_by_user_id,approved_at,price_scope)
+     values(v_price,'subscription','branch_subscription',v_version,'yearly','NGN',11000,now()-interval '1 day','published',
+       'Synthetic replacement price',f.admin_id,f.admin_id,now(),'standard');
+   if p_mode='expired' then
+     foreach v_fn in array array[
+       'sellertray_private.project_branch_renewal_internal(uuid,uuid,jsonb,boolean)'::regprocedure,
+       'sellertray_private.prepare_merchant_branch_commitment_internal(uuid,uuid,jsonb,uuid,uuid,uuid)'::regprocedure,
+       'sellertray_private.record_branch_renewal_treatment_internal(uuid,uuid,uuid,text,uuid,jsonb)'::regprocedure,
+       'sellertray_private.branch_plan_change_reviews_internal(uuid,uuid,uuid,jsonb)'::regprocedure,
+       'sellertray_private.branch_recurring_renewal_lines_internal(uuid,uuid,timestamptz)'::regprocedure
+     ] loop
+       v_body:=pg_get_functiondef(v_fn);
+       execute replace(v_body,'clock_timestamp()',format('%L::timestamptz',v_start));
+     end loop;
+   end if;
+   v_preview:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id);
+   v_no_unapproved_offer:=v_preview->'renewal' @> '{"priorPlanWithdrawn":true,"status":"withdrawn_plan_review_required","options":[]}'
+     and not exists(select 1 from jsonb_array_elements(v_preview->'options') a where a->>'planVersionId'=v_old_version::text);
+   select a into strict v_offer from jsonb_array_elements(v_preview->'options') a
+     where a->>'subscriptionPriceVersionId'=v_price::text and a->>'isDefault'='true';
+   begin
+     perform sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,
+       v_offer||jsonb_build_object('replacesWithdrawnPlan',true)||case when p_mode='expired'
+         then '{"termStartPolicy":"after_verified_settlement"}'::jsonb else '{}'::jsonb end,gen_random_uuid(),f.owner_id);
+   exception when check_violation then v_unapproved_denied:=true;
+   end;
+   v_impact:=sellertray_private.branch_scoped_plan_impact_internal(r.tenant_id,r.prior_id,v_version);
+   v_impact_visible:=v_preview->'planChangeReviews' @>jsonb_build_array(v_impact) and v_impact->>'restrictive'='false';
+   perform set_config('request.jwt.claim.sub',f.admin_id::text,true);
+   perform set_config('request.jwt.claim.role','authenticated',true);
+   perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal1')::text,true);
+   begin
+     perform sellertray_private.record_branch_plan_migration_internal(r.tenant_id,r.prior_id,v_price,
+       'Synthetic single-factor attempt',gen_random_uuid(),v_impact);
+   exception when insufficient_privilege then v_mfa_denied:=true;
+   end;
+   perform set_config('request.jwt.claims',jsonb_build_object('sub',f.admin_id,'role','authenticated','aal','aal2')::text,true);
+   begin
+     perform sellertray_private.record_branch_renewal_price_decision_internal(r.tenant_id,r.prior_id,v_old_price,
+       'Synthetic withdrawn price attempt',gen_random_uuid());
+   exception when check_violation then v_old_price_denied:=true;
+   end;
+   v_decision:=sellertray_private.record_branch_plan_migration_internal(r.tenant_id,r.prior_id,v_price,
+     'Synthetic replacement approval',gen_random_uuid(),v_impact);
+   v_preview:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id);
+   select a into strict v_offer from jsonb_array_elements(v_preview->'renewal'->'options') a
+     where a->>'subscriptionPriceVersionId'=v_price::text and a->>'isDefault'='true';
+   v_reviewed:=v_offer @> '{"replacesWithdrawnPlan":true,"totalAmount":11000,"setupPriceVersionId":null}'
+     and (p_mode<>'expired' or v_offer->>'termStartPolicy'='after_verified_settlement')
+     and v_preview->'renewal'->'planMigrationImpact'=v_impact;
+   v_order:=(sellertray_private.create_merchant_branch_renewal_internal(
+     r.tenant_id,r.branch_id,r.prior_id,v_offer,v_cmd,f.owner_id)->>'commercialOrderId')::uuid;
+   -- A second retirement after creation must not invalidate this exact
+   -- commitment or its subsequently confirmed Order Form.
+   begin
+     perform public.retire_sellertray_plan_profile_version_admin(v_version,
+       (select ordered_at from public.sellertray_commercial_orders where id=v_order),
+       'Synthetic cutoff across pending order',f.admin_id);
+   exception when check_violation then v_target_guard_denied:=true;
+   end;
+   v_target_cutoff:=clock_timestamp()+interval '1 day';
+   perform public.retire_sellertray_plan_profile_version_admin(v_version,v_target_cutoff,
+     'Synthetic withdrawal after commitment',f.admin_id);
+   v_replay:=sellertray_private.create_merchant_branch_renewal_internal(r.tenant_id,r.branch_id,r.prior_id,v_offer,v_cmd,f.owner_id)
+     @>jsonb_build_object('commercialOrderId',v_order,'idempotentReplay',true);
+   perform set_config('request.jwt.claim.role','service_role',true);
+   perform set_config('request.jwt.claim.sub','',true);
+   perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+   v_form:=public.issue_sellertray_commercial_order_form_admin(r.tenant_id,v_order,null,f.template_id,
+     'withdrawn-replacement-'||left(r.tenant_id::text,8),null,'Synthetic withdrawn replacement',f.admin_id);
+   v_package:=public.create_sellertray_agreement_package(r.tenant_id,v_form,f.later_master_id);
+   perform set_config('request.jwt.claim.role','authenticated',true);
+   perform set_config('request.jwt.claim.sub',f.owner_id::text,true);
+   perform set_config('request.jwt.claims',jsonb_build_object('sub',f.owner_id,'role','authenticated','aal','aal2')::text,true);
+   perform public.confirm_sellertray_agreement_package_reviewed(r.tenant_id,v_form,v_package,
+     (select package_fingerprint from public.sellertray_agreement_packages where id=v_package),
+     'Business Owner','{"authority_confirmed":true}',gen_random_uuid(),f.owner_id);
+   perform set_config('request.jwt.claim.role','service_role',true);
+   perform set_config('request.jwt.claim.sub','',true);
+   perform set_config('request.jwt.claims','{"role":"service_role"}',true);
+   select s.* into strict v_term from public.sellertray_branch_subscriptions s where s.tenant_id=r.tenant_id and s.commercial_order_id=v_order;
+   v_pending:=v_term.lifecycle_status='pending' and v_term.entitlement_period_start is null
+     and sellertray_private.reconcile_paid_branch_internal(r.tenant_id,v_term.installment_obligation_id)->>'outcome'='payment_required';
+   if p_mode<>'prepaid' then
+     perform set_config('test.c2_recovery_at',v_start::text,true);
+     create trigger c2_test_withdrawn_event_clock before insert on public.sellertray_branch_subscription_events
+       for each row execute function pg_temp.c2_recovery_event_time();
+     v_body:=pg_get_functiondef('sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure);
+     execute replace(v_body,'statement_timestamp()',format('%L::timestamptz',v_start));
+   end if;
+   perform public.select_sellertray_commercial_payment_method(r.tenant_id,v_term.installment_obligation_id,v_method,gen_random_uuid(),f.admin_id);
+   perform public.record_sellertray_c2_direct_payment_confirmation(r.tenant_id,v_term.installment_obligation_id,v_method,
+     'withdrawn-pay-'||left(r.tenant_id::text,8),11000,now(),'Synthetic replacement settlement','{}',gen_random_uuid(),f.admin_id);
+   set constraints public.c2_after_direct_confirmation immediate;
+   if p_mode='prepaid' then
+     v_pending:=v_pending and exists(select 1 from sellertray_private.prepaid_branch_renewals q
+       join public.sellertray_branch_subscriptions s on s.id=q.successor_id
+       where q.successor_id=v_term.id and q.due_at=r.deadline and s.lifecycle_status='pending');
+     perform set_config('test.c2_recovery_at',v_start::text,true);
+     create trigger c2_test_withdrawn_event_clock before insert on public.sellertray_branch_subscription_events
+       for each row execute function pg_temp.c2_recovery_event_time();
+     foreach v_fn in array array['sellertray_private.reconcile_paid_branch_internal(uuid,uuid)'::regprocedure,
+       'sellertray_private.process_due_branch_renewals_internal(uuid,integer)'::regprocedure] loop
+       v_body:=pg_get_functiondef(v_fn);
+       execute replace(v_body,'statement_timestamp()',format('%L::timestamptz',v_start));
+     end loop;
+     v_paid_result:=sellertray_private.process_due_branch_renewals_internal(r.tenant_id,10);
+   else
+     v_paid_result:=jsonb_build_object('activated',case when exists(select 1 from public.sellertray_branch_subscriptions s
+       where s.id=v_term.id and s.lifecycle_status='active')
+       and not exists(select 1 from sellertray_private.prepaid_branch_renewals q where q.successor_id=v_term.id) then 1 else 0 end);
+   end if;
+   select s.* into strict v_term from public.sellertray_branch_subscriptions s where s.id=v_term.id;
+   v_proof:=jsonb_build_object(
+     'cutoffGuard',v_guard_denied,'newOrderDenied',v_new_order_denied,'currentAccessPreserved',v_active_unchanged,
+     'noUnapprovedOffer',v_no_unapproved_offer,'unapprovedDenied',v_unapproved_denied,'mfaDenied',v_mfa_denied,
+     'oldPriceDenied',v_old_price_denied,'impactVisible',v_impact_visible,'reviewedOffer',v_reviewed,
+     'pendingUnpaid',v_pending,'targetCutoffGuard',v_target_guard_denied,'replayAfterWithdrawal',v_replay,
+     'receipt',exists(select 1 from sellertray_private.branch_renewal_price_receipts q
+       where q.commercial_order_id=v_order and q.decision_id=v_decision and q.withdrawn_plan_replacement)
+       and sellertray_private.branch_plan_migration_receipt_valid_internal(r.tenant_id,v_order,r.prior_id,r.branch_id,v_version),
+     'newTerm',v_paid_result @> '{"activated":1}' and v_term.lifecycle_status='active'
+       and v_term.plan_profile_version_id=v_version and v_term.supersedes_branch_subscription_id=r.prior_id
+       and v_term.entitlement_period_start=v_start and v_term.entitlement_period_end=v_start+interval '1 year',
+     'retiredTargetAccess',public.resolve_sellertray_branch_entitlement(r.tenant_id,r.branch_id,v_start)
+       @>jsonb_build_object('effectiveStatus','active','planProfileVersionId',v_version),
+     'priorExpired',public.sellertray_branch_subscription_effective_status(r.prior_id,r.deadline)='expired',
+     'history',v_prior_before=(select to_jsonb(s) from expansion_terms s where s.id=r.prior_id)
+       and v_sibling_before=(select to_jsonb(s) from expansion_terms s where s.branch_id<>r.branch_id),
+     'settlementReplay',sellertray_private.reconcile_paid_branch_internal(r.tenant_id,v_term.installment_obligation_id)->>'outcome'='unchanged');
+   raise exception 'Rollback withdrawn plan proof' using errcode='ZX925';
+ exception when sqlstate 'ZX925' then return v_proof;
+ end;
+end;
+$withdrawal_proof$;
+create temp table withdrawn_plan_proof as
+ select mode,pg_temp.prove_withdrawn_plan_replacement(mode) proof from (values ('prepaid'),('expired'),('late')) t(mode);
+select extensions.ok(proof @>
+ '{"cutoffGuard":true,"newOrderDenied":true,"currentAccessPreserved":true,"noUnapprovedOffer":true,"unapprovedDenied":true,"mfaDenied":true,"oldPriceDenied":true,"impactVisible":true,"reviewedOffer":true,"pendingUnpaid":true,"targetCutoffGuard":true,"replayAfterWithdrawal":true,"receipt":true,"newTerm":true,"retiredTargetAccess":true,"priorExpired":true,"history":true,"settlementReplay":true}',
+ 'Withdrawn plan replacement preserves purchased access and exact commitment: '||mode)
+ from withdrawn_plan_proof;
+select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.branch_plan_withdrawn_internal(uuid,timestamptz)','EXECUTE')
+ or has_function_privilege(role_name,'sellertray_private.guard_plan_retirement_commitments_internal()','EXECUTE')),
+ 'Withdrawn-plan helpers remain private');
+
 -- Drive the existing end-to-end prepaid renewal proof through the new
 -- staged Owner command rather than the lower-level system creator.
 alter table renewal add column reviewed_offer jsonb, add column command_id uuid default gen_random_uuid();
