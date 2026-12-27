@@ -2592,6 +2592,11 @@ begin
     where id=v_a_good and processing_status='processing';
    v_claimed:=v_claimed and not public.claim_sellertray_inbound_message(v_a_good);
 
+   -- The broader legal fixture intentionally keeps the legacy subscription
+   -- restricted. Prepare a synthetic operational scope only within this
+   -- rollback proof, without bypassing the current subscription write guard.
+   update public.tenant_subscriptions set status='active',trial_ends_at=null,grace_ends_at=null
+     where tenant_id=r.tenant_id;
    insert into public.orders(id,tenant_id,branch_id,customer_id,source_message_id,status,source,currency)
      values(v_order_a,r.tenant_id,r.branch_id,v_customer,v_a_good,'needs_review','whatsapp','NGN'),
        (v_order_b,r.tenant_id,v_b,v_customer,v_b_good,'needs_review','whatsapp','NGN');
@@ -2659,13 +2664,17 @@ begin
        {"sourceCode":"recorded_outbound_queued","coverage":"unambiguous_source_linked_queue_cohort","observedValue":10},
        {"sourceCode":"recorded_outbound_provider_acknowledged","unitCode":"distinct_provider_message_identities","coverage":"qualified_recorded_provider_identity_not_delivery","observedValue":3},
        {"sourceCode":"recorded_outbound_identity_unqualified","coverage":"ambiguous_identity_excluded_from_acknowledged","observedValue":2}]}]'::jsonb
-       and v_a_readiness @> '{"quotaMeasurementVerified":false,"enforcementReady":false}'::jsonb);
+       and v_a_readiness @> '{"quotaMeasurementVerified":false,"enforcementReady":false}'::jsonb,
+     'diagnostics',jsonb_build_object('a',v_a-'meterReadiness','b',v_b_usage-'meterReadiness',
+       'claimed',v_claimed,'crossTenantDenied',v_cross_tenant_denied,'sourceDeletedPreserved',v_deleted_preserved,'unchanged',v_before=v_after));
    raise exception 'Rollback WhatsApp activity evidence proof' using errcode='ZX926';
  exception when sqlstate 'ZX926' then return v_result;
  end;
 end;
 $wa_proof$;
 create temp table branch_whatsapp_proof as select pg_temp.prove_branch_whatsapp_activity() proof;
+select extensions.diag((proof->'diagnostics')::text) from branch_whatsapp_proof
+ where not (proof @> '{"inbound":true,"queue":true,"ack":true,"scope":true,"missing":true,"contract":true}'::jsonb);
 select extensions.ok((select proof @> '{"inbound":true}' from branch_whatsapp_proof),
  'Inbound processing retry changes one message state without inflating current-term message counts, with exact Branch isolation');
 select extensions.ok((select proof @> '{"queue":true,"scope":true}' from branch_whatsapp_proof),
