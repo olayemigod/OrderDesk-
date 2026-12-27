@@ -1566,6 +1566,50 @@ begin
 end;
 $function$;
 
+-- Reconcile the two older first-purchase producers with the native producer.
+-- The compatibility core and Admin implementation were historically directly
+-- executable by service_role. Their only supported callers are the existing
+-- SECURITY DEFINER wrappers, which enforce actor and Business serialization.
+-- Keep invoker mode and the legacy preparation/replay semantics, but close
+-- raw helper execution in this unapplied candidate. Put registration after
+-- all snapshots, schedule lines and the audit fact, before fresh result only.
+do $legacy_producers$
+declare
+ v_signature text;
+ v_definition text;
+ v_fresh_return constant text:=E'  return jsonb_build_object(\n    ''commercialOrderId'',v_order_id,\n    ''installmentObligationId'',v_obligation_id,';
+ v_admin_guard constant text:='if v_role<>''admin'' then raise exception';
+begin
+ foreach v_signature in array array[
+   'public.create_sellertray_initial_installment_purchase_core(uuid,text,text,uuid[],text,text,text,uuid)',
+   'public.create_sellertray_initial_installment_purchase_admin_impl(uuid,text,text,uuid[],text,text,text,uuid)'
+ ] loop
+   select pg_get_functiondef(p.oid) into strict v_definition from pg_catalog.pg_proc p
+   where p.oid=pg_catalog.to_regprocedure(v_signature) and not p.prosecdef;
+   if length(v_definition)-length(replace(v_definition,v_fresh_return,''))<>length(v_fresh_return)
+     or strpos(v_definition,'''idempotentReplay'',true')=0
+     or strpos(v_definition,'''idempotentReplay'',true')>=strpos(v_definition,v_fresh_return)
+     or strpos(v_definition,'''sellertray_create_initial_installment_purchase''')=0
+     or strpos(v_definition,'''sellertray_create_initial_installment_purchase''')>=strpos(v_definition,v_fresh_return)
+     or strpos(v_definition,'register_agreement_processing_internal')<>0 then
+     raise exception 'Unexpected legacy first-purchase producer baseline: %',v_signature;
+   end if;
+   if v_signature like '%_admin_impl(%' then
+     if length(v_definition)-length(replace(v_definition,v_admin_guard,''))<>length(v_admin_guard) then
+       raise exception 'Unexpected legacy Admin implementation role guard';
+     end if;
+     v_definition:=replace(v_definition,v_admin_guard,'if v_role is distinct from ''admin'' then raise exception');
+   end if;
+   execute replace(v_definition,v_fresh_return,
+     E'  perform sellertray_private.register_agreement_processing_internal(p_tenant_id,v_order_id,v_obligation_id);\n\n'||v_fresh_return);
+ end loop;
+end
+$legacy_producers$;
+revoke all on function public.create_sellertray_initial_installment_purchase_core(uuid,text,text,uuid[],text,text,text,uuid)
+ from public,anon,authenticated,service_role;
+revoke all on function public.create_sellertray_initial_installment_purchase_admin_impl(uuid,text,text,uuid[],text,text,text,uuid)
+ from public,anon,authenticated,service_role;
+
 CREATE OR REPLACE FUNCTION public.create_sellertray_initial_installment_purchase_merchant(p_tenant_id uuid, p_plan_code text, p_currency text, p_branch_ids uuid[], p_structure_code text, p_command_id uuid, p_actor_user_id uuid)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1643,8 +1687,7 @@ begin
   );
 
   if not coalesce((v_result->>'idempotentReplay')::boolean,false) then
-    perform sellertray_private.register_agreement_processing_internal(
-      p_tenant_id,(v_result->>'commercialOrderId')::uuid,(v_result->>'installmentObligationId')::uuid);
+    -- The core registered the exact subject atomically on fresh creation.
     -- The Owner has already passed the existing onboarding authority.
     -- Managed preparation retains a retryable exception if the approved
     -- template is unavailable. Neither purchase replay nor a read retries it.
@@ -1699,8 +1742,7 @@ begin
     p_actor_user_id
   );
   if not coalesce((v_result->>'idempotentReplay')::boolean,false) then
-    perform sellertray_private.register_agreement_processing_internal(
-      p_tenant_id,(v_result->>'commercialOrderId')::uuid,(v_result->>'installmentObligationId')::uuid);
+    -- The implementation already registered the complete subject.
     -- Preserve the existing Admin entry authority, but no new legal
     -- instrument is issued until the Business accepts the required Master.
     perform public.ensure_sellertray_agreement_package_managed(

@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(109);
+select extensions.plan(112);
 
 create temp table oa5_billing_runtime_fixture (
   admin_user_id uuid not null,
@@ -250,7 +250,7 @@ select extensions.ok(
     lower(pg_get_functiondef('public.create_sellertray_initial_installment_purchase_core(uuid,text,text,uuid[],text,text,text,uuid)'::regprocedure)),
     'get_sellertray_onboarding_state_core'
   )=0,
-  'shared first-purchase core remains unchanged as the pre-C2 write compatibility guard'
+  'shared first-purchase core retains the pre-C2 write compatibility guard'
 );
 
 select extensions.ok(
@@ -267,11 +267,103 @@ select extensions.ok(
   has_function_privilege('service_role','public.get_sellertray_commercial_billing_center(uuid,uuid)','EXECUTE')
   and not has_function_privilege('authenticated','public.get_sellertray_commercial_billing_center(uuid,uuid)','EXECUTE')
   and not has_function_privilege('anon','public.get_sellertray_commercial_billing_center(uuid,uuid)','EXECUTE')
-  and has_function_privilege('service_role','public.create_sellertray_initial_installment_purchase_core(uuid,text,text,uuid[],text,text,text,uuid)','EXECUTE')
-  and not has_function_privilege('authenticated','public.create_sellertray_initial_installment_purchase_core(uuid,text,text,uuid[],text,text,text,uuid)','EXECUTE')
-  and not has_function_privilege('anon','public.create_sellertray_initial_installment_purchase_core(uuid,text,text,uuid[],text,text,text,uuid)','EXECUTE'),
-  'Billing and shared first-purchase grants remain service-role only'
+  and has_function_privilege('service_role','public.create_sellertray_initial_installment_purchase_merchant(uuid,text,text,uuid[],text,uuid,uuid)','EXECUTE')
+  and has_function_privilege('service_role','public.create_sellertray_initial_installment_purchase_admin(uuid,text,text,uuid[],text,text,text,uuid)','EXECUTE')
+  and not exists(select 1 from (values ('service_role'),('authenticated'),('anon')) r(role_name)
+    where has_function_privilege(role_name,'public.create_sellertray_initial_installment_purchase_core(uuid,text,text,uuid[],text,text,text,uuid)','EXECUTE')
+       or has_function_privilege(role_name,'public.create_sellertray_initial_installment_purchase_admin_impl(uuid,text,text,uuid[],text,text,text,uuid)','EXECUTE')),
+  'Billing and authorized Merchant/Admin entry points remain service-role only; raw purchase helpers are owner-only in the candidate'
 );
+
+-- The source candidate deliberately closes the previous direct service
+-- grants, rather than exposing a second unauthorised queue registration path.
+-- Prove both invoker helpers register only on their completed fresh return,
+-- and the wrappers remain the sole managed service entry points.
+select extensions.ok(
+ not exists(select 1 from (values
+  ('public.create_sellertray_initial_installment_purchase_core(uuid,text,text,uuid[],text,text,text,uuid)'),
+  ('public.create_sellertray_initial_installment_purchase_admin_impl(uuid,text,text,uuid[],text,text,text,uuid)')
+ ) v(signature) join pg_catalog.pg_proc p on p.oid=to_regprocedure(v.signature)
+ cross join lateral (select pg_get_functiondef(p.oid) d) x
+ where p.prosecdef or strpos(x.d,'register_agreement_processing_internal')<=strpos(x.d,'''idempotentReplay'',true')
+   or strpos(x.d,'register_agreement_processing_internal')<=strpos(x.d,'''sellertray_create_initial_installment_purchase''')
+   or strpos(x.d,'register_agreement_processing_internal')>=strpos(x.d,'''idempotentReplay'',false'))
+ and not exists(select 1 from (values
+  ('public.create_sellertray_initial_installment_purchase_merchant(uuid,text,text,uuid[],text,uuid,uuid)'),
+  ('public.create_sellertray_initial_installment_purchase_admin(uuid,text,text,uuid[],text,text,text,uuid)')
+ ) v(signature) join pg_catalog.pg_proc p on p.oid=to_regprocedure(v.signature)
+ cross join lateral (select pg_get_functiondef(p.oid) d) x
+ where not p.prosecdef or strpos(x.d,'register_agreement_processing_internal')<>0
+   or strpos(x.d,'ensure_sellertray_agreement_package_managed')=0),
+ 'Both legacy producers register after durable creation evidence and never on exact replay; their authorized wrappers initiate one managed preparation');
+
+-- Qualify the Admin producer independently of the existing Merchant fixture.
+-- Use the already published synthetic price and keep the separate Business
+-- unaccepted so the actual Master prerequisite must remain effective.
+create function pg_temp.prove_legacy_admin_producer() returns jsonb language plpgsql as $admin_proof$
+declare
+ f oa5_billing_runtime_fixture%rowtype;
+ v_tenant uuid:=gen_random_uuid();
+ v_branch uuid;
+ v_reference text:='ST-ADMIN-PROOF-'||gen_random_uuid()::text;
+ v_purchase jsonb;
+ v_replay jsonb;
+ v_processing jsonb;
+ v_order uuid;
+ v_obligation uuid;
+ v_wrapper_denied boolean:=false;
+ v_impl_denied boolean:=false;
+ v_proof jsonb;
+begin
+ select * into strict f from oa5_billing_runtime_fixture;
+ begin
+   insert into public.tenants(id,name,slug,merchant_code,subscription_status)
+     values(v_tenant,'OA5 Admin producer proof','oa5-admin-producer-'||left(v_tenant::text,8),'O5X','trial');
+   insert into public.tenant_members(tenant_id,user_id,role) values(v_tenant,f.owner_user_id,'owner');
+   select id into strict v_branch from public.branches where tenant_id=v_tenant and is_default;
+   begin
+     perform public.create_sellertray_initial_installment_purchase_admin(v_tenant,'business','NGN',array[v_branch],
+       'two_installment_70_30',v_reference,'Synthetic unauthorized Admin wrapper invocation',f.owner_user_id);
+   exception when insufficient_privilege then v_wrapper_denied:=true; end;
+   begin
+     perform public.create_sellertray_initial_installment_purchase_admin_impl(v_tenant,'business','NGN',array[v_branch],
+       'two_installment_70_30',v_reference,'Synthetic unauthorized Admin helper invocation',f.owner_user_id);
+   exception when insufficient_privilege then v_impl_denied:=true; end;
+   v_purchase:=public.create_sellertray_initial_installment_purchase_admin(v_tenant,'business','NGN',array[v_branch],
+     'two_installment_70_30',v_reference,'Synthetic authorized Admin producer proof',f.admin_user_id);
+   v_order:=(v_purchase->>'commercialOrderId')::uuid;
+   v_obligation:=(v_purchase->>'installmentObligationId')::uuid;
+   select to_jsonb(p) into strict v_processing from public.sellertray_agreement_package_processing p
+     where p.tenant_id=v_tenant and p.commercial_order_id=v_order and p.installment_obligation_id=v_obligation;
+   v_replay:=public.create_sellertray_initial_installment_purchase_admin(v_tenant,'business','NGN',array[v_branch],
+     'two_installment_70_30',v_reference,'Synthetic authorized Admin producer proof',f.admin_user_id);
+   v_proof:=jsonb_build_object(
+     'authority',v_wrapper_denied and v_impl_denied,
+     'registration',v_purchase->>'idempotentReplay'='false'
+       and v_processing @> jsonb_build_object('subject_kind','installment_obligation','subject_id',v_obligation,
+         'orchestration_actor_user_id',f.admin_user_id,'status','retryable','attempt_count',0,'last_result_code','master_acceptance_required')
+       and (select count(*)=1 from public.sellertray_agreement_package_processing p where p.tenant_id=v_tenant),
+     'replay',v_replay @> jsonb_build_object('commercialOrderId',v_order,'installmentObligationId',v_obligation,'idempotentReplay',true)
+       and v_processing=(select to_jsonb(p) from public.sellertray_agreement_package_processing p where p.tenant_id=v_tenant and p.commercial_order_id=v_order)
+       and (select count(*)=1 from public.sellertray_commercial_orders o where o.tenant_id=v_tenant),
+     'noFabrication',not exists(select 1 from public.sellertray_master_agreement_acceptances a where a.tenant_id=v_tenant)
+       and not exists(select 1 from public.sellertray_commercial_order_forms o where o.tenant_id=v_tenant)
+       and not exists(select 1 from public.sellertray_commercial_direct_payment_confirmations p where p.tenant_id=v_tenant)
+       and not exists(select 1 from public.sellertray_commercial_installment_payment_confirmations p where p.tenant_id=v_tenant)
+       and not exists(select 1 from public.sellertray_commercial_entitlement_events e where e.tenant_id=v_tenant),
+     'diagnostics',jsonb_build_object('purchase',v_purchase,'processing',v_processing,'replay',v_replay));
+   raise exception 'Rollback Admin producer proof' using errcode='ZX928';
+ exception when sqlstate 'ZX928' then return v_proof;
+ end;
+end;
+$admin_proof$;
+create temp table legacy_admin_producer_proof as select pg_temp.prove_legacy_admin_producer() proof;
+select extensions.diag((proof->'diagnostics')::text) from legacy_admin_producer_proof
+ where not (proof @> '{"authority":true,"registration":true,"replay":true,"noFabrication":true}'::jsonb);
+select extensions.ok((select proof @> '{"authority":true,"registration":true}' from legacy_admin_producer_proof),
+ 'Admin first-purchase wrapper retains role checks, registers one exact installment-obligation subject and waits for Master acceptance without consuming an attempt');
+select extensions.ok((select proof @> '{"replay":true,"noFabrication":true}' from legacy_admin_producer_proof),
+ 'Admin exact purchase replay retains the original processing row without fabricating legal or payment authority');
 
 select extensions.ok(
   to_regprocedure('public.sellertray_business_is_preparing(uuid)') is not null

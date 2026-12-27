@@ -4,7 +4,7 @@ description: "Governing skill for every SellerTray redesign, implementation, ref
 metadata:
   author: ProcessEdge Solutions Limited
   product: SellerTray
-  version: "0.1.22"
+  version: "0.1.23"
   status: governing
 ---
 
@@ -484,6 +484,16 @@ The current governed Money Foundation implements the rules above with the follow
 4. Tax display on a receipt/invoice is a separate merchant setting from tax calculation. A merchant may hide the tax breakdown from the printed receipt/invoice only where policy allows; hiding the line must never remove already-applicable tax from the commercial total.
 5. Returns/refunds must reverse the corresponding historical tax for the approved returned quantity/value rather than applying today’s settings to rewrite the original tax history.
 6. Reporting must distinguish subtotal/revenue basis, tax and gross transaction total as required so collected tax is not silently treated as ordinary sales revenue.
+
+## Approved bank partnership and revenue-sharing direction (2026-12-10)
+
+- Prioritise Kuda, ProvidusUnity and Moniepoint only for the current new merchant banking partnership initiative: low-cost invoice-specific transfer collection, direct bank verification and connected POS as applicable. Deprioritise new Monnify, Paystack, Flutterwave, Wema/ALATPay and NetPlus partnership development. Preserve existing Paystack and Flutterwave merchant payment functionality, historical payment references, and separate platform subscription billing.
+- Bank-funded revenue sharing is approved as a commercial negotiation model: SellerTray may receive an agreed portion of the bank's own processing revenue or a bank-funded partnership commission, without increasing the merchant's agreed payment tariff solely to fund SellerTray's share. The bank remains responsible for regulated payment processing and direct merchant settlement; SellerTray must not hold or route merchant customer funds through its operating account.
+- Preserve zero SellerTray percentage-of-sales/GMV charges to merchants. A bank-funded commission is distinct from a merchant-facing sales commission. No new merchant-facing flat payment surcharge, revenue-share percentage, minimum commitment or binding commercial agreement is approved by this decision alone.
+- Actual bank tariff, revenue-share terms, merchant onboarding and authorisation, regulatory obligations, API access and settlement arrangements must be confirmed before activation. Keep any partnership commission accounting separate from merchant invoice settlement, customer balances, and existing subscription/usage billing.
+- Integrate any approved provider through the existing shared payment core, preserving tenant and branch scope, verification and idempotency, partial-payment policy, audit history, and WhatsApp compatibility. This workstream does not supersede ongoing release corrections or authorise production changes.
+
+The new bank-partnership implementation follows C2 release qualification; this policy is not a release prerequisite or authority to activate a new provider.
 
 # 10. Bluetooth printing and hardware
 
