@@ -2410,7 +2410,7 @@ select extensions.ok(not exists(select 1 from public.sellertray_limit_definition
  and (status<>'candidate' or meter_code is not null or reset_period is not null)),
  'No candidate limit activation, binding or commercial reset period seeded by the meter foundation');
 select extensions.throws_ok(
- $update public.sellertray_limit_definitions set reset_period='invented' where code='ai_usage'$,
+ $reset_test$update public.sellertray_limit_definitions set reset_period='invented' where code='ai_usage'$reset_test$,
  '23514',null,'Unsupported commercial reset periods are rejected');
 select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated'),('service_role')) r(role_name)
  where has_function_privilege(role_name,'sellertray_private.branch_usage_evidence_internal(uuid,uuid,uuid)','EXECUTE')
