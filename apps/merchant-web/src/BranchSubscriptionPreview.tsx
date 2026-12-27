@@ -103,6 +103,7 @@ export default function BranchSubscriptionPreview({ tenantId, centerData }: Prop
         {rows(meterReadiness.limits).map((limit) => <div className="role-lock" key={text(limit.code)}>
           <strong>{text(limit.displayName)}</strong>
           <p className="muted">{limit.commercialState === 'definition_not_active' || limit.commercialState === 'meter_unbound' ? 'Usage allowance not configured' : 'Usage allowance not verified'}</p>
+          {limit.code === 'whatsapp_usage' && <p className="muted">Processing and queue states describe the same recorded messages, not additional usage. Provider acknowledgement does not confirm recipient delivery.</p>}
           {rows(limit.observations).length === 0 ? <p>Recorded activity unavailable</p> : rows(limit.observations).map((observation) => <p key={text(observation.sourceCode)}>{text(observation.displayName)}: {observation.observationState === 'observed' && typeof observation.observedValue === 'number' ? observation.observedValue.toLocaleString('en-NG') : 'Unavailable'}</p>)}
         </div>)}
       </div> : <><p className="muted">Commercial usage allowances and report export usage are unavailable.</p>

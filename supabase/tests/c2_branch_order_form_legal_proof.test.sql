@@ -2526,6 +2526,162 @@ select extensions.ok(not exists(select 1 from (values ('anon'),('authenticated')
  or has_function_privilege(role_name,'sellertray_private.branch_meter_readiness_internal(jsonb)','EXECUTE')),
  'Usage and proposed impact helpers remain private behind existing verified comparison boundary');
 
+-- Isolate the actual WhatsApp queue/message source qualification in rollback
+-- fixtures. Do not invoke a provider, worker or hosted queue.
+create function pg_temp.prove_branch_whatsapp_activity() returns jsonb language plpgsql as $wa_proof$
+declare
+ f c2_legal_proof_fixture%rowtype;
+ r renewal%rowtype;
+ v_b uuid;
+ v_other_branch uuid;
+ v_customer uuid:=gen_random_uuid();
+ v_wrong_customer uuid:=gen_random_uuid();
+ v_other_customer uuid:=gen_random_uuid();
+ v_a_good uuid:=gen_random_uuid();
+ v_a_fail uuid:=gen_random_uuid();
+ v_a_pending uuid:=gen_random_uuid();
+ v_a_processing uuid:=gen_random_uuid();
+ v_b_good uuid:=gen_random_uuid();
+ v_b_fail uuid:=gen_random_uuid();
+ v_old_message uuid:=gen_random_uuid();
+ v_deleted_message uuid:=gen_random_uuid();
+ v_other_message uuid:=gen_random_uuid();
+ v_order_a uuid:=gen_random_uuid();
+ v_order_b uuid:=gen_random_uuid();
+ v_now timestamptz;
+ v_old timestamptz;
+ v_claimed boolean;
+ v_cross_tenant_denied boolean:=false;
+ v_deleted_queue uuid;
+ v_deleted_preserved boolean;
+ v_a jsonb;
+ v_b_usage jsonb;
+ v_no_term jsonb;
+ v_a_readiness jsonb;
+ v_before jsonb;
+ v_after jsonb;
+ v_result jsonb;
+begin
+ select * into strict f from c2_legal_proof_fixture;
+ select * into strict r from renewal;
+ select branch_id into strict v_b from expansion_terms where branch_id<>r.branch_id;
+ select id into strict v_other_branch from public.branches where tenant_id=f.other_tenant_id and is_default;
+ v_now:=clock_timestamp();
+ v_old:=least((r.old_a->>'entitlement_period_start')::timestamptz,
+   (r.old_b->>'entitlement_period_start')::timestamptz)-interval '1 second';
+ begin
+   insert into public.customers(id,tenant_id,wa_id,display_name,phone)
+     values(v_customer,r.tenant_id,'2348000000071','WA proof customer','2348000000071'),
+       (v_wrong_customer,r.tenant_id,'2348000000072','WA other customer','2348000000072'),
+       (v_other_customer,f.other_tenant_id,'2348000000073','WA other Business customer','2348000000073');
+   insert into public.inbound_messages(id,tenant_id,branch_id,customer_id,provider_message_id,message_type,text_body,raw_payload,
+     received_at,processing_status,processing_attempts,processing_completed_at)
+     values(v_a_good,r.tenant_id,r.branch_id,v_customer,'wamid.c2.wa.good','text','test','{}',v_now,'failed',2,null),
+       (v_a_fail,r.tenant_id,r.branch_id,v_customer,'wamid.c2.wa.failed','text','test','{}',v_now,'failed',1,null),
+       (v_a_pending,r.tenant_id,r.branch_id,v_customer,'wamid.c2.wa.pending','text','test','{}',v_now,'received',0,null),
+       (v_a_processing,r.tenant_id,r.branch_id,v_customer,'wamid.c2.wa.processing','text','test','{}',v_now,'processing',1,null),
+       (v_b_good,r.tenant_id,v_b,v_customer,'wamid.c2.wa.bgood','text','test','{}',v_now,'completed',1,v_now),
+       (v_b_fail,r.tenant_id,v_b,v_customer,'wamid.c2.wa.bfailed','text','test','{}',v_now,'failed',1,null),
+       (v_old_message,r.tenant_id,r.branch_id,v_customer,'wamid.c2.wa.old','text','test','{}',v_old,'completed',1,v_old),
+       (v_deleted_message,r.tenant_id,r.branch_id,v_customer,'wamid.c2.wa.deleted','text','test','{}',v_old,'completed',1,v_old),
+       (v_other_message,f.other_tenant_id,v_other_branch,v_other_customer,'wamid.c2.wa.other','text','test','{}',v_now,'completed',1,v_now);
+   -- Reclaim the one existing failed message; its terminal state changes,
+   -- but neither its retained Branch nor count/identity changes.
+   v_claimed:=public.claim_sellertray_inbound_message(v_a_good);
+   update public.inbound_messages set processing_status='completed',processing_completed_at=clock_timestamp()
+    where id=v_a_good and processing_status='processing';
+   v_claimed:=v_claimed and not public.claim_sellertray_inbound_message(v_a_good);
+
+   insert into public.orders(id,tenant_id,branch_id,customer_id,source_message_id,status,source,currency)
+     values(v_order_a,r.tenant_id,r.branch_id,v_customer,v_a_good,'needs_review','whatsapp','NGN'),
+       (v_order_b,r.tenant_id,v_b,v_customer,v_b_good,'needs_review','whatsapp','NGN');
+   -- Synthetic provider identities deliberately exercise duplicates, missing
+   -- IDs, source conflicts and late sends. No Meta request is made.
+   insert into public.outbound_notifications(tenant_id,order_id,customer_id,source_inbound_message_id,event_key,delivery_status,
+     from_phone_number_id,to_wa_id,message_body,provider_message_id,attempt_count,created_at,sent_at)
+     values
+       (r.tenant_id,v_order_a,v_customer,null,'order_received','sent','synthetic-phone','2348000000071','test','wamid.out.a1',1,v_now,v_now),
+       (r.tenant_id,null,v_customer,v_a_good,'customer_enquiry_reply','sent','synthetic-phone','2348000000071','test','wamid.out.a2',2,v_now,v_now),
+       (r.tenant_id,v_order_a,v_customer,v_a_good,'order_status_reply','sent','synthetic-phone','2348000000071','test','wamid.out.a2',1,v_now,v_now),
+       (r.tenant_id,null,v_customer,v_a_fail,'workflow_clarification','failed','synthetic-phone','2348000000071','test',null,3,v_now,null),
+       (r.tenant_id,null,v_customer,v_a_pending,'customer_enquiry_reply','pending','synthetic-phone','2348000000071','test',null,0,v_now,null),
+       (r.tenant_id,v_order_a,v_customer,null,'order_accepted','template_required','synthetic-phone','2348000000071','test',null,1,v_now,null),
+       (r.tenant_id,v_order_a,v_customer,v_a_good,'order_receipt','sent','synthetic-phone','2348000000071','test',null,1,v_now,v_now),
+       (r.tenant_id,v_order_a,v_customer,null,'order_ready','skipped','synthetic-phone','2348000000071','test',null,0,v_now,null),
+       (r.tenant_id,null,v_customer,v_a_processing,'workflow_clarification','sent','synthetic-phone','2348000000071','test','wamid.out.conflict',1,v_now,v_now),
+       (r.tenant_id,v_order_a,v_customer,null,'order_out_for_delivery','sent','synthetic-phone','2348000000071','test','wamid.out.late',1,v_old,v_now),
+       (r.tenant_id,v_order_a,v_customer,null,'order_cancelled','sent','synthetic-phone','2348000000071','test','wamid.out.old',1,v_old,v_old),
+       (r.tenant_id,v_order_a,v_customer,null,'order_rejected','sent','synthetic-phone','2348000000071','test','wamid.out.span',1,v_now,v_now),
+       (r.tenant_id,null,v_customer,v_old_message,'workflow_clarification','sent','synthetic-phone','2348000000071','test','wamid.out.span',1,v_old,v_old),
+       (r.tenant_id,null,v_customer,v_b_good,'customer_enquiry_reply','sent','synthetic-phone','2348000000071','test','wamid.out.conflict',1,v_now,v_now),
+       (r.tenant_id,null,v_customer,v_b_fail,'workflow_clarification','failed','synthetic-phone','2348000000071','test',null,1,v_now,null),
+       (r.tenant_id,v_order_b,v_customer,null,'order_received','sent','synthetic-phone','2348000000071','test','wamid.out.b1',1,v_now,v_now),
+       (r.tenant_id,v_order_a,v_customer,v_b_good,'order_status_reply','sent','synthetic-phone','2348000000071','test','wamid.out.ambiguous',1,v_now,v_now),
+       (r.tenant_id,null,v_wrong_customer,v_a_good,'payment_status_reply','sent','synthetic-phone','2348000000072','test','wamid.out.wrongcustomer',1,v_now,v_now),
+       (r.tenant_id,v_order_a,v_customer,null,'order_status_reply','sent','synthetic-phone','2348000000071','test','wamid.out.nosource',1,v_now,v_now),
+       (r.tenant_id,null,v_customer,null,'workflow_clarification','sent','synthetic-phone','2348000000071','test','wamid.out.unassigned',1,v_now,v_now),
+       (f.other_tenant_id,null,v_other_customer,v_other_message,'customer_enquiry_reply','sent','synthetic-phone','2348000000073','test','wamid.out.a1',1,v_now,v_now);
+   insert into public.outbound_notifications(tenant_id,customer_id,source_inbound_message_id,event_key,delivery_status,
+     from_phone_number_id,to_wa_id,message_body,provider_message_id,attempt_count,created_at,sent_at)
+     values(r.tenant_id,v_customer,v_deleted_message,'customer_enquiry_reply','sent','synthetic-phone','2348000000071',
+       'test','wamid.out.deleted',1,v_old,v_now) returning id into v_deleted_queue;
+   delete from public.inbound_messages where tenant_id=r.tenant_id and id=v_deleted_message;
+   v_deleted_preserved:=(select source_inbound_message_id is null from public.outbound_notifications where id=v_deleted_queue)
+     and (select evidence_branch_id is null from sellertray_private.whatsapp_outbound_observation_sources where id=v_deleted_queue);
+
+   begin
+     insert into public.outbound_notifications(tenant_id,customer_id,source_inbound_message_id,event_key,delivery_status,
+       from_phone_number_id,to_wa_id,message_body)
+       values(r.tenant_id,v_customer,v_other_message,'payment_instructions','pending','synthetic-phone','2348000000071','test');
+   exception when foreign_key_violation then v_cross_tenant_denied:=true; end;
+
+   select jsonb_agg(to_jsonb(n) order by n.id) into v_before from public.outbound_notifications n where n.tenant_id=r.tenant_id;
+   v_a:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'usageEvidence';
+   v_b_usage:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,v_b,f.owner_id)->'usageEvidence';
+   v_no_term:=sellertray_private.branch_usage_evidence_internal(r.tenant_id,r.branch_id,null);
+   v_a_readiness:=v_a->'meterReadiness';
+   select jsonb_agg(to_jsonb(n) order by n.id) into v_after from public.outbound_notifications n where n.tenant_id=r.tenant_id;
+   v_result:=jsonb_build_object(
+     'inbound',v_claimed and v_a @> '{"recordedInboundMessages":4,"recordedInboundCompleted":1,"recordedInboundFailed":1,"recordedInboundAwaiting":2,"recordedInboundRetried":1}'::jsonb
+       and v_b_usage @> '{"recordedInboundMessages":2,"recordedInboundCompleted":1,"recordedInboundFailed":1,"recordedInboundAwaiting":0,"recordedInboundRetried":0}'::jsonb,
+     'queue',v_a @> '{"recordedOutboundQueued":10,"recordedOutboundSentState":6,"recordedOutboundFailed":1,"recordedOutboundAwaiting":2,"recordedOutboundSkipped":1}'::jsonb
+       and v_b_usage @> '{"recordedOutboundQueued":3,"recordedOutboundSentState":2,"recordedOutboundFailed":1,"recordedOutboundAwaiting":0,"recordedOutboundSkipped":0}'::jsonb,
+     'ack',v_a @> '{"recordedOutboundProviderAcknowledged":3,"recordedOutboundProviderIdentityUnqualified":2,"recordedOutboundSentWithoutProviderIdentity":1}'::jsonb
+       and v_b_usage @> '{"recordedOutboundProviderAcknowledged":1,"recordedOutboundProviderIdentityUnqualified":1,"recordedOutboundSentWithoutProviderIdentity":0}'::jsonb,
+     'scope',v_cross_tenant_denied and coalesce(v_deleted_preserved,false)
+       and (select count(*)=4 from sellertray_private.whatsapp_outbound_observation_sources n
+         where n.tenant_id=r.tenant_id and n.provider_identity in ('wamid.out.ambiguous','wamid.out.wrongcustomer','wamid.out.nosource','wamid.out.unassigned')
+           and n.evidence_branch_id is null)
+       and v_before=v_after,
+     'missing',v_no_term @> '{"recordedInboundCompleted":null,"recordedInboundFailed":null,"recordedInboundAwaiting":null,"recordedInboundRetried":null,"recordedOutboundQueued":null,"recordedOutboundSentState":null,"recordedOutboundFailed":null,"recordedOutboundAwaiting":null,"recordedOutboundSkipped":null,"recordedOutboundProviderAcknowledged":null,"recordedOutboundProviderIdentityUnqualified":null,"recordedOutboundSentWithoutProviderIdentity":null}'::jsonb,
+     'contract',v_a_readiness->'limits' @> '[{"code":"whatsapp_usage","commercialUsage":null,"available":null,"enforcementReady":false,"observations":[
+       {"sourceCode":"recorded_inbound_completed","coverage":"received_term_cohort_current_processing_state","observedValue":1},
+       {"sourceCode":"recorded_outbound_queued","coverage":"unambiguous_source_linked_queue_cohort","observedValue":10},
+       {"sourceCode":"recorded_outbound_provider_acknowledged","unitCode":"distinct_provider_message_identities","coverage":"qualified_recorded_provider_identity_not_delivery","observedValue":3},
+       {"sourceCode":"recorded_outbound_identity_unqualified","coverage":"ambiguous_identity_excluded_from_acknowledged","observedValue":2}]}]'::jsonb
+       and v_a_readiness @> '{"quotaMeasurementVerified":false,"enforcementReady":false}'::jsonb);
+   raise exception 'Rollback WhatsApp activity evidence proof' using errcode='ZX926';
+ exception when sqlstate 'ZX926' then return v_result;
+ end;
+end;
+$wa_proof$;
+create temp table branch_whatsapp_proof as select pg_temp.prove_branch_whatsapp_activity() proof;
+select extensions.ok((select proof @> '{"inbound":true}' from branch_whatsapp_proof),
+ 'Inbound processing retry changes one message state without inflating current-term message counts, with exact Branch isolation');
+select extensions.ok((select proof @> '{"queue":true,"scope":true}' from branch_whatsapp_proof),
+ 'Outbound queue evidence excludes mismatched/missing source links, rejects new cross-Business references, preserves source deletion and never mutates queue');
+select extensions.ok((select proof @> '{"ack":true}' from branch_whatsapp_proof),
+ 'Provider acknowledgements are deduplicated by identity, use sent time, exclude conflicting Branch/term and missing IDs, and are not delivery proof');
+select extensions.ok((select proof @> '{"missing":true,"contract":true}' from branch_whatsapp_proof),
+ 'WhatsApp cohort and provider evidence is unavailable without current paid term and never supplies commercial usage or enforcement');
+select extensions.ok(exists(select 1 from pg_constraint c where c.conrelid='public.outbound_notifications'::regclass
+ and c.conname='outbound_notifications_source_message_same_tenant' and c.contype='f' and not c.convalidated),
+ 'New outbound source integrity is enforced without pretending legacy records were validated');
+select extensions.ok(not exists(select 1 from (values('anon'),('authenticated'),('service_role')) r(role_name)
+ where has_function_privilege(role_name,'sellertray_private.branch_whatsapp_activity_internal(uuid,uuid,timestamptz,timestamptz)','EXECUTE')
+   or has_table_privilege(role_name,'sellertray_private.whatsapp_outbound_observation_sources','SELECT')),
+ 'WhatsApp observation authority remains private behind the existing verified Branch preview');
+
 -- Qualify explicit changed-price treatment in a subtransaction, retaining
 -- the original unchanged-price renewal fixture for the full lifecycle proof.
 create function pg_temp.prove_renewal_price_treatment() returns jsonb language plpgsql as $proof$

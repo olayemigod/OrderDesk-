@@ -2923,6 +2923,115 @@ alter table public.sellertray_limit_definitions
 comment on column public.sellertray_limit_definitions.reset_period is
  'Governed commercial reset period. NULL means policy has not been configured; an observation window is not a reset policy.';
 
+-- Outbound queue records historically referenced an inbound message by ID
+-- alone. Guard new/changed references using the existing same-Business key;
+-- leave historical rows unvalidated until an authorized hosted audit. Both
+-- the original FK and the new FK preserve source-message deletion behaviour.
+alter table public.outbound_notifications
+ add constraint outbound_notifications_source_message_same_tenant
+ foreign key(tenant_id,source_inbound_message_id)
+ references public.inbound_messages(tenant_id,id)
+ on delete set null (source_inbound_message_id) not valid;
+
+-- Indexed read-only observations, not a second queue or a delivery ledger.
+create index outbound_notifications_usage_created_idx
+ on public.outbound_notifications(tenant_id,created_at) where channel='whatsapp';
+create index outbound_notifications_usage_sent_idx
+ on public.outbound_notifications(tenant_id,sent_at) where channel='whatsapp' and sent_at is not null;
+create index outbound_notifications_usage_provider_idx
+ on public.outbound_notifications(tenant_id,(nullif(btrim(provider_message_id),'')))
+ where channel='whatsapp';
+
+-- Resolve evidence only from surviving, exact Business/customer source
+-- identities. A non-null but invalid source never falls through to the other
+-- source; disagreeing Branches remain unassigned. Order-only lifecycle sends
+-- are supported; conversational events without their inbound source are not
+-- allocated retrospectively to the order or current connection/default Branch.
+create view sellertray_private.whatsapp_outbound_observation_sources
+ with (security_invoker=true) as
+ select n.id,n.tenant_id,n.created_at,n.sent_at,n.delivery_status,n.attempt_count,
+   nullif(btrim(n.provider_message_id),'') provider_identity,
+   nullif(btrim(n.from_phone_number_id),'') sender_identity,
+   case
+     when n.source_inbound_message_id is not null and im.id is null then null
+     when n.order_id is not null and o.id is null then null
+     when im.id is not null and o.id is not null and im.branch_id is distinct from o.branch_id then null
+     when im.id is not null then im.branch_id
+     when o.id is not null and n.event_key in ('order_received','order_accepted','order_ready',
+       'order_out_for_delivery','order_rejected','order_cancelled','payment_confirmed') then o.branch_id
+     else null
+   end as evidence_branch_id
+ from public.outbound_notifications n
+ left join public.inbound_messages im on im.tenant_id=n.tenant_id and im.id=n.source_inbound_message_id
+   and im.customer_id=n.customer_id
+ left join public.orders o on o.tenant_id=n.tenant_id and o.id=n.order_id and o.customer_id=n.customer_id
+ where n.channel='whatsapp';
+revoke all on sellertray_private.whatsapp_outbound_observation_sources from public,anon,authenticated,service_role;
+
+-- The caller has already established a current fully settled Branch term.
+-- Inbound and queue state are received/created-window cohorts, not separate
+-- events to sum. A retry changes one row's state rather than creating another
+-- inbound or queue record. Successful provider identities use the persisted
+-- sent_at window, not queue creation time; the provider response is not a
+-- recipient delivery/read receipt. Missing or conflicting identities are
+-- deliberately not counted as provider-acknowledged messages.
+create function sellertray_private.branch_whatsapp_activity_internal(
+ p_tenant_id uuid,p_branch_id uuid,p_start timestamptz,p_end timestamptz
+) returns jsonb language sql stable set search_path='' as $whatsapp_observations$
+ with inbound as (
+   select count(*) received,
+     count(*) filter(where m.processing_status='completed') completed,
+     count(*) filter(where m.processing_status='failed') failed,
+     count(*) filter(where m.processing_status in ('received','processing')) awaiting,
+     count(*) filter(where m.processing_attempts>1) retried
+   from public.inbound_messages m
+   where m.tenant_id=p_tenant_id and m.branch_id=p_branch_id
+     and m.received_at>=p_start and m.received_at<p_end
+ ), queue as (
+   select count(*) queued,
+     count(*) filter(where n.delivery_status='sent') sent_state,
+     count(*) filter(where n.delivery_status='failed') failed,
+     count(*) filter(where n.delivery_status in ('pending','sending','template_required')) awaiting,
+     count(*) filter(where n.delivery_status='skipped') skipped
+   from sellertray_private.whatsapp_outbound_observation_sources n
+   where n.tenant_id=p_tenant_id and n.evidence_branch_id=p_branch_id
+     and n.created_at>=p_start and n.created_at<p_end
+ ), sent_window as (
+   select n.provider_identity,n.sender_identity,n.created_at,n.sent_at
+   from sellertray_private.whatsapp_outbound_observation_sources n
+   where n.tenant_id=p_tenant_id and n.evidence_branch_id=p_branch_id
+     and n.delivery_status='sent' and n.sent_at>=p_start and n.sent_at<p_end
+ ), candidate_identities as (
+   select distinct provider_identity from sent_window where provider_identity is not null
+ ), identity_qualification as (
+   -- Qualify each selected provider identity against *all* matching records
+   -- in this Business, including another Branch, unassigned records, or a
+   -- previous term. Identical repeated records in one Branch/term count once.
+   -- No cross-Business lookup and no ambiguous timestamp reallocation.
+   select k.provider_identity,
+     bool_and(coalesce(n.evidence_branch_id=p_branch_id and n.delivery_status='sent'
+       and n.sender_identity is not null and n.sent_at>=p_start and n.sent_at<p_end
+       and n.created_at<=n.sent_at,false)) and count(distinct n.sender_identity)=1 as qualified
+   from candidate_identities k
+   join sellertray_private.whatsapp_outbound_observation_sources n
+     on n.tenant_id=p_tenant_id and n.provider_identity=k.provider_identity
+   group by k.provider_identity
+ ), acknowledged as (
+   select count(*) filter(where qualified) accepted,count(*) filter(where not qualified) unqualified
+   from identity_qualification
+ )
+ select jsonb_build_object(
+   'recordedInboundMessages',i.received,'recordedInboundCompleted',i.completed,
+   'recordedInboundFailed',i.failed,'recordedInboundAwaiting',i.awaiting,'recordedInboundRetried',i.retried,
+   'recordedOutboundQueued',q.queued,'recordedOutboundSentState',q.sent_state,
+   'recordedOutboundFailed',q.failed,'recordedOutboundAwaiting',q.awaiting,'recordedOutboundSkipped',q.skipped,
+   'recordedOutboundProviderAcknowledged',a.accepted,'recordedOutboundProviderIdentityUnqualified',a.unqualified,
+   'recordedOutboundSentWithoutProviderIdentity',(select count(*) from sent_window where provider_identity is null))
+ from inbound i cross join queue q cross join acknowledged a;
+$whatsapp_observations$;
+revoke all on function sellertray_private.branch_whatsapp_activity_internal(uuid,uuid,timestamptz,timestamptz)
+ from public,anon,authenticated,service_role;
+
 -- Versioned, source-owned candidate meter contract. The source inventory maps
 -- actual observation semantics to a proposed limit, NOT a commercial binding.
 -- A source can never be promoted merely by matching its unit or having data.
@@ -2938,7 +3047,19 @@ returns jsonb language sql stable set search_path='' as $meter_readiness$
     ('ai_usage','recorded_branch_ai_insight_attempts','Branch-attributed AI Insights records this term','insight_attempt_records','settled_term_to_observation','recordedBranchAiInsightAttempts','recorded_attributed_attempts_only'),
     ('ai_usage','recorded_branch_ai_insight_successes','Successful Branch-attributed AI Insights records this term','successful_insight_records','settled_term_to_observation','recordedBranchAiInsightSuccesses','recorded_attributed_successes_only'),
     ('ai_usage','recorded_whatsapp_ai_parser_attempts','Recorded WhatsApp AI parser attempts this term','parser_message_provider_records','settled_term_to_observation','recordedWhatsappAiParserAttempts','deduplicated_parser_records_not_all_requests'),
-    ('whatsapp_usage','recorded_inbound_messages','Inbound messages this term','inbound_messages','settled_term_to_observation','recordedInboundMessages','not_all_governed_whatsapp_events')
+    ('whatsapp_usage','recorded_inbound_messages','Inbound messages this term','inbound_messages','settled_term_to_observation','recordedInboundMessages','not_all_governed_whatsapp_events'),
+    ('whatsapp_usage','recorded_inbound_completed','Received this term — processing completed','inbound_message_records','settled_term_to_observation','recordedInboundCompleted','received_term_cohort_current_processing_state'),
+    ('whatsapp_usage','recorded_inbound_failed','Received this term — processing failed','inbound_message_records','settled_term_to_observation','recordedInboundFailed','received_term_cohort_current_processing_state'),
+    ('whatsapp_usage','recorded_inbound_awaiting','Received this term — awaiting processing','inbound_message_records','settled_term_to_observation','recordedInboundAwaiting','received_term_cohort_current_processing_state'),
+    ('whatsapp_usage','recorded_inbound_retried','Received this term — processing retried','inbound_message_records','settled_term_to_observation','recordedInboundRetried','received_term_cohort_retry_subset'),
+    ('whatsapp_usage','recorded_outbound_queued','Outbound messages queued this term','outbound_queue_records','settled_term_to_observation','recordedOutboundQueued','unambiguous_source_linked_queue_cohort'),
+    ('whatsapp_usage','recorded_outbound_sent_state','Queued this term — marked sent','outbound_queue_records','settled_term_to_observation','recordedOutboundSentState','queue_cohort_current_state_not_delivery'),
+    ('whatsapp_usage','recorded_outbound_failed','Queued this term — send failed','outbound_queue_records','settled_term_to_observation','recordedOutboundFailed','queue_cohort_current_state'),
+    ('whatsapp_usage','recorded_outbound_awaiting','Queued this term — awaiting send','outbound_queue_records','settled_term_to_observation','recordedOutboundAwaiting','queue_cohort_current_state'),
+    ('whatsapp_usage','recorded_outbound_skipped','Queued this term — skipped','outbound_queue_records','settled_term_to_observation','recordedOutboundSkipped','queue_cohort_current_state'),
+    ('whatsapp_usage','recorded_outbound_provider_acknowledged','Provider-acknowledged sends this term','distinct_provider_message_identities','settled_term_to_observation','recordedOutboundProviderAcknowledged','qualified_recorded_provider_identity_not_delivery'),
+    ('whatsapp_usage','recorded_outbound_identity_unqualified','Send identities requiring reconciliation','provider_message_identities','settled_term_to_observation','recordedOutboundProviderIdentityUnqualified','ambiguous_identity_excluded_from_acknowledged'),
+    ('whatsapp_usage','recorded_outbound_sent_without_identity','Marked sent without a provider ID this term','outbound_queue_records','settled_term_to_observation','recordedOutboundSentWithoutProviderIdentity','no_provider_acknowledgement_identity')
  ), observations as (
    select s.limit_code,jsonb_agg(jsonb_build_object(
      'sourceCode',s.source_code,'displayName',s.display_name,'unitCode',s.unit_code,
@@ -2948,7 +3069,13 @@ returns jsonb language sql stable set search_path='' as $meter_readiness$
        when s.window_kind='settled_term_to_observation' and p_evidence->>'termId' is null then 'no_settled_current_term'
        else 'unavailable' end,
      'observedValue',case when jsonb_typeof(p_evidence->s.evidence_key)='number' then p_evidence->s.evidence_key else null end
-   ) order by s.source_code) as items
+   ) order by case s.source_code
+     when 'recorded_inbound_messages' then 1 when 'recorded_inbound_completed' then 2
+     when 'recorded_inbound_failed' then 3 when 'recorded_inbound_awaiting' then 4 when 'recorded_inbound_retried' then 5
+     when 'recorded_outbound_queued' then 6 when 'recorded_outbound_sent_state' then 7
+     when 'recorded_outbound_failed' then 8 when 'recorded_outbound_awaiting' then 9 when 'recorded_outbound_skipped' then 10
+     when 'recorded_outbound_provider_acknowledged' then 11 when 'recorded_outbound_identity_unqualified' then 12
+     when 'recorded_outbound_sent_without_identity' then 13 else 100 end,s.source_code) as items
    from sources s group by s.limit_code
  )
  select jsonb_build_object('contractVersion',1,'quotaMeasurementVerified',false,'enforcementReady',false,
@@ -2987,7 +3114,7 @@ declare
  v_staff bigint;
  v_registers bigint;
  v_printers bigint;
- v_messages bigint;
+ v_whatsapp jsonb;
  v_ai numeric;
  v_ai_insight_attempts bigint;
  v_ai_insight_successes bigint;
@@ -3009,9 +3136,8 @@ begin
      and s.lifecycle_status='active' and s.fully_settled_at is not null
      and s.entitlement_period_start<=v_observed_at and s.entitlement_period_end>v_observed_at;
  if found then
-   select count(*) into v_messages from public.inbound_messages m
-     where m.tenant_id=p_tenant_id and m.branch_id=p_branch_id
-       and m.received_at>=v_term.entitlement_period_start and m.received_at<v_observed_at;
+   v_whatsapp:=sellertray_private.branch_whatsapp_activity_internal(
+     p_tenant_id,p_branch_id,v_term.entitlement_period_start,v_observed_at);
    -- The legacy usage ledger has a same-Business source-message FK and the
    -- receiving Branch is immutable. Do not allocate by default Branch or
    -- reinterpret a billable order-activity event as a general AI request.
@@ -3037,10 +3163,16 @@ begin
  v_evidence:=jsonb_build_object('observedAt',v_observed_at,'termId',v_term.id,
    'periodStart',v_term.entitlement_period_start,'periodEndExclusive',case when v_term.id is not null then v_observed_at else null end,
    'staffWithReadAccess',v_staff,'activeRegisters',v_registers,'activePrinterRecords',v_printers,
-   'recordedInboundMessages',v_messages,'recordedAiOrderActivityUnits',v_ai,
+   'recordedInboundMessages',null,'recordedInboundCompleted',null,'recordedInboundFailed',null,
+   'recordedInboundAwaiting',null,'recordedInboundRetried',null,
+   'recordedOutboundQueued',null,'recordedOutboundSentState',null,'recordedOutboundFailed',null,
+   'recordedOutboundAwaiting',null,'recordedOutboundSkipped',null,'recordedOutboundProviderAcknowledged',null,
+   'recordedOutboundProviderIdentityUnqualified',null,'recordedOutboundSentWithoutProviderIdentity',null,
+   'recordedAiOrderActivityUnits',v_ai,
    'recordedBranchAiInsightAttempts',v_ai_insight_attempts,'recordedBranchAiInsightSuccesses',v_ai_insight_successes,
    'recordedWhatsappAiParserAttempts',v_parser_attempts,
    'quotaMeasurementVerified',false,'enforcementReady',false,'reportExports',null);
+ v_evidence:=v_evidence || coalesce(v_whatsapp,'{}'::jsonb);
  return v_evidence || jsonb_build_object('meterReadiness',sellertray_private.branch_meter_readiness_internal(v_evidence));
 end;
 $usage_evidence$;
