@@ -1,6 +1,6 @@
 begin;
 create extension if not exists pgtap with schema extensions;
-select extensions.plan(14);
+select extensions.plan(17);
 
 select extensions.ok(
   exists(
@@ -115,11 +115,33 @@ select extensions.ok(
 select extensions.ok(
   exists(
     select 1 from pg_proc p join pg_namespace n on n.oid=p.pronamespace
-    where n.nspname='public' and p.proname='record_sellertray_ai_insight_attempt'
+    where n.nspname='sellertray_private' and p.proname='record_ai_insight_attempt_internal'
       and lower(pg_get_functiondef(p.oid)) like '%tenant_members%'
       and lower(pg_get_functiondef(p.oid)) like '%on conflict%request_id%do nothing%'
   ),
-  'AI telemetry verifies membership and is request-id idempotent'
+  'Shared AI telemetry writer verifies membership and is request-id idempotent'
+);
+
+select extensions.ok(
+  has_function_privilege('service_role','public.record_sellertray_ai_insight_attempt_for_branch(uuid,uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer)','EXECUTE')
+  and not has_function_privilege('anon','public.record_sellertray_ai_insight_attempt_for_branch(uuid,uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer)','EXECUTE')
+  and not has_function_privilege('authenticated','public.record_sellertray_ai_insight_attempt_for_branch(uuid,uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer)','EXECUTE')
+  and not has_function_privilege('service_role','sellertray_private.record_ai_insight_attempt_internal(uuid,uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer)','EXECUTE'),
+  'Branch telemetry is service-only; the shared writer has no direct service execution grant'
+);
+
+select extensions.ok(
+  lower(pg_get_functiondef('public.record_sellertray_ai_insight_attempt(uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer)'::regprocedure)) like '%record_ai_insight_attempt_internal%'
+  and lower(pg_get_functiondef('public.record_sellertray_ai_insight_attempt_for_branch(uuid,uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer)'::regprocedure)) like '%record_ai_insight_attempt_internal%',
+  'Legacy and Branch telemetry RPCs use the same ledger writer'
+);
+
+select extensions.ok(
+  exists(select 1 from pg_constraint c where c.conrelid='public.sellertray_ai_insight_attempts'::regclass
+     and c.contype='f' and pg_get_constraintdef(c.oid) like '%FOREIGN KEY (tenant_id, service_branch_id) REFERENCES %branches(tenant_id, id)%')
+  and exists(select 1 from information_schema.columns where table_schema='public'
+     and table_name='sellertray_ai_insight_attempts' and column_name='service_branch_id' and is_nullable='YES'),
+  'Branch attribution has same-Business referential integrity and allows unassigned historical records'
 );
 
 select extensions.ok(

@@ -116,12 +116,11 @@ Deno.serve(async (request) => {
   } catch (error) {
     return json({ error: safeMessage(error, 'Unable to verify AI access.') }, 403);
   }
+  const recordRequestTelemetry = (input: TelemetryDetails) =>
+    recordTelemetry({ requestId, tenantId, serviceBranchId: branchId, actorUserId: userId }, input);
   const withinBudget = await consumeRateLimit(tenantId, userId);
   if (!withinBudget) {
-    await recordTelemetry({
-      requestId,
-      tenantId,
-      actorUserId: userId,
+    await recordRequestTelemetry({
       outcome: 'rate_limited',
       providerHttpStatus: null,
       contextDays: days,
@@ -137,10 +136,7 @@ Deno.serve(async (request) => {
     context = await loadGovernedContext(authorization, tenantId, branchId, days);
     if (!isRecord(context) || context.businessId !== tenantId || context.serviceBranchId !== branchId || context.dataScope !== 'business_management_reports') throw new Error('AI context scope could not be verified.');
   } catch (error) {
-    await recordTelemetry({
-      requestId,
-      tenantId,
-      actorUserId: userId,
+    await recordRequestTelemetry({
       outcome: 'context_error',
       providerHttpStatus: null,
       contextDays: days,
@@ -155,10 +151,7 @@ Deno.serve(async (request) => {
 
   const contextText = JSON.stringify(context);
   if (contextText.length > MAX_CONTEXT_CHARS) {
-    await recordTelemetry({
-      requestId,
-      tenantId,
-      actorUserId: userId,
+    await recordRequestTelemetry({
       outcome: 'context_error',
       providerHttpStatus: null,
       contextDays: days,
@@ -227,10 +220,7 @@ Deno.serve(async (request) => {
     usage = extractProviderUsage(providerPayload);
 
     if (!response.ok) {
-      await recordTelemetry({
-        requestId,
-        tenantId,
-        actorUserId: userId,
+      await recordRequestTelemetry({
         outcome: 'provider_error',
         providerHttpStatus: providerStatus,
         contextDays: days,
@@ -244,10 +234,7 @@ Deno.serve(async (request) => {
 
     const outputText = extractOutputText(providerPayload);
     if (!outputText) {
-      await recordTelemetry({
-        requestId,
-        tenantId,
-        actorUserId: userId,
+      await recordRequestTelemetry({
         outcome: 'invalid_output',
         providerHttpStatus: providerStatus,
         contextDays: days,
@@ -266,10 +253,7 @@ Deno.serve(async (request) => {
     }
     const result = validateInsight(candidate);
     if (!result) {
-      await recordTelemetry({
-        requestId,
-        tenantId,
-        actorUserId: userId,
+      await recordRequestTelemetry({
         outcome: 'invalid_output',
         providerHttpStatus: providerStatus,
         contextDays: days,
@@ -280,10 +264,7 @@ Deno.serve(async (request) => {
       return json({ error: 'SellerTray AI returned an invalid response' }, 502);
     }
 
-    await recordTelemetry({
-      requestId,
-      tenantId,
-      actorUserId: userId,
+    await recordRequestTelemetry({
       outcome: 'success',
       providerHttpStatus: providerStatus,
       contextDays: days,
@@ -302,10 +283,7 @@ Deno.serve(async (request) => {
       ...result,
     }, 200);
   } catch (error) {
-    await recordTelemetry({
-      requestId,
-      tenantId,
-      actorUserId: userId,
+    await recordRequestTelemetry({
       outcome: 'network_error',
       providerHttpStatus: providerStatus,
       contextDays: days,
@@ -369,22 +347,28 @@ async function consumeRateLimit(tenantId: string, userId: string): Promise<boole
   }
 }
 
-async function recordTelemetry(input: {
+type TelemetrySubject = {
   requestId: string;
   tenantId: string;
+  serviceBranchId: string;
   actorUserId: string;
+};
+type TelemetryDetails = {
   outcome: TelemetryOutcome;
   providerHttpStatus: number | null;
   contextDays: number;
   questionLength: number;
   usage: ProviderUsage | null;
   latencyMs: number;
-}): Promise<void> {
+};
+
+async function recordTelemetry(subject: TelemetrySubject, input: TelemetryDetails): Promise<void> {
   try {
-    await serviceRpc('record_sellertray_ai_insight_attempt', {
-      p_request_id: input.requestId,
-      p_tenant_id: input.tenantId,
-      p_actor_user_id: input.actorUserId,
+    await serviceRpc('record_sellertray_ai_insight_attempt_for_branch', {
+      p_request_id: subject.requestId,
+      p_tenant_id: subject.tenantId,
+      p_service_branch_id: subject.serviceBranchId,
+      p_actor_user_id: subject.actorUserId,
       p_model: input.usage?.model ?? OPENAI_MODEL,
       p_outcome: input.outcome,
       p_provider_http_status: input.providerHttpStatus,

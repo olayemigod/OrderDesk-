@@ -2792,6 +2792,128 @@ $renewal_preview$;
 revoke all on function sellertray_private.project_branch_renewal_internal(uuid,uuid,jsonb,boolean)
  from public,anon,authenticated,service_role;
 
+-- Preserve existing AI Insights request identity and legacy Business-level
+-- telemetry. No default Branch or retrospective attribution is inferred.
+alter table public.sellertray_ai_insight_attempts
+ add column service_branch_id uuid,
+ add constraint sellertray_ai_insight_attempts_service_branch_fk
+   foreign key(tenant_id,service_branch_id) references public.branches(tenant_id,id);
+create index sellertray_ai_insight_attempts_branch_recorded_idx
+ on public.sellertray_ai_insight_attempts(tenant_id,service_branch_id,created_at)
+ where service_branch_id is not null;
+comment on column public.sellertray_ai_insight_attempts.service_branch_id is
+ 'Verified selected service Branch, distinct from Business-wide management report data. NULL is legacy/unassigned, never allocated retrospectively.';
+
+create function sellertray_private.protect_ai_insight_attribution_internal()
+returns trigger language plpgsql set search_path='' as $ai_scope$
+begin
+ if row(new.request_id,new.tenant_id,new.service_branch_id,new.created_at)
+    is distinct from row(old.request_id,old.tenant_id,old.service_branch_id,old.created_at) then
+   raise exception 'AI insight telemetry identity and Branch attribution are immutable' using errcode='23514';
+ end if;
+ return new;
+end;
+$ai_scope$;
+revoke all on function sellertray_private.protect_ai_insight_attribution_internal()
+ from public,anon,authenticated,service_role;
+create trigger protect_ai_insight_attribution
+ before update of request_id,tenant_id,service_branch_id,created_at on public.sellertray_ai_insight_attempts
+ for each row execute function sellertray_private.protect_ai_insight_attribution_internal();
+
+-- Both server RPC signatures share the original ledger and normalized write.
+-- The legacy RPC cannot supply or backfill a Branch. The new server-only RPC
+-- is called only after the actual merchant JWT's Branch access is verified.
+-- Revalidate membership and read authority at capture, not a new commercial
+-- gate: a request may finish after its operational entitlement changes.
+create function sellertray_private.record_ai_insight_attempt_internal(
+  p_request_id uuid,p_tenant_id uuid,p_service_branch_id uuid,p_actor_user_id uuid,
+  p_model text,p_outcome text,p_provider_http_status integer,p_context_days integer,p_question_length integer,
+  p_input_tokens integer,p_cached_input_tokens integer,p_output_tokens integer,p_reasoning_tokens integer,
+  p_total_tokens integer,p_latency_ms integer
+) returns void language plpgsql set search_path='' as $ai_telemetry$
+declare
+ v_existing public.sellertray_ai_insight_attempts%rowtype;
+ v_id uuid;
+ v_model text:=nullif(btrim(coalesce(p_model,'')),'');
+ v_context_days integer:=greatest(1,least(coalesce(p_context_days,30),365));
+ v_question_length integer:=greatest(1,least(coalesce(p_question_length,1),1200));
+begin
+ if p_request_id is null or p_tenant_id is null or p_actor_user_id is null then
+   raise exception 'AI insight telemetry identifiers are required' using errcode='22023';
+ end if;
+ if not exists(select 1 from public.tenant_members tm
+     where tm.tenant_id=p_tenant_id and tm.user_id=p_actor_user_id) then
+   raise exception 'SellerTray business membership required' using errcode='42501';
+ end if;
+ if p_service_branch_id is not null and (
+      not exists(select 1 from public.tenant_members tm
+        join public.tenants te on te.id=tm.tenant_id and te.retired_at is null
+        where tm.tenant_id=p_tenant_id and tm.user_id=p_actor_user_id and tm.role in ('owner','manager'))
+      or not coalesce(public.sellertray_user_has_capability(p_tenant_id,p_actor_user_id,'can_view_reports'),false)
+      or not coalesce(public.sellertray_user_can_read_branch(p_tenant_id,p_service_branch_id,p_actor_user_id),false)
+    ) then
+   raise exception 'AI insight telemetry requires verified Business management and selected Branch scope' using errcode='42501';
+ end if;
+ insert into public.sellertray_ai_insight_attempts(
+   request_id,tenant_id,service_branch_id,actor_user_id,model,outcome,provider_http_status,
+   context_days,question_length,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,latency_ms,created_at
+ ) values(
+   p_request_id,p_tenant_id,p_service_branch_id,p_actor_user_id,v_model,p_outcome,p_provider_http_status,
+   v_context_days,v_question_length,p_input_tokens,p_cached_input_tokens,p_output_tokens,p_reasoning_tokens,
+   p_total_tokens,p_latency_ms,case when p_service_branch_id is null then now() else clock_timestamp() end
+ ) on conflict(request_id) do nothing returning id into v_id;
+ -- Preserve the legacy no-op on retry. For new attributed writes require an
+ -- identical immutable subject and normalized terminal payload; never upgrade
+ -- an old unassigned row to a Branch or replay into a sibling or other Business.
+ if v_id is null and p_service_branch_id is not null then
+   select * into strict v_existing from public.sellertray_ai_insight_attempts where request_id=p_request_id;
+   if row(v_existing.tenant_id,v_existing.service_branch_id,v_existing.actor_user_id,v_existing.model,v_existing.outcome,
+          v_existing.provider_http_status,v_existing.context_days,v_existing.question_length,v_existing.input_tokens,
+          v_existing.cached_input_tokens,v_existing.output_tokens,v_existing.reasoning_tokens,v_existing.total_tokens,v_existing.latency_ms)
+      is distinct from row(p_tenant_id,p_service_branch_id,p_actor_user_id,v_model,p_outcome,
+          p_provider_http_status,v_context_days,v_question_length,p_input_tokens,p_cached_input_tokens,p_output_tokens,
+          p_reasoning_tokens,p_total_tokens,p_latency_ms) then
+     raise exception 'AI insight request identity or terminal telemetry conflicts with recorded request' using errcode='23505';
+   end if;
+ end if;
+end;
+$ai_telemetry$;
+revoke all on function sellertray_private.record_ai_insight_attempt_internal(uuid,uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer)
+ from public,anon,authenticated,service_role;
+
+create or replace function public.record_sellertray_ai_insight_attempt(
+  p_request_id uuid,p_tenant_id uuid,p_actor_user_id uuid,
+  p_model text,p_outcome text,p_provider_http_status integer,p_context_days integer,p_question_length integer,
+  p_input_tokens integer,p_cached_input_tokens integer,p_output_tokens integer,p_reasoning_tokens integer,
+  p_total_tokens integer,p_latency_ms integer
+) returns void language sql security definer set search_path='' as $legacy_ai$
+ select sellertray_private.record_ai_insight_attempt_internal(p_request_id,p_tenant_id,null::uuid,p_actor_user_id,p_model,p_outcome,p_provider_http_status,
+    p_context_days,p_question_length,p_input_tokens,p_cached_input_tokens,p_output_tokens,p_reasoning_tokens,
+    p_total_tokens,p_latency_ms);
+$legacy_ai$;
+revoke all on function public.record_sellertray_ai_insight_attempt(uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer)
+ from public,anon,authenticated;
+grant execute on function public.record_sellertray_ai_insight_attempt(uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer) to service_role;
+
+create function public.record_sellertray_ai_insight_attempt_for_branch(
+  p_request_id uuid,p_tenant_id uuid,p_service_branch_id uuid,p_actor_user_id uuid,
+  p_model text,p_outcome text,p_provider_http_status integer,p_context_days integer,p_question_length integer,
+  p_input_tokens integer,p_cached_input_tokens integer,p_output_tokens integer,p_reasoning_tokens integer,
+  p_total_tokens integer,p_latency_ms integer
+) returns void language plpgsql security definer set search_path='' as $branch_ai$
+begin
+ if p_service_branch_id is null then
+   raise exception 'AI insight telemetry requires the verified selected Branch' using errcode='22023';
+ end if;
+ perform sellertray_private.record_ai_insight_attempt_internal(p_request_id,p_tenant_id,p_service_branch_id,p_actor_user_id,p_model,p_outcome,p_provider_http_status,
+    p_context_days,p_question_length,p_input_tokens,p_cached_input_tokens,p_output_tokens,p_reasoning_tokens,
+    p_total_tokens,p_latency_ms);
+end;
+$branch_ai$;
+revoke all on function public.record_sellertray_ai_insight_attempt_for_branch(uuid,uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer)
+ from public,anon,authenticated;
+grant execute on function public.record_sellertray_ai_insight_attempt_for_branch(uuid,uuid,uuid,uuid,text,text,integer,integer,integer,integer,integer,integer,integer,integer,integer) to service_role;
+
 -- Define the reset vocabulary without choosing a commercial reset policy.
 -- Historical catalogue seeds and grants are unchanged; NULL means undecided.
 alter table public.sellertray_limit_definitions
@@ -2813,6 +2935,9 @@ returns jsonb language sql stable set search_path='' as $meter_readiness$
     ('device_count','active_register_records','Active registers','registers','current_snapshot','activeRegisters','not_physical_device_identity'),
     ('device_count','active_printer_records','Active printer records','printer_records','current_snapshot','activePrinterRecords','not_physical_device_identity'),
     ('ai_usage','recorded_ai_order_activity','Recorded AI order activity this term','order_activity_units','settled_term_to_observation','recordedAiOrderActivityUnits','not_all_ai_requests'),
+    ('ai_usage','recorded_branch_ai_insight_attempts','Branch-attributed AI Insights records this term','insight_attempt_records','settled_term_to_observation','recordedBranchAiInsightAttempts','recorded_attributed_attempts_only'),
+    ('ai_usage','recorded_branch_ai_insight_successes','Successful Branch-attributed AI Insights records this term','successful_insight_records','settled_term_to_observation','recordedBranchAiInsightSuccesses','recorded_attributed_successes_only'),
+    ('ai_usage','recorded_whatsapp_ai_parser_attempts','Recorded WhatsApp AI parser attempts this term','parser_message_provider_records','settled_term_to_observation','recordedWhatsappAiParserAttempts','deduplicated_parser_records_not_all_requests'),
     ('whatsapp_usage','recorded_inbound_messages','Inbound messages this term','inbound_messages','settled_term_to_observation','recordedInboundMessages','not_all_governed_whatsapp_events')
  ), observations as (
    select s.limit_code,jsonb_agg(jsonb_build_object(
@@ -2864,6 +2989,9 @@ declare
  v_printers bigint;
  v_messages bigint;
  v_ai numeric;
+ v_ai_insight_attempts bigint;
+ v_ai_insight_successes bigint;
+ v_parser_attempts bigint;
  v_evidence jsonb;
 begin
  if not exists(select 1 from public.branches b where b.tenant_id=p_tenant_id and b.id=p_branch_id) then
@@ -2891,11 +3019,27 @@ begin
      join public.inbound_messages m on m.tenant_id=e.tenant_id and m.id=e.source_message_id
      where e.tenant_id=p_tenant_id and m.branch_id=p_branch_id and e.event_code='AI_ORDER_ACTIVITY'
        and e.occurred_at>=v_term.entitlement_period_start and e.occurred_at<v_observed_at;
+   -- Distinct recorded sources, never summed into a general AI quota.
+   -- Legacy Insight rows with NULL Branch are deliberately excluded. Count
+   -- terminal telemetry record time, not an inferred provider request start.
+   select count(*),count(*) filter(where a.outcome='success')
+     into v_ai_insight_attempts,v_ai_insight_successes
+     from public.sellertray_ai_insight_attempts a
+     where a.tenant_id=p_tenant_id and a.service_branch_id=p_branch_id
+       and a.created_at>=v_term.entitlement_period_start and a.created_at<v_observed_at;
+   -- Parser attempts are one deduplicated row per immutable inbound message
+   -- and provider, not a complete provider call log or billable order units.
+   select count(*) into v_parser_attempts from public.ai_parser_attempts a
+     join public.inbound_messages m on m.tenant_id=a.tenant_id and m.id=a.source_message_id
+     where a.tenant_id=p_tenant_id and m.branch_id=p_branch_id
+       and a.created_at>=v_term.entitlement_period_start and a.created_at<v_observed_at;
  end if;
  v_evidence:=jsonb_build_object('observedAt',v_observed_at,'termId',v_term.id,
    'periodStart',v_term.entitlement_period_start,'periodEndExclusive',case when v_term.id is not null then v_observed_at else null end,
    'staffWithReadAccess',v_staff,'activeRegisters',v_registers,'activePrinterRecords',v_printers,
    'recordedInboundMessages',v_messages,'recordedAiOrderActivityUnits',v_ai,
+   'recordedBranchAiInsightAttempts',v_ai_insight_attempts,'recordedBranchAiInsightSuccesses',v_ai_insight_successes,
+   'recordedWhatsappAiParserAttempts',v_parser_attempts,
    'quotaMeasurementVerified',false,'enforcementReady',false,'reportExports',null);
  return v_evidence || jsonb_build_object('meterReadiness',sellertray_private.branch_meter_readiness_internal(v_evidence));
 end;

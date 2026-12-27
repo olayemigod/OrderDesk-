@@ -2328,6 +2328,22 @@ declare
  v_a_message uuid:=gen_random_uuid();
  v_b_message uuid:=gen_random_uuid();
  v_old_message uuid:=gen_random_uuid();
+ v_insight_a uuid:=gen_random_uuid();
+ v_insight_a_fail uuid:=gen_random_uuid();
+ v_insight_b uuid:=gen_random_uuid();
+ v_insight_legacy uuid:=gen_random_uuid();
+ v_other_branch uuid;
+ v_before jsonb;
+ v_conflict boolean:=false;
+ v_payload_conflict boolean:=false;
+ v_legacy_conflict boolean:=false;
+ v_wrong_branch_denied boolean:=false;
+ v_wrong_actor_denied boolean:=false;
+ v_staff_denied boolean:=false;
+ v_null_branch_denied boolean:=false;
+ v_fk_denied boolean:=false;
+ v_reassign_denied boolean:=false;
+ v_backfill_denied boolean:=false;
  v_a jsonb;
  v_other jsonb;
  v_missing jsonb;
@@ -2357,6 +2373,80 @@ begin
      values(r.tenant_id,v_a_message,'AI_ORDER_ACTIVITY',2,'NGN',clock_timestamp()),
        (r.tenant_id,v_b_message,'AI_ORDER_ACTIVITY',3,'NGN',clock_timestamp()),
        (r.tenant_id,v_old_message,'AI_ORDER_ACTIVITY',9,'NGN',(r.old_a->>'entitlement_period_start')::timestamptz-interval '1 second');
+   -- Qualify the current server contract and the legacy signature on the
+   -- exact same ledger. Synthetic historical and unattributed rows remain
+   -- visible to the legacy server, never allocated to a current Branch.
+   select id into strict v_other_branch from public.branches where tenant_id=f.other_tenant_id and is_default;
+   perform public.record_sellertray_ai_insight_attempt_for_branch(v_insight_a,r.tenant_id,r.branch_id,f.owner_id,
+     'synthetic','success',200,30,20,10,2,5,0,15,50);
+   select to_jsonb(a) into strict v_before from public.sellertray_ai_insight_attempts a where request_id=v_insight_a;
+   perform public.record_sellertray_ai_insight_attempt_for_branch(v_insight_a,r.tenant_id,r.branch_id,f.owner_id,
+     'synthetic','success',200,30,20,10,2,5,0,15,50);
+   -- The old Edge signature still records unassigned telemetry and cannot
+   -- overwrite an attributed request through its historical no-op retry.
+   perform public.record_sellertray_ai_insight_attempt(v_insight_legacy,r.tenant_id,f.owner_id,
+     'legacy','success',200,30,20,10,2,5,0,15,50);
+   perform public.record_sellertray_ai_insight_attempt(v_insight_a,r.tenant_id,f.owner_id,
+     'legacy','context_error',null,30,20,null,null,null,null,null,200);
+
+   perform public.record_sellertray_ai_insight_attempt_for_branch(v_insight_a_fail,r.tenant_id,r.branch_id,f.owner_id,
+     'synthetic','rate_limited',null,30,20,null,null,null,null,null,1);
+   perform public.record_sellertray_ai_insight_attempt_for_branch(v_insight_b,r.tenant_id,v_b,f.owner_id,
+     'synthetic','context_error',null,30,20,null,null,null,null,null,1);
+   insert into public.sellertray_ai_insight_attempts(request_id,tenant_id,service_branch_id,actor_user_id,outcome,context_days,question_length,created_at)
+     values(gen_random_uuid(),r.tenant_id,r.branch_id,f.owner_id,'success',30,20,(r.old_a->>'entitlement_period_start')::timestamptz-interval '1 second'),
+       (gen_random_uuid(),r.tenant_id,null,f.owner_id,'success',30,20,clock_timestamp()),
+       (gen_random_uuid(),f.other_tenant_id,v_other_branch,f.outsider_id,'success',30,20,clock_timestamp());
+
+   begin
+     perform public.record_sellertray_ai_insight_attempt_for_branch(v_insight_a,r.tenant_id,v_b,f.owner_id,
+        'synthetic','success',200,30,20,10,2,5,0,15,50);
+   exception when unique_violation then v_conflict:=true; end;
+   begin
+     perform public.record_sellertray_ai_insight_attempt_for_branch(v_insight_a,r.tenant_id,r.branch_id,f.owner_id,
+        'synthetic','provider_error',502,30,20,10,2,5,0,15,50);
+   exception when unique_violation then v_payload_conflict:=true; end;
+   begin
+     perform public.record_sellertray_ai_insight_attempt_for_branch(v_insight_legacy,r.tenant_id,r.branch_id,f.owner_id,
+        'legacy','success',200,30,20,10,2,5,0,15,50);
+   exception when unique_violation then v_legacy_conflict:=true; end;
+   begin
+     perform public.record_sellertray_ai_insight_attempt_for_branch(gen_random_uuid(),r.tenant_id,v_other_branch,f.owner_id,
+        'synthetic','success',200,30,20,10,2,5,0,15,50);
+   exception when insufficient_privilege then v_wrong_branch_denied:=true; end;
+   begin
+     perform public.record_sellertray_ai_insight_attempt_for_branch(gen_random_uuid(),r.tenant_id,r.branch_id,f.outsider_id,
+        'synthetic','success',200,30,20,10,2,5,0,15,50);
+   exception when insufficient_privilege then v_wrong_actor_denied:=true; end;
+   begin
+     perform public.record_sellertray_ai_insight_attempt_for_branch(gen_random_uuid(),r.tenant_id,r.branch_id,v_staff,
+        'synthetic','success',200,30,20,10,2,5,0,15,50);
+   exception when insufficient_privilege then v_staff_denied:=true; end;
+   begin
+     perform public.record_sellertray_ai_insight_attempt_for_branch(gen_random_uuid(),r.tenant_id,null,f.owner_id,
+        'synthetic','success',200,30,20,10,2,5,0,15,50);
+   exception when invalid_parameter_value then v_null_branch_denied:=true; end;
+   begin
+     insert into public.sellertray_ai_insight_attempts(request_id,tenant_id,service_branch_id,actor_user_id,outcome,context_days,question_length)
+       values(gen_random_uuid(),r.tenant_id,v_other_branch,f.owner_id,'success',30,20);
+   exception when foreign_key_violation then v_fk_denied:=true; end;
+   begin
+     update public.sellertray_ai_insight_attempts set service_branch_id=v_b where request_id=v_insight_a;
+   exception when check_violation then v_reassign_denied:=true; end;
+   begin
+     update public.sellertray_ai_insight_attempts set service_branch_id=r.branch_id where request_id=v_insight_legacy;
+   exception when check_violation then v_backfill_denied:=true; end;
+
+   -- Existing parser telemetry is deduplicated by immutable source message
+   -- and provider. The old-term record must not inflate the current term.
+   insert into public.ai_parser_attempts(tenant_id,source_message_id,provider,outcome,created_at)
+     values(r.tenant_id,v_a_message,'openai','success',clock_timestamp()),
+       (r.tenant_id,v_b_message,'openai','provider_error',clock_timestamp()),
+       (r.tenant_id,v_old_message,'openai','success',(r.old_a->>'entitlement_period_start')::timestamptz-interval '1 second');
+   insert into public.ai_parser_attempts(tenant_id,source_message_id,provider,outcome,created_at)
+     values(r.tenant_id,v_a_message,'openai','provider_error',clock_timestamp())
+     on conflict(source_message_id,provider) do nothing;
+
    v_a:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,r.branch_id,f.owner_id)->'usageEvidence';
    v_other:=public.get_sellertray_branch_purchase_preview_service(r.tenant_id,v_b,f.owner_id)->'usageEvidence';
    v_missing:=sellertray_private.branch_usage_evidence_internal(r.tenant_id,r.branch_id,null);
@@ -2368,6 +2458,18 @@ begin
      where code='ai_usage';
    v_configured_contract:=sellertray_private.branch_meter_readiness_internal(v_a);
    v_proof:=jsonb_build_object(
+     'telemetryIdentity',(select v_before=to_jsonb(a) from public.sellertray_ai_insight_attempts a where request_id=v_insight_a)
+       and (select count(*)=1 from public.sellertray_ai_insight_attempts a where request_id=v_insight_a)
+       and (select service_branch_id is null and outcome='success' from public.sellertray_ai_insight_attempts where request_id=v_insight_legacy)
+       and v_conflict and v_payload_conflict and v_legacy_conflict and v_reassign_denied and v_backfill_denied,
+     'telemetryAuthority',v_wrong_branch_denied and v_wrong_actor_denied and v_staff_denied and v_null_branch_denied and v_fk_denied,
+     'telemetryEvidence',v_a @> '{"recordedBranchAiInsightAttempts":2,"recordedBranchAiInsightSuccesses":1,"recordedWhatsappAiParserAttempts":1}'::jsonb
+       and v_other @> '{"recordedBranchAiInsightAttempts":1,"recordedBranchAiInsightSuccesses":0,"recordedWhatsappAiParserAttempts":1}'::jsonb
+       and v_missing @> '{"recordedBranchAiInsightAttempts":null,"recordedBranchAiInsightSuccesses":null,"recordedWhatsappAiParserAttempts":null}'::jsonb
+       and v_contract->'limits' @> '[{"code":"ai_usage","commercialUsage":null,"enforcementReady":false,"observations":[
+         {"sourceCode":"recorded_branch_ai_insight_attempts","unitCode":"insight_attempt_records","observedValue":2,"coverage":"recorded_attributed_attempts_only"},
+         {"sourceCode":"recorded_branch_ai_insight_successes","unitCode":"successful_insight_records","observedValue":1},
+         {"sourceCode":"recorded_whatsapp_ai_parser_attempts","unitCode":"parser_message_provider_records","observedValue":1,"coverage":"deduplicated_parser_records_not_all_requests"}]}]'::jsonb,
      'a',v_a @> jsonb_build_object('termId',r.prior_id,'staffWithReadAccess',1,
        'recordedInboundMessages',1,'recordedAiOrderActivityUnits',2,'quotaMeasurementVerified',false,'enforcementReady',false,'reportExports',null),
      'b',v_other @> '{"staffWithReadAccess":0,"recordedInboundMessages":1,"recordedAiOrderActivityUnits":3}'::jsonb,
@@ -2403,6 +2505,12 @@ $usage_proof$;
 create temp table branch_meter_proof as select pg_temp.prove_branch_usage_evidence() proof;
 select extensions.ok((select proof @> '{"a":true,"b":true,"resources":true,"unknown":true}' from branch_meter_proof),
  'Current Branch usage evidence uses exact tenant, immutable message Branch and term, not a quota or invented zero');
+select extensions.ok((select proof @> '{"telemetryIdentity":true}' from branch_meter_proof),
+ 'AI Insights uses one immutable request ledger; matching replay is a no-op and conflicting, sibling or retrospective assignment is denied');
+select extensions.ok((select proof @> '{"telemetryAuthority":true}' from branch_meter_proof),
+ 'Attributed telemetry requires Business management and selected Branch permission, rejects absent or cross-Business identity and enforces same-Business FK');
+select extensions.ok((select proof @> '{"telemetryEvidence":true}' from branch_meter_proof),
+ 'Current term separates Branch-attributed Insight outcomes, parser records and existing order units without counting legacy unassigned, old-period or other Business data');
 select extensions.ok((select proof @> '{"contract":true,"sourceUnits":true,"sibling":true,"missingWindow":true,"bindingNotVerified":true}' from branch_meter_proof),
  'Candidate meter contract preserves source units, exact Branch, absent term versus measured zero, and never promotes an unverified binding');
 select extensions.ok(not exists(select 1 from public.sellertray_limit_definitions

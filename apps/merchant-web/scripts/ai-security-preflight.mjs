@@ -109,7 +109,11 @@ requireValue(
 );
 
 requireValue(
-  edge.includes("record_sellertray_ai_insight_attempt") &&
+  edge.includes("'record_sellertray_ai_insight_attempt_for_branch'") &&
+    edge.includes('p_service_branch_id: subject.serviceBranchId') &&
+    edge.indexOf("'get_sellertray_ai_insight_access'") < edge.indexOf('const recordRequestTelemetry') &&
+    edge.includes('recordTelemetry({ requestId, tenantId, serviceBranchId: branchId, actorUserId: userId }, input)') &&
+    (edge.match(/await recordRequestTelemetry\(/g) || []).length === 8 &&
     edge.includes("outcome: 'success'") &&
     edge.includes("outcome: 'provider_error'") &&
     edge.includes("outcome: 'invalid_output'") &&
