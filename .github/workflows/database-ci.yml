@@ -73,7 +73,7 @@ jobs:
         run: node --test supabase/functions/paystack-webhook/installment-provider-event.test.mjs
 
       - name: Verify platform Paystack provider environment isolation
-        run: node --test supabase/functions/paystack-webhook/environment-guard.test.mjs
+        run: node --test supabase/functions/paystack-webhook/environment-guard.test.mjs supabase/functions/_shared/hosted-environment.test.mjs
       - name: Verify independent Paystack transaction lookup boundary
         run: node --test supabase/functions/platform-admin-commercial/paystack-verification.test.mjs
 

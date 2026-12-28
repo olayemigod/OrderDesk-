@@ -1,3 +1,4 @@
+import { hostedEmailDeliveryAllowed } from '../_shared/hosted-environment.mjs'
 import { Webhook } from 'https://esm.sh/standardwebhooks@1.0.0'
 
 type EmailData = {
@@ -144,6 +145,11 @@ function emailCopy(action: string, data: EmailData, user: HookPayload['user']) {
 Deno.serve(async (req) => {
   if (req.method !== 'POST') {
     return new Response(JSON.stringify({ error: 'method_not_allowed' }), { status: 405, headers: jsonHeaders })
+  }
+
+  // Test must use an independently approved mail sink, not real Resend delivery.
+  if (!hostedEmailDeliveryAllowed(Deno.env.get('SUPABASE_URL'))) {
+    return new Response(JSON.stringify({ error: 'email_delivery_unavailable_in_environment' }), { status: 503, headers: jsonHeaders })
   }
 
   const hookSecret = Deno.env.get('SEND_EMAIL_HOOK_SECRET')

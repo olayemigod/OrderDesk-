@@ -1,3 +1,4 @@
+import { hostedEmailDeliveryAllowed } from '../_shared/hosted-environment.mjs';
 type JsonRecord = Record<string, unknown>;
 
 type TeamAction =
@@ -129,6 +130,9 @@ Deno.serve(withObservability('team-management', async (request) => {
     }
 
     if (action === 'invite') {
+      if (!hostedEmailDeliveryAllowed(SUPABASE_URL)) {
+        return json({ error: 'Invitation delivery is unavailable in this environment' }, 503);
+      }
       const email = cleanEmail(body.email);
       const role = cleanTeamRole(body.role);
       if (!email) return json({ error: 'Enter a valid email address' }, 400);

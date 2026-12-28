@@ -44,14 +44,16 @@ const retiredAliases = [
   'https://sellertray.vercel.app',
 ];
 
-assert.match(serverHandoff, /const MERCHANT_WEB_ORIGIN = 'https:\/\/app\.sellertray\.com';/);
-assert.match(serverHandoff, /url: `\$\{MERCHANT_WEB_ORIGIN\}\/\#st_handoff=/);
+const hostedEnvironment = await readFile(path.join(repoRoot, 'supabase/functions/_shared/hosted-environment.mjs'), 'utf8');
+assert.ok(hostedEnvironment.includes('https://app.sellertray.com'));
+assert.ok(hostedEnvironment.includes('https://test.sellertray.com'));
+assert.ok(serverHandoff.includes('merchantWebOriginForBackend(supabaseUrl)'));
+assert.ok(serverHandoff.includes('url: `${merchantWebOrigin}/#st_handoff='));
 assert.doesNotMatch(serverHandoff, /SELLERTRAY_MERCHANT_WEB_URL/);
-
-assert.match(mobileHandoff, /const MERCHANT_WEB_ORIGIN = 'https:\/\/app\.sellertray\.com';/);
-assert.match(mobileHandoff, /url\.origin === MERCHANT_WEB_ORIGIN/);
-assert.match(mobileHandoff, /url\.pathname === '\/'/);
-assert.match(mobileHandoff, /url\.search === ''/);
+assert.ok(mobileHandoff.includes('merchantWebOriginForBackend(process.env.EXPO_PUBLIC_SUPABASE_URL)'));
+assert.ok(mobileHandoff.includes('url.origin === merchantWebOrigin'));
+assert.ok(mobileHandoff.includes("url.pathname === '/'"));
+assert.ok(mobileHandoff.includes("url.search === ''"));
 assert.match(mobileAppConfig, /"icon": "\.\/assets\/icon\.png"/);
 assert.match(mobileAppConfig, /"foregroundImage": "\.\/assets\/adaptive-icon\.png"/);
 assert.match(mobileAppConfig, /"image": "\.\/assets\/icon\.png"/);

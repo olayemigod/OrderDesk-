@@ -90,9 +90,36 @@ requireValue(
 requireValue(
   handoffClient.includes("supabase.functions.invoke('merchant-web-handoff'") &&
     !handoffClient.includes('sellertray-merchant.vercel.app') &&
-    handoffClient.includes("const MERCHANT_WEB_ORIGIN = 'https://app.sellertray.com'") &&
-    handoffClient.includes('url.origin === MERCHANT_WEB_ORIGIN') &&
-    handoffClient.includes("url.hash.startsWith('#st_handoff=')"),
+    handoffClient.includes('merchantWebOriginForBackend(process.env.EXPO_PUBLIC_SUPABASE_URL)') &&
+    handoffClient.includes('url.origin === merchantWebOrigin') &&
+    handoffClient.includes('^#st_handoff=[A-Za-z0-9_-]{40,128},
+  'Mobile Merchant Web continuation must use the governed handoff service and fail closed to the canonical Merchant Web origin for the configured backend',
+);
+requireValue(
+  handoffMigration.includes('sellertray_merchant_web_handoffs') &&
+    handoffMigration.includes("'review_master_agreement' then 'agreements'") &&
+    handoffMigration.includes("'pay_outstanding' then 'sellertray_billing'") &&
+    handoffMigration.includes("'review_setup_appointments' then 'setup'") &&
+    handoffMigration.includes("'surface','merchant_web'") &&
+    handoffFunction.includes('token_hash: tokenHash') &&
+    !handoffFunction.includes('access_token='),
+  'Merchant Web continuation must remain Business-bound, server-routed and one-time without placing SellerTray session tokens in the URL',
+);
+requireValue(
+  home.includes('<OnboardingPreparationCard') &&
+    home.includes('onPress={onNewSale}') &&
+    !home.includes('onboarding.state.activation.operationallyActive && onNewSale'),
+  'OA1 Mobile must show onboarding preparation without turning onboarding into a Sell gate',
+);
+
+if (failures.length > 0) {
+  console.error('SellerTray onboarding preflight failed:');
+  for (const failure of failures) console.error('- ' + failure);
+  process.exit(1);
+}
+
+console.log('SellerTray onboarding preflight passed.');
+),
   'Mobile Merchant Web continuation must use the governed handoff service and fail closed to the canonical Merchant Web production origin',
 );
 requireValue(

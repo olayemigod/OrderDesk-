@@ -1,3 +1,5 @@
+import { paystackWebhookModeForProject } from '../paystack-webhook/environment-guard.mjs';
+
 type JsonRecord = Record<string, unknown>;
 
 type InstallmentReservation = {
@@ -37,7 +39,7 @@ Deno.serve(withObservability('billing-checkout', async (request) => {
   if (!SUPABASE_URL || !SERVICE_ROLE_KEY) {
     return json({ error: 'Server configuration error' }, 500);
   }
-  if (!PAYSTACK_SECRET_KEY) {
+  if (!paystackWebhookModeForProject(SUPABASE_URL, PAYSTACK_SECRET_KEY)) {
     return json({ error: 'Billing provider is not activated yet' }, 503);
   }
 
@@ -115,6 +117,7 @@ Deno.serve(withObservability('billing-checkout', async (request) => {
 
   const reference = makeReference(tenantId);
   const paystackResponse = await fetch('https://api.paystack.co/transaction/initialize', {
+    redirect: 'error',
     method: 'POST',
     headers: {
       authorization: `Bearer ${PAYSTACK_SECRET_KEY}`,
@@ -291,6 +294,7 @@ async function startInstallmentCheckout(input: {
   }
 
   const paystackResponse = await fetch('https://api.paystack.co/transaction/initialize', {
+    redirect: 'error',
     method: 'POST',
     headers: {
       authorization: `Bearer ${PAYSTACK_SECRET_KEY}`,

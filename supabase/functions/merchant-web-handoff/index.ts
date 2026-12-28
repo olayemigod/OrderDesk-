@@ -1,3 +1,4 @@
+import { merchantWebOriginForBackend } from '../_shared/hosted-environment.mjs';
 import { createClient } from 'npm:@supabase/supabase-js@2.115.0';
 
 const corsHeaders = {
@@ -10,7 +11,6 @@ const corsHeaders = {
 const encoder = new TextEncoder();
 const HANDOFF_TTL_MS = 5 * 60 * 1000;
 const MAX_CREATES_PER_MINUTE = 5;
-const MERCHANT_WEB_ORIGIN = 'https://app.sellertray.com';
 
 type CreateBody = { action: 'create'; tenantId?: string };
 type ConsumeBody = { action: 'consume'; handoffToken?: string };
@@ -32,6 +32,8 @@ Deno.serve(async (request) => {
   try {
     const body = await request.json() as HandoffBody;
     const supabaseUrl = requiredEnv('SUPABASE_URL');
+    const merchantWebOrigin = merchantWebOriginForBackend(supabaseUrl);
+    if (!merchantWebOrigin) return json({ error: 'Merchant Web continuation is unavailable in this environment' }, 503);
     const serviceRoleKey = requiredEnv('SUPABASE_SERVICE_ROLE_KEY');
     const anonKey = requiredEnv('SUPABASE_ANON_KEY');
     const admin = createClient(supabaseUrl, serviceRoleKey, {
@@ -88,7 +90,7 @@ Deno.serve(async (request) => {
       if (insertError) throw insertError;
 
       return json({
-        url: `${MERCHANT_WEB_ORIGIN}/#st_handoff=${encodeURIComponent(secret)}`,
+        url: `${merchantWebOrigin}/#st_handoff=${encodeURIComponent(secret)}`,
         expiresAt,
         actionCode: target.actionCode,
         actionLabel: target.actionLabel,
@@ -96,6 +98,10 @@ Deno.serve(async (request) => {
     }
 
     if (body.action === 'consume') {
+      // Browser destination check supplements, never replaces, token and membership authority.
+      if (request.headers.get('origin') !== merchantWebOrigin) {
+        return json({ error: 'Merchant Web continuation destination is not authorised' }, 403);
+      }
       const secret = typeof body.handoffToken === 'string' ? body.handoffToken.trim() : '';
       if (!/^[A-Za-z0-9_-]{40,128}$/.test(secret)) return json({ error: 'Invalid or expired handoff' }, 400);
       const tokenHash = await sha256Hex(secret);
