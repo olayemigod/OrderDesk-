@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {planReplay,prepareReplay,ledgerCheckSql} from './oa5-method-b-replay-package.mjs';
-const dir=fileURLToPath(new URL('../../supabase/migrations/',import.meta.url));
+const dir=process.env.SELLERTRAY_HISTORICAL_METHOD_B_CORPUS || fileURLToPath(new URL('../../supabase/migrations/',import.meta.url));
 const sha=b=>createHash('sha256').update(b).digest('hex');
 test('exact ordered prefixes cover all 461 migrations once',()=>{
  const plan=planReplay(dir);

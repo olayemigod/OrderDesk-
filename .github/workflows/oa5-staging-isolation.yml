@@ -135,6 +135,8 @@ jobs:
         with:
           node-version: '22'
       - name: Test OA5 isolated staging contract (offline only)
+        env:
+          SELLERTRAY_HISTORICAL_METHOD_B_CORPUS: ${{ github.workspace }}/.historical-method-b/supabase/migrations
         run: |
           node --test scripts/qa/oa5-staging-isolation.test.mjs scripts/qa/oa5-migration-boundary.test.mjs scripts/qa/oa5-test-merchant-fixtures.test.mjs scripts/qa/oa5-android-qa-variant.test.mjs
           node scripts/qa/oa5-test-merchant-fixtures.mjs --check
