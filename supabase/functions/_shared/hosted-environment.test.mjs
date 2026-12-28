@@ -68,3 +68,14 @@ test('client origin checks precede handoff and web removes token before refusal'
   assert.ok(webSource.indexOf('window.history.replaceState') < webSource.indexOf('window.location.origin !== merchantWebOrigin'));
   assert.ok(webSource.indexOf('window.location.origin !== merchantWebOrigin') < webSource.indexOf("supabase.functions.invoke('merchant-web-handoff'"));
 });
+
+test('mail containment guards execute before delivery or new invite reservation', () => {
+  for (const [path,guard,boundary] of [
+    ['supabase/functions/send-auth-email/index.ts',"!hostedEmailDeliveryAllowed(Deno.env.get('SUPABASE_URL'))","fetch('https://api.resend.com/emails'"],
+    ['supabase/functions/platform-setup-installer/index.ts','!hostedEmailDeliveryAllowed(SUPABASE_URL)',"await rpc<string>('platform_admin_reserve_setup_installer_invitation'"],
+    ['supabase/functions/team-management/index.ts','!hostedEmailDeliveryAllowed(SUPABASE_URL)',"await rpc<JsonRecord>('invite_orderdesk_team_member'"],
+  ]) {
+    const source = read(path);
+    assert.ok(source.includes(guard) && source.includes(boundary) && source.indexOf(guard)<source.indexOf(boundary),path);
+  }
+});
