@@ -16,6 +16,8 @@ const billing = read('src/SellerTrayBillingManagement.tsx');
 const initialPurchase = read('src/SellerTrayInitialPurchase.tsx');
 const setup = read('src/SetupSchedulingManagement.tsx');
 const prepurchaseAuthority = read('../../supabase/functions/master-agreement-prepurchase/index.ts');
+const packageAuthority = read('../../supabase/functions/master-agreements/index.ts');
+const reviewEvidence = read('../../supabase/functions/master-agreements/agreement-review-pdf.ts');
 const commercialBilling = read('../../supabase/functions/commercial-billing/index.ts');
 const separationMigration = read('../../supabase/migrations/20261030173500_separate_master_agreement_order_form_confirmation.sql');
 const checkoutGate = read('../../supabase/migrations/20261030210000_order_form_checkout_confirmation_gate.sql');
@@ -122,9 +124,23 @@ requireValue(
   packageAgreements.includes('<VerifiedPdfPreview')
     && packageAgreements.includes('fetchVerifiedPdf(document)')
     && packageAgreements.includes('onFirstPageRendered={markDocumentRendered}')
-    && packageAgreements.includes('setReviewedFingerprint(reviewDocument.packageFingerprint)')
+    && packageAgreements.includes('setReviewedDocumentKey(`${reviewDocument.artifactId}:${reviewDocument.pdfSha256}`)')
+    && packageAgreements.includes('reviewedDocumentKey === `${reviewDocument.artifactId}:${reviewDocument.pdfSha256}`')
+    && packageAgreements.includes('reviewScope === `${tenantId}:${selected?.id}`')
+    && packageAgreements.includes('document.artifactKind !== artifactKind')
     && excludes(packageAgreements, ["window.open(", "target=\"_blank\"", 'popup.location.href', '<iframe']),
   'Order Form review must require the same verified in-app PDF render instead of popup creation or native-browser frame behavior.',
+);
+requireValue(
+  packageAgreements.includes('reviewedPdfArtifactId: reviewDocument.artifactId')
+    && packageAgreements.includes('reviewedPdfSha256: reviewDocument.pdfSha256')
+    && packageAuthority.includes('assertReviewedPdfEvidence(expected, reviewedPdfArtifactId, reviewedPdfSha256)')
+    && reviewEvidence.includes('artifactId !== expected.reviewed_pdf_artifact_id')
+    && reviewEvidence.includes('pdfSha256 !== expected.reviewed_pdf_sha256')
+    && packageAgreements.includes("selected.confirmation ? <button")
+    && packageAgreements.includes("openDocument('executed_pdf')")
+    && packageAgreements.includes('View full agreement package'),
+  'Purchase confirmation must bind the rendered standalone document and expose the full archive separately only after confirmation.',
 );
 requireValue(excludes(packageAgreements, ['masterAcceptanceCreated', "'Accept & Continue'", 'I accept the Master Agreement, confirm this purchase']), 'Order Form confirmation must never double as Master acceptance.');
 requireValue(
@@ -174,3 +190,4 @@ if (failures.length) {
   process.exit(1);
 }
 console.log('SellerTray separated Master Agreement, Order Form, rendered PDF review and payment preflight passed.');
+
