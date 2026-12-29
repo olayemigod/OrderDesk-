@@ -38,7 +38,8 @@ requireValue(excludes(navigation, ["label: 'SellerTray Billing'", "label: 'Maste
 requireValue(
   merchantApp.includes("page === 'sellertray_billing'")
     && merchantApp.includes("onReviewOrderForm={() => navigate('agreements')}")
-    && merchantApp.includes("onContinueToBilling={() => navigate('sellertray_billing')}")
+    && merchantApp.includes('onContinueToBilling={() => void continueToBilling()}')
+    && merchantApp.includes("navigate('sellertray_billing', guidance)")
     && billing.includes('onReviewOrderForm: () => void')
     && initialPurchase.includes('onContinueToOrderForm: () => void'),
   'Commercial onboarding transitions must use the existing MerchantApp navigation authority in both directions.',
