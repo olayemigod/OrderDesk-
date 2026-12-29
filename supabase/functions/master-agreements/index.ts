@@ -1,6 +1,8 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.115.0';
 import { buildAgreementPackagePdf, inspectUploadedMasterPdf, sha256Hex, type AgreementPdfInput } from './agreement-pdf.ts';
 
+import { currentReviewEvidence, revisionedPdfPath } from './agreement-review-pdf.ts';
+
 type JsonRecord = Record<string, unknown>;
 type ArtifactKind = 'review_pdf' | 'executed_pdf';
 type Action =
@@ -97,6 +99,14 @@ Deno.serve(async (request) => {
       }
       if (body.authorityConfirmed !== true) return json({ error: 'Confirm your authority and purchase approval before continuing' }, 400);
 
+      // Do not let an incomplete historical review PDF authorize a new
+      // confirmation. Existing confirmed evidence remains immutable, including
+      // legitimate retries, and superseded forms are rejected by the SQL RPC.
+      const before = await merchantCenter(tenantId, userId);
+      if (!Array.isArray(before.orderForms) || !before.orderForms.some((item) => cleanUuid(record(item).id) === orderFormId)) {
+        return json({ error: 'Order Form not found' }, 404);
+      }
+      const reviewEvidence = await requireCurrentReviewPdf(tenantId, orderFormId, expectedPackageId, expectedPackageFingerprint);
       const userAgent = cleanText(request.headers.get('user-agent'), 512);
       const result = await rpc<JsonRecord>('confirm_sellertray_agreement_package_reviewed', {
         p_tenant_id: tenantId,
@@ -108,6 +118,7 @@ Deno.serve(async (request) => {
           channel: 'merchant_web',
           authority_confirmed: true,
           electronic_signature_method: 'authenticated_typed_legal_name',
+          ...reviewEvidence,
           ...(userAgent ? { user_agent: userAgent } : {}),
         },
         p_command_id: commandId,
@@ -323,7 +334,19 @@ async function ensureAgreementArtifact(input: {
     .select('id,storage_bucket,storage_path,pdf_sha256,byte_size,package_fingerprint,generated_at')
     .eq('tenant_id', input.tenantId).eq('agreement_package_id', packageRow.id).eq('artifact_kind', input.artifactKind).maybeSingle();
 
-  if (existing) return signedArtifact(existing, input.artifactKind, form.order_form_reference, packageRow.id);
+  if (existing) {
+    if (input.artifactKind === 'review_pdf' && !confirmation
+      && existing.storage_path !== revisionedPdfPath(input.tenantId, packageRow.id, input.artifactKind)) {
+      const successor = await admin.from('sellertray_commercial_order_forms')
+        .select('id').eq('tenant_id', input.tenantId).eq('supersedes_order_form_id', input.orderFormId).limit(1).maybeSingle();
+      if (successor.error || !successor.data) {
+        throw new Error('This unconfirmed Order Form PDF needs a governed replacement before purchase confirmation. Contact SellerTray support.');
+      }
+      // The superseded form remains downloadable historical evidence; its
+      // replacement is the only document eligible for new confirmation.
+    }
+    return signedArtifact(existing, input.artifactKind, form.order_form_reference, packageRow.id);
+  }
 
   let sourceDocument: AgreementPdfInput['masterAgreement']['sourceDocument'] = null;
   if (source) {
@@ -385,7 +408,7 @@ async function ensureAgreementArtifact(input: {
   });
 
   const pdfSha256 = await sha256Hex(pdfBytes);
-  const storagePath = `${input.tenantId}/${packageRow.id}/${input.artifactKind}.pdf`;
+  const storagePath = revisionedPdfPath(input.tenantId, packageRow.id, input.artifactKind);
   const upload = await admin.storage.from(AGREEMENT_BUCKET).upload(storagePath, pdfBytes, {
     contentType: 'application/pdf',
     cacheControl: '0',
@@ -421,6 +444,20 @@ async function ensureAgreementArtifact(input: {
     .eq('tenant_id', input.tenantId).eq('agreement_package_id', packageRow.id).eq('artifact_kind', input.artifactKind).single();
   if (racedError || !raced) throw new Error(racedError?.message ?? 'Unable to record Agreement Package PDF');
   return signedArtifact(raced, input.artifactKind, form.order_form_reference, packageRow.id);
+}
+
+async function requireCurrentReviewPdf(tenantId: string, orderFormId: string, packageId: string, fingerprint: string) {
+  if (!admin) throw new Error('Server configuration error');
+  const confirmation = await admin.from('sellertray_order_form_confirmations')
+    .select('id').eq('tenant_id', tenantId).eq('order_form_id', orderFormId).maybeSingle();
+  if (confirmation.error) throw new Error('Unable to verify Order Form confirmation evidence');
+  if (confirmation.data) return {}; // Existing confirmation retries still go through the exact governed SQL RPC.
+  const review = await admin.from('sellertray_agreement_package_artifacts')
+    .select('id,storage_path,package_fingerprint,pdf_sha256')
+    .eq('tenant_id', tenantId).eq('agreement_package_id', packageId)
+    .eq('order_form_id', orderFormId).eq('artifact_kind', 'review_pdf').maybeSingle();
+  if (review.error) throw new Error('Unable to verify current Order Form PDF evidence');
+  return currentReviewEvidence(review.data, tenantId, packageId, fingerprint);
 }
 
 async function signedArtifact(row: JsonRecord, artifactKind: ArtifactKind, orderReference: string, packageId: string): Promise<JsonRecord> {
@@ -586,3 +623,4 @@ function json(payload: JsonRecord, status = 200): Response {
     headers: { ...corsHeaders, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
   });
 }
+

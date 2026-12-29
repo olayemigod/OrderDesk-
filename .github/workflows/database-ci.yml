@@ -65,12 +65,15 @@ jobs:
 
       - name: Render and verify NGN Agreement Package PDFs
         run: |
-          # Test the exact two sources outside the Node monorepo so Deno
+          # Test the exact renderer, bundled licensed fonts and regression outside the Node monorepo so Deno
           # resolves the pinned npm: imports in its own cache, like the Edge runtime.
           qa_dir="$(mktemp -d)"
-          cp supabase/functions/master-agreements/{agreement-pdf.ts,agreement-pdf-currency.test.ts} "$qa_dir/"
+          cp supabase/functions/master-agreements/{agreement-pdf.ts,agreement-pdf-currency.test.ts,agreement-pdf-fonts.ts,agreement-font-regular.ts,agreement-font-bold.ts,agreement-font-italic.ts,agreement-review-pdf.ts} "$qa_dir/"
           cmp supabase/functions/master-agreements/agreement-pdf.ts "$qa_dir/agreement-pdf.ts"
           cmp supabase/functions/master-agreements/agreement-pdf-currency.test.ts "$qa_dir/agreement-pdf-currency.test.ts"
+          for source in agreement-pdf-fonts.ts agreement-font-regular.ts agreement-font-bold.ts agreement-font-italic.ts agreement-review-pdf.ts; do
+            cmp "supabase/functions/master-agreements/$source" "$qa_dir/$source"
+          done
           cd "$qa_dir"
           deno test --no-config --node-modules-dir=none --no-lock --allow-env --allow-read agreement-pdf-currency.test.ts
 
@@ -180,3 +183,4 @@ jobs:
       - name: Stop local Supabase
         if: always()
         run: supabase stop --no-backup
+
