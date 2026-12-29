@@ -63,17 +63,21 @@ export async function inspectUploadedMasterPdf(bytes: Uint8Array): Promise<{ tex
   const signature = new TextDecoder().decode(bytes.slice(0, 5));
   if (signature !== '%PDF-') throw new Error('Upload a valid PDF document');
 
-  const pdf = await getDocumentProxy(bytes, {
+  // Keep the existing defensive runtime option; newer PDF.js typings omit it.
+  const documentOptions = {
     maxImageSize: 16_777_216,
     isEvalSupported: false,
-  });
+  };
+  const pdf = await getDocumentProxy(bytes, documentOptions);
   if (pdf.numPages < 1 || pdf.numPages > 200) throw new Error('Reviewed Master Agreement PDF must contain between 1 and 200 pages');
 
   const extraction = await Promise.race([
     extractText(pdf, { mergePages: true }),
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error('PDF text extraction timed out')), 12_000)),
   ]);
-  const raw = typeof extraction.text === 'string' ? extraction.text : extraction.text.join('\n\n');
+  // Preserve the runtime fallback for older extraction outputs while using the merged API.
+  const extractedText = extraction.text as string | string[];
+  const raw = typeof extractedText === 'string' ? extractedText : extractedText.join('\n\n');
   const text = normalizeExtractedText(raw);
   if (text.length < 120) {
     throw new Error('The uploaded PDF does not contain enough selectable legal text. Upload a text-based PDF rather than a scanned-image-only document.');

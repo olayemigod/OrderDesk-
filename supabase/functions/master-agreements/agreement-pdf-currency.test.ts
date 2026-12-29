@@ -50,7 +50,7 @@ for (const artifactKind of ['review_pdf', 'executed_pdf'] as const) {
     const bytes = await buildAgreementPackagePdf({ ...input, artifactKind });
     const pdf = await getDocumentProxy(bytes);
     const extracted = await extractText(pdf, { mergePages: true });
-    const content = (typeof extracted.text === 'string' ? extracted.text : extracted.text.join(' ')).replace(/\s+/g, ' ');
+    const content = extracted.text.replace(/\s+/g, ' ');
     for (const expected of ['Reviewed Master Agreement source', 'NGN 15,000.00', 'NGN 10,000.00', 'NGN 5,000.00', 'NGN 0.00', 'This purchase is governed by the reviewed Master Agreement.']) {
       assert(content.includes(expected), `Missing PDF evidence: ${expected}`);
     }
