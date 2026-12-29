@@ -34,8 +34,9 @@ export default function CommercialAgreementPackageManagement({ tenantId, onChang
   const [legalName, setLegalName] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const [reviewDocument, setReviewDocument] = useState<AgreementDocument | null>(null);
+  const [reviewScope, setReviewScope] = useState<string | null>(null);
   const [executedDocument, setExecutedDocument] = useState<AgreementDocument | null>(null);
-  const [reviewedFingerprint, setReviewedFingerprint] = useState<string | null>(null);
+  const [reviewedDocumentKey, setReviewedDocumentKey] = useState<string | null>(null);
   const [previewDocument, setPreviewDocument] = useState<AgreementDocument | null>(null);
   const [previewBytes, setPreviewBytes] = useState<Uint8Array | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -61,7 +62,7 @@ export default function CommercialAgreementPackageManagement({ tenantId, onChang
   const history = useMemo(() => orderForms.filter((form) => !form.isCurrent), [orderForms]);
   const selected = orderForms.find((form) => form.id === selectedId) ?? current[0] ?? orderForms[0] ?? null;
   const actionRequired = Boolean(selected?.isCurrent && !selected.confirmation);
-  const reviewReady = Boolean(reviewDocument && reviewedFingerprint === reviewDocument.packageFingerprint);
+  const reviewReady = Boolean(reviewDocument && reviewScope === `${tenantId}:${selected?.id}` && reviewedDocumentKey === `${reviewDocument.artifactId}:${reviewDocument.pdfSha256}`);
   const previewIsReview = previewDocument?.artifactKind === 'review_pdf';
 
   async function load(preferredId?: string | null) {
@@ -92,16 +93,19 @@ export default function CommercialAgreementPackageManagement({ tenantId, onChang
       return;
     }
     setDocumentBusy(artifactKind); setError(null);
+    if (artifactKind === 'review_pdf') { setReviewDocument(null); setReviewScope(null); setReviewedDocumentKey(null); }
     try {
       const { data, error: functionError } = await supabase.functions.invoke('master-agreements', {
         body: { action: 'merchant_get_document', tenantId, orderFormId: selected.id, artifactKind },
       });
       if (functionError) throw functionError;
       const document = parseDocument(record(data).document);
+      if (document.artifactKind !== artifactKind) throw new Error('Unexpected agreement document type');
       const bytes = await fetchVerifiedPdf(document);
       if (artifactKind === 'review_pdf') {
         setReviewDocument(document);
-        setReviewedFingerprint(null);
+        setReviewScope(`${tenantId}:${selected.id}`);
+        setReviewedDocumentKey(null);
       } else {
         setExecutedDocument(document);
       }
@@ -115,13 +119,13 @@ export default function CommercialAgreementPackageManagement({ tenantId, onChang
   }
 
   function markDocumentRendered() {
-    if (previewDocument?.artifactKind === 'review_pdf' && reviewDocument && previewDocument.packageFingerprint === reviewDocument.packageFingerprint) {
-      setReviewedFingerprint(reviewDocument.packageFingerprint);
+    if (previewDocument?.artifactKind === 'review_pdf' && reviewDocument && previewDocument.artifactId === reviewDocument.artifactId && previewDocument.pdfSha256 === reviewDocument.pdfSha256) {
+      setReviewedDocumentKey(`${reviewDocument.artifactId}:${reviewDocument.pdfSha256}`);
     }
   }
 
   function handlePreviewError(message: string) {
-    if (previewDocument?.artifactKind === 'review_pdf') setReviewedFingerprint(null);
+    if (previewDocument?.artifactKind === 'review_pdf') setReviewedDocumentKey(null);
     setError(`Order Form preview failed: ${message}`);
   }
 
@@ -132,7 +136,7 @@ export default function CommercialAgreementPackageManagement({ tenantId, onChang
     if (!name) { setError('Enter the authorised representative legal name.'); return; }
     if (!confirmed) { setError('Confirm your authority and purchase approval before continuing.'); return; }
 
-    const commandKey = `${selected.id}:${reviewDocument.packageFingerprint}`;
+    const commandKey = `${selected.id}:${reviewDocument.packageFingerprint}:${reviewDocument.artifactId}:${reviewDocument.pdfSha256}`;
     const commandId = confirmationCommandIds.current.get(commandKey) ?? crypto.randomUUID();
     confirmationCommandIds.current.set(commandKey, commandId);
     setBusy(true); setError(null); setMessage(null);
@@ -142,6 +146,8 @@ export default function CommercialAgreementPackageManagement({ tenantId, onChang
           action: 'merchant_confirm_package', tenantId, orderFormId: selected.id,
           expectedPackageId: reviewDocument.packageId,
           expectedPackageFingerprint: reviewDocument.packageFingerprint,
+          reviewedPdfArtifactId: reviewDocument.artifactId,
+          reviewedPdfSha256: reviewDocument.pdfSha256,
           legalName: name, authorityConfirmed: true, commandId,
         },
       });
@@ -151,7 +157,7 @@ export default function CommercialAgreementPackageManagement({ tenantId, onChang
       const next = parseCenter(response.center);
       confirmationCommandIds.current.delete(commandKey);
       setCenter(next); setSelectedId(selected.id); setLegalName(''); setConfirmed(false);
-      setReviewDocument(null); setReviewedFingerprint(null); setExecutedDocument(null); clearPreview();
+      setReviewDocument(null); setReviewScope(null); setReviewedDocumentKey(null); setExecutedDocument(null); clearPreview();
       setMessage('Purchase confirmed under your accepted Master Agreement.');
       await onChanged?.();
     } catch (cause) { setError(errorMessage(cause, 'Unable to confirm this SellerTray Order Form.')); }
@@ -205,11 +211,11 @@ export default function CommercialAgreementPackageManagement({ tenantId, onChang
         <details className="agreement-transcript"><summary>Read Order Form text</summary><div className="panel agreement-document"><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontFamily: 'inherit', margin: 0 }}>{selected.renderedContent}</pre></div></details>
 
         <div className="agreement-package-card">
-          <div className="agreement-package-card-copy"><p className="eyebrow">Purchase document</p><h3>Review Order Form PDF</h3><p>Review the exact purchase terms under the Master Agreement you already accepted. The package may include the governing Master Agreement for reference, but this action confirms only this Order Form.</p></div>
+          <div className="agreement-package-card-copy"><p className="eyebrow">Purchase document</p><h3>Review Order Form PDF</h3><p>Review the exact purchase terms under the Master Agreement you already accepted. The Order Form references the accepted Master Agreement without repeating it. After confirmation, the full signed Agreement Package is available separately for your records.</p></div>
           <div className="agreement-package-actions">
             <button type="button" className="primary-button" disabled={documentBusy !== null || !selected.isCurrent || center?.masterAcceptanceRequired === true} onClick={() => void openDocument('review_pdf')}>{documentBusy === 'review_pdf' ? 'Preparing Order Form…' : reviewReady ? 'Review Order Form again' : 'Review Order Form'}</button>
             {reviewReady ? <small>Verified Order Form PDF rendered successfully. You can confirm this purchase below.</small> : null}
-            {selected.confirmation ? <button type="button" className="secondary-button" disabled={documentBusy !== null} onClick={() => void openDocument('executed_pdf')}>{documentBusy === 'executed_pdf' ? 'Preparing signed copy…' : executedDocument ? 'View confirmed copy again' : 'View confirmed copy'}</button> : null}
+            {selected.confirmation ? <button type="button" className="secondary-button" disabled={documentBusy !== null} onClick={() => void openDocument('executed_pdf')}>{documentBusy === 'executed_pdf' ? 'Preparing full agreement package…' : executedDocument ? 'View full agreement package again' : 'View full agreement package'}</button> : null}
           </div>
         </div>
 
@@ -227,12 +233,12 @@ export default function CommercialAgreementPackageManagement({ tenantId, onChang
       </article> : null}
     </div>}
 
-    {previewOpen && previewDocument && previewBytes ? <div className="agreement-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewOpen(false); }}><section className="agreement-preview-modal" role="dialog" aria-modal="true" aria-labelledby="order-form-preview-title"><header className="agreement-preview-header"><div><p className="eyebrow">{previewIsReview ? 'Order Form preview' : 'Confirmed Order Form'}</p><h2 id="order-form-preview-title">{selected?.title ?? 'SellerTray Order Form'}</h2><p className="muted">Reference {selected?.reference ?? '—'}</p></div><button type="button" className="secondary-button agreement-preview-close" onClick={() => setPreviewOpen(false)} aria-label="Close Order Form preview">Close</button></header><div className="agreement-preview-frame-wrap"><VerifiedPdfPreview bytes={previewBytes} fileName={previewDocument.fileName} title={selected?.title ?? 'SellerTray Order Form'} onFirstPageRendered={markDocumentRendered} onRenderError={handlePreviewError} /></div><footer className="agreement-preview-footer"><div className={`agreement-review-status ${previewIsReview && reviewReady ? 'ready' : ''}`}><strong>{previewIsReview ? (reviewReady ? 'Order Form PDF rendered successfully' : 'Rendering Order Form PDF…') : 'Confirmed PDF rendered for reference'}</strong><span>{previewIsReview ? (reviewReady ? 'The exact verified purchase PDF is marked as reviewed for this confirmation session.' : 'Confirm Purchase remains locked until the first page is actually rendered.') : 'Viewing this confirmed copy does not change its immutable confirmation evidence.'}</span></div><button type="button" className="primary-button" disabled={previewIsReview && !reviewReady} onClick={() => setPreviewOpen(false)}>{previewIsReview ? (reviewReady ? 'Close preview & continue' : 'Rendering preview…') : 'Close preview'}</button></footer></section></div> : null}
+    {previewOpen && previewDocument && previewBytes ? <div className="agreement-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewOpen(false); }}><section className="agreement-preview-modal" role="dialog" aria-modal="true" aria-labelledby="order-form-preview-title"><header className="agreement-preview-header"><div><p className="eyebrow">{previewIsReview ? 'Order Form preview' : 'Full executed Agreement Package'}</p><h2 id="order-form-preview-title">{selected?.title ?? 'SellerTray Order Form'}</h2><p className="muted">Reference {selected?.reference ?? '—'}</p></div><button type="button" className="secondary-button agreement-preview-close" onClick={() => setPreviewOpen(false)} aria-label="Close Order Form preview">Close</button></header><div className="agreement-preview-frame-wrap"><VerifiedPdfPreview bytes={previewBytes} fileName={previewDocument.fileName} title={selected?.title ?? 'SellerTray Order Form'} onFirstPageRendered={markDocumentRendered} onRenderError={handlePreviewError} /></div><footer className="agreement-preview-footer"><div className={`agreement-review-status ${previewIsReview && reviewReady ? 'ready' : ''}`}><strong>{previewIsReview ? (reviewReady ? 'Order Form PDF rendered successfully' : 'Rendering Order Form PDF…') : 'Full Agreement Package rendered for reference'}</strong><span>{previewIsReview ? (reviewReady ? 'The exact verified purchase PDF is marked as reviewed for this confirmation session.' : 'Confirm Purchase remains locked until the first page is actually rendered.') : 'This optional archive contains the Master Agreement, Order Form and execution evidence. Viewing it does not change your confirmation.'}</span></div><button type="button" className="primary-button" disabled={previewIsReview && !reviewReady} onClick={() => setPreviewOpen(false)}>{previewIsReview ? (reviewReady ? 'Close preview & continue' : 'Rendering preview…') : 'Close preview'}</button></footer></section></div> : null}
   </section>;
 
   function selectForm(id: string) {
     setSelectedId(id); setLegalName(''); setConfirmed(false); setError(null); setMessage(null);
-    setReviewDocument(null); setExecutedDocument(null); setReviewedFingerprint(null); clearPreview();
+    setReviewDocument(null); setReviewScope(null); setExecutedDocument(null); setReviewedDocumentKey(null); clearPreview();
   }
 }
 
@@ -271,8 +277,11 @@ function parseOrderForm(value: unknown): OrderForm | null {
 function parseCenter(value: unknown): AgreementCenter { const root = record(value); return { tenantId: stringValue(root.tenantId), actorRole: root.actorRole === 'manager' ? 'manager' : 'owner', canAccept: root.canAccept === true, masterAgreement: parseMaster(root.masterAgreement), masterAcceptanceRequired: root.masterAcceptanceRequired === true, orderForms: array(root.orderForms).flatMap((item) => { const form = parseOrderForm(item); return form ? [form] : []; }) }; }
 function parseConfirmResult(value: unknown): ConfirmResult { const row = record(value); const result = { orderFormConfirmationCreated: row.orderFormConfirmationCreated === true, agreementPackageId: stringValue(row.agreementPackageId), packageFingerprint: stringValue(row.packageFingerprint) }; if (!result.agreementPackageId || !result.packageFingerprint) throw new Error('Order Form confirmation response is incomplete.'); return result; }
 function parseDocument(value: unknown): AgreementDocument {
-  const row = record(value); const artifactKind: AgreementDocument['artifactKind'] = row.artifactKind === 'executed_pdf' ? 'executed_pdf' : 'review_pdf';
+  const row = record(value);
+  if (row.artifactKind !== 'review_pdf' && row.artifactKind !== 'executed_pdf') throw new Error('Unexpected agreement document type');
+  const artifactKind: AgreementDocument['artifactKind'] = row.artifactKind;
   const result: AgreementDocument = { artifactId: stringValue(row.artifactId), artifactKind, packageId: stringValue(row.packageId), packageFingerprint: stringValue(row.packageFingerprint), pdfSha256: stringValue(row.pdfSha256).toLowerCase(), byteSize: numberValue(row.byteSize), generatedAt: stringValue(row.generatedAt), fileName: stringValue(row.fileName, 'SellerTray-Order-Form.pdf'), signedUrl: stringValue(row.signedUrl), expiresInSeconds: numberValue(row.expiresInSeconds) };
   if (!result.artifactId || !result.packageId || !result.packageFingerprint || !result.pdfSha256 || !result.signedUrl) throw new Error('Order Form PDF response is incomplete.');
   return result;
 }
+

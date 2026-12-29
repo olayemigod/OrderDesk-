@@ -17,6 +17,8 @@ export type AgreementPdfInput = {
   packageId: string;
   packageFingerprint: string;
   generatedAt: string;
+  // Exact standalone review bytes for newly confirmed archives; never re-render them.
+  reviewedOrderFormPdf?: Uint8Array;
   masterAgreement: {
     id: string;
     versionCode: string;
@@ -90,9 +92,10 @@ export async function inspectUploadedMasterPdf(bytes: Uint8Array): Promise<{ tex
 
 export async function buildAgreementPackagePdf(input: AgreementPdfInput): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
-  doc.setTitle(`${input.masterAgreement.title} — ${input.orderForm.reference}`);
+  const isReview = input.artifactKind === 'review_pdf';
+  doc.setTitle(`${isReview ? input.orderForm.title : 'SellerTray Executed Agreement Package'} — ${input.orderForm.reference}`);
   doc.setAuthor('ProcessEdge Solutions Limited');
-  doc.setSubject(`SellerTray Agreement Package ${input.orderForm.reference}`);
+  doc.setSubject(`SellerTray ${isReview ? 'Order Form' : 'Agreement Package'} ${input.orderForm.reference}`);
   doc.setCreator('SellerTray governed agreement service');
   doc.setProducer('SellerTray governed agreement service');
   doc.setCreationDate(new Date(input.generatedAt));
@@ -102,24 +105,33 @@ export async function buildAgreementPackagePdf(input: AgreementPdfInput): Promis
   const bold = await doc.embedFont(await agreementPdfFontBytes('bold'), { subset: true });
   const italic = await doc.embedFont(await agreementPdfFontBytes('italic'), { subset: true });
 
-  drawCover(doc.addPage(A4), regular, bold, input);
-
-  if (input.masterAgreement.sourceDocument?.bytes?.byteLength) {
-    const sourceDoc = await PDFDocument.load(input.masterAgreement.sourceDocument.bytes, { ignoreEncryption: false });
-    const pages = await doc.copyPages(sourceDoc, sourceDoc.getPageIndices());
-    for (const page of pages) doc.addPage(page);
+  // Merchant review is only the purchase-specific form, referencing the
+  // independently accepted Master version and its immutable source hashes.
+  if (isReview) {
+    drawOrderForm(doc, regular, bold, input);
+    drawIntegrityPage(doc, doc.addPage(A4), regular, bold, input);
   } else {
-    drawTextSection(doc, regular, bold, 'MASTER AGREEMENT', input.masterAgreement.title, input.masterAgreement.contentBody);
-  }
-
-  drawOrderForm(doc, regular, bold, input);
-  drawIntegrityPage(doc, doc.addPage(A4), regular, bold, input);
-
-  if (input.artifactKind === 'executed_pdf') {
     if (!input.masterAcceptance || !input.orderFormConfirmation) {
       throw new Error('Executed Agreement Package PDF requires Master acceptance and Order Form confirmation evidence');
     }
-    drawExecutionCertificate(doc, doc.addPage(A4), regular, bold, italic, input);
+    drawCover(doc.addPage(A4), regular, bold, input);
+    if (input.masterAgreement.sourceDocument?.bytes?.byteLength) {
+      const sourceDoc = await PDFDocument.load(input.masterAgreement.sourceDocument.bytes, { ignoreEncryption: false });
+      const pages = await doc.copyPages(sourceDoc, sourceDoc.getPageIndices());
+      for (const page of pages) doc.addPage(page);
+    } else {
+      drawTextSection(doc, regular, bold, 'MASTER AGREEMENT', input.masterAgreement.title, input.masterAgreement.contentBody);
+    }
+    if (input.reviewedOrderFormPdf) {
+      const reviewed = await PDFDocument.load(input.reviewedOrderFormPdf, { ignoreEncryption: false });
+      const pages = await doc.copyPages(reviewed, reviewed.getPageIndices());
+      for (const page of pages) doc.addPage(page);
+    } else {
+      // Legacy confirmations retain their original archive semantics.
+      drawOrderForm(doc, regular, bold, input);
+      drawIntegrityPage(doc, doc.addPage(A4), regular, bold, input);
+    }
+    drawExecutionCertificate(doc, doc.addPage(A4), regular, bold, italic, input, input.reviewedOrderFormPdf ? await sha256Hex(input.reviewedOrderFormPdf) : undefined);
   }
 
   return doc.save({ useObjectStreams: true, addDefaultPage: false });
@@ -164,8 +176,9 @@ function drawCover(page: PDFPage, regular: PDFFont, bold: PDFFont, input: Agreem
   ] as const;
   for (const [label, value] of facts) {
     drawText(page, label.toUpperCase(), { x: 55, y, size: 8, font: bold, color: GREEN });
-    drawText(page, value, { x: 175, y: y - 1, size: 11, font: regular, color: SLATE, maxWidth: width - 230 });
-    y -= 31;
+    const lines = wrapText(regular, value, width - 230, 11);
+    for (const [i, line] of lines.entries()) drawText(page, line, { x: 175, y: y - 1 - i * 14, size: 11, font: regular, color: SLATE });
+    y -= Math.max(31, lines.length * 14 + 14);
   }
 
   y -= 18;
@@ -198,6 +211,8 @@ function drawTextSection(doc: PDFDocument, regular: PDFFont, bold: PDFFont, eyeb
 function drawOrderForm(doc: PDFDocument, regular: PDFFont, bold: PDFFont, input: AgreementPdfInput) {
   let page = doc.addPage(A4);
   let y = drawSectionHeader(page, bold, 'MERCHANT ORDER FORM', input.orderForm.title || 'SellerTray Order Form');
+  const governing = drawWrappedText(doc, page, regular, `Governed by Master Agreement version ${input.masterAgreement.versionCode}. Review this Order Form separately; the Master Agreement is available independently.`, 55, y, 485, 9.5, 13, SLATE);
+  page = governing.page; y = governing.y - 12;
   const snapshot = input.orderForm.commercialSnapshot;
   const merchant = record(snapshot.merchant);
   const settlement = record(snapshot.settlementTerms);
@@ -217,8 +232,8 @@ function drawOrderForm(doc: PDFDocument, regular: PDFFont, bold: PDFFont, input:
   for (const [label, value] of facts) {
     if (y < 92) { page = doc.addPage(A4); y = drawSectionHeader(page, bold, 'MERCHANT ORDER FORM', 'Commercial particulars (continued)'); }
     drawText(page, label, { x: 55, y, size: 8.5, font: bold, color: GREEN });
-    drawText(page, value, { x: 205, y: y - 1, size: 10, font: regular, color: SLATE, maxWidth: 335 });
-    y -= 24;
+    const result = drawWrappedText(doc, page, regular, value, 205, y - 1, 335, 10, 13, SLATE);
+    page = result.page; y = Math.min(y - 24, result.y - 8);
   }
 
   const priceLines = array(snapshot.price_snapshots);
@@ -255,7 +270,12 @@ function drawOrderForm(doc: PDFDocument, regular: PDFFont, bold: PDFFont, input:
   ({ page, y } = drawPaymentCommitments(doc, page, regular, bold, y, snapshot));
 
   y -= 12;
-  if (y < 120) { page = doc.addPage(A4); y = drawSectionHeader(page, bold, 'MERCHANT ORDER FORM', 'Legal wording'); }
+  if (y < 165) {
+    page = doc.addPage(A4);
+    page.drawRectangle({ x: 0, y: page.getHeight() - 10, width: page.getWidth(), height: 10, color: GREEN });
+    drawText(page, 'SellerTray', {x:55,y:page.getHeight()-42,size:15,font:bold,color:NAVY});
+    y = page.getHeight() - 68;
+  }
   drawText(page, 'ORDER FORM LEGAL WORDING', { x: 55, y, size: 9, font: bold, color: NAVY });
   y -= 24;
   for (const paragraph of input.orderForm.renderedContent.split(/\n\s*\n/)) {
@@ -334,6 +354,7 @@ function drawIntegrityPage(doc: PDFDocument, page: PDFPage, regular: PDFFont, bo
     ['Agreement Package ID', input.packageId],
     ['Package fingerprint', input.packageFingerprint],
     ['Master version', input.masterAgreement.versionCode],
+    ...(input.masterAcceptance ? [['Master accepted at', formatDate(input.masterAcceptance.acceptedAt)] as [string, string]] : []),
     ['Master content SHA-256', input.masterAgreement.contentSha256],
     ...(source ? [
       ['Reviewed source PDF', source.filename],
@@ -346,7 +367,7 @@ function drawIntegrityPage(doc: PDFDocument, page: PDFPage, regular: PDFFont, bo
   for (const [label, value] of rows) {
     drawText(page, label.toUpperCase(), { x: 55, y, size: 7.7, font: bold, color: GREEN });
     const result = drawWrappedText(doc, page, regular, value, 55, y - 18, 485, 9, 12.5, SLATE);
-    y = result.y - 18;
+    y = result.y - 13;
   }
   page.drawRectangle({ x: 55, y: 82, width: 485, height: 86, color: LIGHT, borderColor: LINE, borderWidth: 1 });
   drawText(page, 'Verification reference', { x: 70, y: 139, size: 8.5, font: bold, color: GREEN });
@@ -356,7 +377,7 @@ function drawIntegrityPage(doc: PDFDocument, page: PDFPage, regular: PDFFont, bo
   });
 }
 
-function drawExecutionCertificate(doc: PDFDocument, page: PDFPage, regular: PDFFont, bold: PDFFont, italic: PDFFont, input: AgreementPdfInput) {
+function drawExecutionCertificate(doc: PDFDocument, page: PDFPage, regular: PDFFont, bold: PDFFont, italic: PDFFont, input: AgreementPdfInput, reviewedPdfSha256?: string) {
   const acceptance = input.masterAcceptance!;
   const confirmation = input.orderFormConfirmation!;
   let y = drawSectionHeader(page, bold, 'ELECTRONIC EXECUTION', 'Electronic Execution Certificate');
@@ -372,6 +393,7 @@ function drawExecutionCertificate(doc: PDFDocument, page: PDFPage, regular: PDFF
     ['Master acceptance actor', acceptance.acceptedByUserId],
     ['Order Form confirmation actor', confirmation.confirmedByUserId],
     ['Package fingerprint', input.packageFingerprint],
+    ...(reviewedPdfSha256 ? [['Reviewed Order Form SHA-256', reviewedPdfSha256] as [string, string]] : []),
     ['Verification reference', `ST-AGR-${shortHash(input.packageFingerprint, 20).toUpperCase()}`],
   ];
   for (const [label, value] of rows) {
@@ -446,12 +468,16 @@ function wrapText(font: PDFFont, text: string, maxWidth: number, size: number): 
       const candidate = current ? `${current} ${word}` : word;
       if (font.widthOfTextAtSize(candidate, size) <= maxWidth) {
         current = candidate;
-      } else if (current) {
-        output.push(current);
-        current = word;
-      } else {
-        output.push(word.slice(0, 90));
-        current = word.slice(90);
+        continue;
+      }
+      if (current) output.push(current);
+      current = '';
+      for (const character of word) {
+        if (current && font.widthOfTextAtSize(current + character, size) > maxWidth) {
+          output.push(current);
+          current = '';
+        }
+        current += character;
       }
     }
     if (current) output.push(current);

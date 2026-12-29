@@ -51,9 +51,11 @@ for (const artifactKind of ['review_pdf', 'executed_pdf'] as const) {
     const pdf = await getDocumentProxy(bytes);
     const extracted = await extractText(pdf, { mergePages: true });
     const content = extracted.text.replace(/\s+/g, ' ');
-    for (const expected of ['Reviewed Master Agreement source', 'NGN 15,000.00', 'NGN 10,000.00', 'NGN 5,000.00', 'NGN 0.00', 'This purchase is governed by the reviewed Master Agreement.']) {
+    for (const expected of ['NGN 15,000.00', 'NGN 10,000.00', 'NGN 5,000.00', 'NGN 0.00', 'This purchase is governed by the reviewed Master Agreement.']) {
       assert(content.includes(expected), `Missing PDF evidence: ${expected}`);
     }
+    assert(content.includes('Reviewed Master Agreement source') === (artifactKind === 'executed_pdf'), 'Master body belongs only in full archive');
+    assert(content.includes('Governed by Master Agreement version v1.0'), 'Standalone terms must identify the governing version');
     assert(content.includes('Electronic Execution Certificate') === (artifactKind === 'executed_pdf'), 'Execution certificate must only appear after confirmation');
   });
 }
@@ -83,7 +85,7 @@ for (const artifactKind of ['review_pdf', 'executed_pdf'] as const) {
     input.masterAcceptance!.acceptedLegalName = 'Adéṣọlá Test';
     input.orderFormConfirmation!.confirmedLegalName = 'Adéṣọlá Test';
     const content = await extractedPdf(input);
-    for (const expected of ['Ọ̀nà Sample Trading Ltd', 'Billing: yearly', 'NGN 9,302.30', 'NGN 697.70', 'NGN 348.84', 'Installment 1 · 70% · NGN 10,500.00', 'Installment 2 · 30% · NGN 4,500.00', 'No fixed calendar date recorded', 'NGN 15,000.00', 'Reviewed Master Agreement source']) {
+    for (const expected of ['Ọ̀nà Sample Trading Ltd', 'Billing: yearly', 'NGN 9,302.30', 'NGN 697.70', 'NGN 348.84', 'Installment 1 · 70% · NGN 10,500.00', 'Installment 2 · 30% · NGN 4,500.00', 'No fixed calendar date recorded', 'NGN 15,000.00']) {
       assert(content.includes(expected.normalize('NFC')), `Missing C1 PDF evidence: ${expected}`);
     }
     assert(content.includes('Adéṣọlá Test') === (artifactKind === 'executed_pdf'), 'Signer appears only on executed artifact');
@@ -120,14 +122,55 @@ Deno.test('unsupported legal-name character and missing schedule fail closed', a
   catch (error) { assert(String(error).includes('cannot omit the recorded installment schedule'), 'Missing contractual schedule must fail closed'); }
 });
 
-import { currentReviewEvidence, revisionedPdfPath } from './agreement-review-pdf.ts';
+import { assertReviewedPdfEvidence, currentReviewEvidence, revisionedPdfPath } from './agreement-review-pdf.ts';
 Deno.test('confirmation evidence binds the new immutable PDF revision, package and exact PDF hash', () => {
   const tenant = 'tenant'; const pkg = 'package'; const fingerprint = 'a'.repeat(64);
   const current = { id: 'artifact', storage_path: revisionedPdfPath(tenant,pkg,'review_pdf'), package_fingerprint:fingerprint, pdf_sha256:'b'.repeat(64) };
   const evidence = currentReviewEvidence(current,tenant,pkg,fingerprint);
   assert(evidence.reviewed_pdf_artifact_id === 'artifact' && evidence.reviewed_pdf_sha256 === 'b'.repeat(64), 'Exact artifact evidence must be bound');
-  for(const rejected of [null, {...current,storage_path:tenant+'/'+pkg+'/review_pdf.pdf'}, {...current,storage_path:revisionedPdfPath(tenant,'other-package','review_pdf')}, {...current,package_fingerprint:'c'.repeat(64)}, {...current,pdf_sha256:'invalid'}]) {
+  for(const rejected of [null, {...current,storage_path:tenant+'/'+pkg+'/review_pdf-terms-v2.pdf'}, {...current,storage_path:tenant+'/'+pkg+'/review_pdf.pdf'}, {...current,storage_path:revisionedPdfPath(tenant,'other-package','review_pdf')}, {...current,package_fingerprint:'c'.repeat(64)}, {...current,pdf_sha256:'invalid'}]) {
     try { currentReviewEvidence(rejected,tenant,pkg,fingerprint); throw Error('unexpected success'); }
-    catch(error) { assert(String(error).includes('Review the corrected current Order Form PDF'), 'Reject missing, old, wrong package or invalid hash evidence'); }
+    catch(error) { assert(String(error).includes('Review the standalone current Order Form PDF'), 'Reject missing, old, wrong package or invalid hash evidence'); }
+  }
+});
+
+
+Deno.test('75-page Master is separate; archive includes the exact reviewed standalone form and execution evidence', async () => {
+  const input = await fixture();
+  const master = await PDFDocument.create();
+  const font = await master.embedFont(StandardFonts.Helvetica);
+  for (let i=0; i<75; i++) master.addPage().drawText(`MASTER BODY PAGE ${i+1}`, {font});
+  const bytes = await master.save();
+  input.masterAgreement.sourceDocument = {filename:'Master-v1.0.pdf', pdfSha256:await sha256Hex(bytes), byteSize:bytes.length,pageCount:75,bytes};
+  input.orderForm.reference = 'ST-OF-69edf6a279c847fbbcd94b0afa27f372-a1c7f400d54a4835bf6b2e76fd7750a1-R3';
+  input.orderForm.commercialSnapshot.installment = {currency:'NGN',obligated_amount:15000,schedule:[
+    {sequence_no:1,percentage:70,amount_due:10500,due_at:null},{sequence_no:2,percentage:30,amount_due:4500,due_at:null}
+  ]};
+  const review = await buildAgreementPackagePdf(input);
+  const short = await getDocumentProxy(review.slice());
+  assert(short.numPages <= 3, 'Review must be compact and independent of Master page count');
+  const reviewText = (await extractText(short,{mergePages:true})).text.replace(/\s+/g,' ');
+  assert(!reviewText.includes('MASTER BODY PAGE'), 'No copied Master agreement body in review');
+  assert(reviewText.includes('NGN 10,500.00') && reviewText.includes('NGN 4,500.00'), 'Review preserves installments');
+  assert(reviewText.includes('Master-v1.0.pdf') && reviewText.includes(input.masterAgreement.sourceDocument.pdfSha256), 'Review preserves source identity');
+  const archive = await buildAgreementPackagePdf({...input, artifactKind:'executed_pdf', reviewedOrderFormPdf:review});
+  const full = await getDocumentProxy(archive);
+  assert(full.numPages === 75 + short.numPages + 2, 'Archive contains cover, exact reviewed pages and certificate');
+  const text = (await extractText(full,{mergePages:false})).text;
+  const reviewedPages = (await extractText(await getDocumentProxy(review.slice()),{mergePages:false})).text;
+  assert(Array.isArray(text) && Array.isArray(reviewedPages), 'Per-page extraction required');
+  assert(JSON.stringify(text.slice(76,76+short.numPages)) === JSON.stringify(reviewedPages), 'Archived review pages must match exact reviewed page contents');
+  assert(text.at(-1)!.includes('Electronic Execution Certificate'), 'Full archive requires real execution evidence');
+  assert(text.at(-1)!.replace(/\s+/g,'').includes(await sha256Hex(review)), 'Execution certificate binds exact reviewed PDF hash');
+  try { await buildAgreementPackagePdf({...input,artifactKind:'executed_pdf',orderFormConfirmation:null,reviewedOrderFormPdf:review}); throw Error('unexpected success'); }
+  catch(error) { assert(String(error).includes('requires Master acceptance and Order Form confirmation'), 'Unconfirmed archive must fail closed'); }
+});
+
+Deno.test('current confirmation and archive reject missing or mismatched exact PDF proof', () => {
+  const expected={reviewed_pdf_artifact_id:'artifact-1',reviewed_pdf_sha256:'a'.repeat(64)};
+  assertReviewedPdfEvidence(expected,'artifact-1','a'.repeat(64));
+  for(const [id,hash] of [[null,null],['artifact-2','a'.repeat(64)],['artifact-1','b'.repeat(64)]]) {
+    try { assertReviewedPdfEvidence(expected,id,hash);throw Error('unexpected success'); }
+    catch(error) { assert(String(error).includes('Review the exact current Order Form PDF'), 'Fail closed on missing or different proof'); }
   }
 });
