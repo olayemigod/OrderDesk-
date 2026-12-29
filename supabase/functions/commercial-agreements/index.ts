@@ -1,4 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.115.0';
+import { allowsCommercialActionAtAssurance } from './admin-assurance.mjs';
 
 type JsonRecord = Record<string, unknown>;
 type Action =
@@ -64,6 +65,13 @@ Deno.serve(async (request) => {
   if (!action) return json({ error: 'Unsupported commercial agreement action' }, 400);
   if (RETIRED_AGREEMENT_MUTATIONS.has(action)) {
     return json({ error: 'This legacy agreement mutation is retired. Use the SellerTray Master Agreement authority.' }, 410);
+  }
+
+  // Auth.getUser has already validated this token and resolved the actor.
+  // Require actual AAL2 before any legacy Admin read or mutation; Merchant
+  // authorization and the retired legal-action guard remain unchanged.
+  if (!allowsCommercialActionAtAssurance(action, token)) {
+    return json({ error: 'MFA verification is required for ProcessEdge commercial administrator access' }, 403);
   }
 
   try {
