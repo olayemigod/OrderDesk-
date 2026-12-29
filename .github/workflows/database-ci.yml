@@ -58,6 +58,14 @@ jobs:
       - name: Verify inventory cost and evidence gateway contract
         run: node --test supabase/functions/inventory-operation/adjustment-cost.test.ts
 
+      - name: Setup Deno for governed Agreement PDF regression
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.1.4
+
+      - name: Render and verify NGN Agreement Package PDFs
+        run: deno test --allow-env --allow-read supabase/functions/master-agreements/agreement-pdf-currency.test.ts
+
       - name: Verify financial document tax rendering contract
         run: node supabase/functions/financial-document/tax-contract.mjs
 

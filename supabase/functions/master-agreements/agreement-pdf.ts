@@ -370,6 +370,7 @@ function formatDate(value: string) {
   return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat('en-NG', { dateStyle: 'long', timeStyle: 'short', timeZone: 'Africa/Lagos' }).format(date);
 }
 function money(value: number, currency: string) {
-  try { return new Intl.NumberFormat('en-NG', { style: 'currency', currency, maximumFractionDigits: 2 }).format(value); }
+  // Standard PDF fonts use WinAnsi; ISO currency codes preserve the amount without unsupported symbols (e.g. ₦).
+  try { return new Intl.NumberFormat('en-NG', { style: 'currency', currency, currencyDisplay: 'code', maximumFractionDigits: 2 }).format(value); }
   catch { return `${currency} ${value.toFixed(2)}`; }
 }
