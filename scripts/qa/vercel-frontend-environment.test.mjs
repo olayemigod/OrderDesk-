@@ -17,7 +17,8 @@ const env=(kind,scope)=>({
  VITE_SUPABASE_URL:kind==='production'?prodUrl:futureTestUrl,
  VITE_SUPABASE_PUBLISHABLE_KEY:publishable,
 });
-const blocked=loadStagingAttestation();
+const actual=loadStagingAttestation();
+const blocked={...actual,state:'blocked',approved_staging_project_ref:null,reviewed_source_sha:null,approved_at:null};
 const good=()=>({
  schema_version:1,state:'verified',
  approved_staging_project_ref:'q'.repeat(20),
@@ -34,8 +35,16 @@ const good=()=>({
 const check=(surface,value,attestation=blocked)=>
  verifyFrontendBuildEnvironment({surface,env:value,attestation});
 
-test('checked-in staging attestation is blocked until a real archive and rebuild',()=>{
- assert.equal(blocked.state,'blocked');
+test('checked-in attestation allows only the reviewed Test backend for these protected preview builds',()=>{
+ assert.equal(attestationIsValid(actual),true);
+ assert.equal(actual.approved_staging_project_ref,'iukgsukdoowvnhlfmpml');
+ assert.equal(actual.reviewed_source_sha,'022f9138126aa850071e7f60871883da6d9687d9');
+ assert.equal(actual.qa_android_build_authorized,false);
+ for(const surface of ['merchant','admin']){
+  const r=check(surface,{...env('preview',surface),VITE_SUPABASE_URL:oldTestUrl},actual);
+  assert.equal(r.ok,true,r.errors.join(', '));
+  assert.equal(check(surface,env('preview',surface),actual).ok,false);
+ }
  assert.equal(attestationIsValid(blocked),false);
 });
 

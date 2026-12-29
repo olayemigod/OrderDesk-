@@ -31,8 +31,10 @@ function hasApprovedTestBackend(endpoint, testEvidence) {
     const evidence = testEvidence === undefined
       ? JSON.parse(readFileSync(ATTESTATION_FILE, 'utf8'))
       : testEvidence;
-    return require('../../scripts/qa/oa5-staging-attestation.cjs')
-      .stagingBackendApproved(evidence, endpoint);
+    // A verified backend for web previews is not approval to build a QA APK.
+    return evidence?.qa_android_build_authorized === true
+      && require('../../scripts/qa/oa5-staging-attestation.cjs')
+        .stagingBackendApproved(evidence, endpoint);
   } catch {
     return false; // Missing, inaccessible or invalid evidence always blocks QA.
   }

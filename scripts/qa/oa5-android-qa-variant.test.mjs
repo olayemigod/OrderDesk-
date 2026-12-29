@@ -21,6 +21,7 @@ const approvedReuse = {
   qa_preview_access_protection_preflight_verified:true,
   test_only_auth_and_provider_config_verified:true,
   qa_edge_functions_deployed_and_verified:true,
+  qa_android_build_authorized:true,
 };
 const approvedSynthetic = {...approvedReuse, approved_staging_project_ref:'s'.repeat(20)};
 const original = require('../../apps/mobile/app.json').expo;
@@ -144,10 +145,13 @@ test('historical Agreement Test project is reusable only after independent hoste
   assert.equal(reusedTestProjectApproved(approvedReuse,reuseUrl),true);
 });
 
-test('the checked-in staging attestation stays blocked today', () => {
+test('verified web staging does not authorize a QA Android build', () => {
   const attestation = require('../../docs/qa/oa5-staging-backend-attestation.json');
-  assert.equal(reusedTestProjectApproved(attestation,reuseUrl),false);
+  assert.equal(reusedTestProjectApproved(attestation,reuseUrl),true);
+  assert.equal(attestation.qa_android_build_authorized,false);
   assert.throws(() => dynamicConfig({config:original},{...validEnv(),EXPO_PUBLIC_SUPABASE_URL:reuseUrl}),/attested/);
+  const missing={...approvedReuse}; delete missing.qa_android_build_authorized;
+  assert.throws(() => dynamicConfig({config:original},{...validEnv(),EXPO_PUBLIC_SUPABASE_URL:reuseUrl},missing),/attested/);
 });
 
 test('unapproved arbitrary QA backend fails closed despite independent Firebase and publishable key', () => {
