@@ -4,6 +4,7 @@ import { SellerTraySelect } from './SellerTrayElements';
 import SellerTrayInitialPurchase from './SellerTrayInitialPurchase';
 import BranchSubscriptionPreview from './BranchSubscriptionPreview';
 import PurchaseRecoveryRequest from './PurchaseRecoveryRequest';
+import { initialPurchasePresentation } from './initialPurchasePresentation';
 
 type OrderFormState = 'confirmed' | 'ready_for_review' | 'preparing' | 'legacy';
 type SettlementState = {
@@ -192,6 +193,7 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
   }
 
   if (loading && !center) return <article className="panel"><p className="muted">Loading billing…</p></article>;
+  const initialPresentation = initialPurchasePresentation(centerPayload);
 
   return <section className="page-stack">
     <div className="section-heading">
@@ -199,13 +201,14 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
       <p className="muted">Choose your SellerTray plan, review the purchase-specific Order Form, then complete the amount due. Customer receivables remain under Payments & Receivables.</p>
     </div>
     <article className="panel" aria-label="Commercial onboarding workflow">
-      <div className="section-heading"><div><p className="eyebrow">Commercial onboarding</p><h3>Step 2 of 3 · Billing</h3></div><span className="status-chip">Current step</span></div>
+      <div className="section-heading"><div><p className="eyebrow">Commercial onboarding</p><h3>{initialPresentation.reviewRequired ? 'Step 1 of 3 · Agreements' : 'Step 2 of 3 · Billing'}</h3></div><span className="status-chip">{initialPresentation.reviewRequired ? 'Agreement required' : 'Billing'}</span></div>
       <div className="settings-grid two">
-        <Fact label="Step 1" value="Agreements ✓" />
-        <Fact label="Step 2" value="Billing · Current" />
+        <Fact label="Step 1" value={initialPresentation.agreementLabel} />
+        <Fact label="Step 2" value={initialPresentation.reviewRequired ? 'Billing · Locked' : 'Billing'} />
         <Fact label="Step 3" value="Setup & Activation" />
       </div>
-      <p className="muted">Choose the plan and Branches for this purchase. SellerTray then prepares an Order Form for your review before payment.</p>
+      <p className="muted">{initialPresentation.reviewRequired ? initialPresentation.blockedReason : 'Choose the plan and Branches for this purchase. SellerTray then prepares an Order Form for your review before payment.'}</p>
+      {initialPresentation.reviewRequired ? <div className="settings-actions"><button type="button" className="primary-button" onClick={onReviewOrderForm}>Review Master Agreement</button></div> : null}
     </article>
     {loadError ? <div className="error-banner">{loadError}<button type="button" onClick={() => void load()}>Retry</button></div> : null}
     {error ? <div className="error-banner">{error}<button type="button" onClick={() => setError(null)}>Dismiss</button></div> : null}
@@ -216,7 +219,7 @@ export default function SellerTrayBillingManagement({ tenantId, onReviewOrderFor
 
     {center && centerPayload !== null && center.orders.length === 0 ? <SellerTrayInitialPurchase tenantId={tenantId} centerData={centerPayload} onChanged={load} onContinueToOrderForm={onReviewOrderForm} /> : null}
 
-    {center && center.orders.length === 0 ? <article className="panel empty-state"><strong>No SellerTray purchase yet</strong><p>The Business Owner can choose a plan above to prepare the first purchase and its Order Form.</p></article> : center?.orders.map((order) => {
+    {center && center.orders.length === 0 ? <article className="panel empty-state"><strong>No SellerTray purchase yet</strong><p>{initialPresentation.canPurchase ? 'The Business Owner can choose a plan above to prepare the first purchase and its Order Form.' : initialPresentation.blockedReason}</p></article> : center?.orders.map((order) => {
       const state = order.settlement;
       const paymentReady = order.orderFormState === 'confirmed' || order.orderFormState === 'legacy';
       const closed = order.purchaseDisposition !== 'open';
