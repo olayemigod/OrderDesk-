@@ -64,7 +64,15 @@ jobs:
           deno-version: v2.1.4
 
       - name: Render and verify NGN Agreement Package PDFs
-        run: deno test --allow-env --allow-read supabase/functions/master-agreements/agreement-pdf-currency.test.ts
+        run: |
+          # Test the exact two sources outside the Node monorepo so Deno
+          # resolves the pinned npm: imports in its own cache, like the Edge runtime.
+          qa_dir="$(mktemp -d)"
+          cp supabase/functions/master-agreements/{agreement-pdf.ts,agreement-pdf-currency.test.ts} "$qa_dir/"
+          cmp supabase/functions/master-agreements/agreement-pdf.ts "$qa_dir/agreement-pdf.ts"
+          cmp supabase/functions/master-agreements/agreement-pdf-currency.test.ts "$qa_dir/agreement-pdf-currency.test.ts"
+          cd "$qa_dir"
+          deno test --no-config --node-modules-dir=none --no-lock --allow-env --allow-read agreement-pdf-currency.test.ts
 
       - name: Verify financial document tax rendering contract
         run: node supabase/functions/financial-document/tax-contract.mjs
