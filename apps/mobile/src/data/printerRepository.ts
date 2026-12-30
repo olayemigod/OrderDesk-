@@ -87,6 +87,10 @@ export type PaymentReceiptPrintSnapshot = {
   orderReference: string;
   paymentId: string;
   paymentReference: string | null;
+  financialDocumentId?: string;
+  financialDocumentBasis?: 'issued_receipt' | 'invoice_payment_evidence';
+  receiptReference?: string | null;
+  invoiceReference?: string;
   issuedAt: string;
   customerName: string;
   customerPhone: string | null;
@@ -342,6 +346,11 @@ function parsePrintJob(value: Record<string, unknown>): PrintJob {
       || (value.paperWidthMm !== 58 && value.paperWidthMm !== 80)) {
     throw new Error('SellerTray returned an invalid print job.');
   }
+  const contentSnapshot = parseSnapshot(value.contentSnapshot);
+  if (contentSnapshot.documentType === 'payment_receipt' && contentSnapshot.financialDocumentBasis
+      && contentSnapshot.financialDocumentId !== value.financialDocumentId) {
+    throw new Error('SellerTray Payment Receipt print identity does not match its audit document.');
+  }
   return {
     jobId: value.jobId,
     status: value.status as PrintJobStatus,
@@ -353,7 +362,7 @@ function parsePrintJob(value: Record<string, unknown>): PrintJob {
     transport: 'bluetooth',
     hardwareIdentifier: value.hardwareIdentifier,
     paperWidthMm: value.paperWidthMm,
-    contentSnapshot: parseSnapshot(value.contentSnapshot),
+    contentSnapshot,
     requestedAt: typeof value.requestedAt === 'string' ? value.requestedAt : null,
     startedAt: typeof value.startedAt === 'string' ? value.startedAt : null,
     completedAt: typeof value.completedAt === 'string' ? value.completedAt : null,
@@ -454,9 +463,24 @@ function parsePaymentReceiptSnapshot(row: Record<string, unknown>): PaymentRecei
   if (typeof row.businessName !== 'string' || typeof row.branchName !== 'string' || typeof row.orderReference !== 'string' || typeof row.paymentId !== 'string' || typeof row.issuedAt !== 'string' || typeof row.customerName !== 'string' || typeof row.currency !== 'string' || typeof row.paymentMethod !== 'string' || typeof row.paymentProvider !== 'string' || typeof row.paymentLabel !== 'string' || typeof row.fulfillmentLabel !== 'string') {
     throw new Error('SellerTray returned an invalid Payment Receipt print snapshot.');
   }
+  const basis = row.financialDocumentBasis;
+  if (basis !== undefined && (basis !== 'issued_receipt' && basis !== 'invoice_payment_evidence'
+      || typeof row.financialDocumentId !== 'string' || !row.financialDocumentId.trim()
+      || typeof row.invoiceReference !== 'string' || !row.invoiceReference.trim()
+      || (basis === 'issued_receipt' && (typeof row.receiptReference !== 'string' || !row.receiptReference.trim()
+          || row.receiptReference === row.invoiceReference))
+      || (basis === 'invoice_payment_evidence' && row.receiptReference !== null))) {
+    throw new Error('SellerTray returned an invalid Payment Receipt document identity.');
+  }
   return {
     formatVersion: toNumber(row.formatVersion),
     documentType: 'payment_receipt',
+    ...(basis === 'issued_receipt' || basis === 'invoice_payment_evidence' ? {
+      financialDocumentBasis: basis,
+      financialDocumentId: row.financialDocumentId as string,
+      receiptReference: row.receiptReference as string | null,
+      invoiceReference: row.invoiceReference as string,
+    } : {}),
     businessName: row.businessName,
     businessEmail: typeof row.businessEmail === 'string' ? row.businessEmail : null,
     businessPhone: typeof row.businessPhone === 'string' ? row.businessPhone : null,

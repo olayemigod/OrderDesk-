@@ -127,7 +127,7 @@ export function OrderDocumentsPanel({ tenantId, currency, order }: Props) {
         throw new Error('SellerTray prepared the wrong payment receipt.');
       }
       await executePreparedPrintJob(tenantId, job);
-      setNotice(`Payment Receipt sent to ${printer.displayName}.`);
+      setNotice(`${job.contentSnapshot.financialDocumentBasis === 'invoice_payment_evidence' ? 'Payment acknowledgement' : 'Payment Receipt'} sent to ${printer.displayName}.`);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Unable to print this Payment Receipt.');
     } finally {
@@ -142,7 +142,7 @@ export function OrderDocumentsPanel({ tenantId, currency, order }: Props) {
       <View style={styles.headingRow}>
         <View style={styles.flex}>
           <Text style={[styles.title, dark && darkStyles.title]}>Sale documents</Text>
-          <Text style={[styles.helper, dark && darkStyles.body]}>The Sales Invoice stays the sale document. Each confirmed collection has its own Payment Receipt.</Text>
+          <Text style={[styles.helper, dark && darkStyles.body]}>The Sales Invoice stays the sale document. Each confirmed collection can be printed; the issued receipt reference is used only when that receipt represents the exact collection.</Text>
         </View>
         {loading ? <ActivityIndicator size="small" /> : null}
       </View>
@@ -162,11 +162,11 @@ export function OrderDocumentsPanel({ tenantId, currency, order }: Props) {
       </View>
 
       <View style={styles.receiptHeader}>
-        <Text style={[styles.sectionTitle, dark && darkStyles.title]}>Payment receipts</Text>
-        <Text style={[styles.helper, dark && darkStyles.body]}>Only confirmed money received can be printed. Pending bank verification never produces a receipt.</Text>
+        <Text style={[styles.sectionTitle, dark && darkStyles.title]}>Confirmed payments</Text>
+        <Text style={[styles.helper, dark && darkStyles.body]}>Only confirmed money received can be printed. Individual collections without their own issued receipt produce a payment acknowledgement. Pending bank verification never produces a receipt.</Text>
       </View>
 
-      {confirmedPayments.length === 0 && !loading ? <Text style={[styles.empty, dark && darkStyles.body]}>No confirmed payment receipt is available yet.</Text> : null}
+      {confirmedPayments.length === 0 && !loading ? <Text style={[styles.empty, dark && darkStyles.body]}>No confirmed payment is available to print yet.</Text> : null}
       {confirmedPayments.map((payment) => (
         <View key={payment.id} style={[styles.paymentRow, dark && darkStyles.row]}>
           <View style={styles.flex}>
@@ -176,7 +176,7 @@ export function OrderDocumentsPanel({ tenantId, currency, order }: Props) {
           </View>
           <Pressable disabled={Boolean(printingKey)} onPress={() => void printPaymentReceipt(payment.id)} style={[styles.printButton, Boolean(printingKey) && styles.disabled]}>
             {printingKey === payment.id ? <ActivityIndicator size="small" color={theme.colors.greenDark} /> : <Ionicons name="receipt-outline" size={17} color={theme.colors.greenDark} />}
-            <Text style={styles.printText}>{printingKey === payment.id ? 'Printing…' : 'Print receipt'}</Text>
+            <Text style={styles.printText}>{printingKey === payment.id ? 'Printing…' : 'Print payment'}</Text>
           </Pressable>
         </View>
       ))}

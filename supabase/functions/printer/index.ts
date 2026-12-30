@@ -1,5 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.115.0';
 import { customerContactPhone, customerPublicName } from '../_shared/customerContact.ts';
+import { choosePaymentPrintIdentity } from './payment-print-identity.ts';
 
 type JsonRecord = Record<string, unknown>;
 type PrinterAction = 'save_printer' | 'request_print' | 'request_business_document_print' | 'update_print';
@@ -402,6 +403,7 @@ async function requestBusinessDocumentPrint(
   const fulfillmentLabel = titleCase(String(order.fulfillment_status ?? 'pending'));
 
   let snapshot: JsonRecord;
+  let financialDocumentId = invoice.id;
   if (documentType === 'sales_invoice') {
     snapshot = {
       formatVersion: 1,
@@ -440,9 +442,29 @@ async function requestBusinessDocumentPrint(
     if (!payment || payment.status !== 'confirmed' || payment.exception_state !== 'none') {
       return json({ error: 'Only a confirmed payment can produce a Payment Receipt' }, 409);
     }
+    const [receiptResult, countResult] = await Promise.all([
+      adminClient.from('order_financial_documents')
+        .select('id,tenant_id,order_id,payment_id,document_type,document_reference,currency,amount,status,issued_at')
+        .eq('tenant_id', tenantId).eq('order_id', orderId).eq('payment_id', paymentId)
+        .eq('document_type', 'receipt').eq('status', 'issued').maybeSingle(),
+      adminClient.from('order_payments').select('id', { count: 'exact', head: true })
+        .eq('tenant_id', tenantId).eq('order_id', orderId)
+        .eq('status', 'confirmed').eq('exception_state', 'none'),
+    ]);
+    if (receiptResult.error) return json({ error: receiptResult.error.message }, 400);
+    if (countResult.error) return json({ error: countResult.error.message }, 400);
+    const identity = choosePaymentPrintIdentity({
+      tenantId, orderId, paymentStatus: order.payment_status,
+      confirmedCount: countResult.count, invoice, payment, receipt: receiptResult.data,
+    });
+    financialDocumentId = identity.financialDocumentId;
     snapshot = {
       formatVersion: 1,
       documentType: 'payment_receipt',
+      financialDocumentId,
+      financialDocumentBasis: identity.financialDocumentBasis,
+      receiptReference: identity.receiptReference,
+      invoiceReference: identity.invoiceReference,
       businessName: String(business.name ?? 'SellerTray Business'),
       businessEmail: cleanText(business.business_email, 200),
       businessPhone: cleanText(business.business_phone, 80),
@@ -451,7 +473,7 @@ async function requestBusinessDocumentPrint(
       orderReference: String(order.public_order_id ?? order.id),
       paymentId: String(payment.id),
       paymentReference: cleanText(payment.provider_reference, 200) ?? cleanText(payment.provider_transaction_id, 200),
-      issuedAt: String(payment.confirmed_at ?? payment.created_at),
+      issuedAt: identity.issuedAt,
       customerName,
       customerPhone,
       currency: String(payment.currency ?? invoice.currency ?? order.currency ?? 'NGN'),
@@ -475,7 +497,7 @@ async function requestBusinessDocumentPrint(
       // content snapshot carries the real business identity: Sales Invoice or Payment Receipt.
       job_type: 'receipt',
       order_id: orderId,
-      financial_document_id: invoice.id,
+      financial_document_id: financialDocumentId,
       request_key: requestKey,
       status: 'requested',
       transport: 'bluetooth',
