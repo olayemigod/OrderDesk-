@@ -1,16 +1,15 @@
 import { useState, type ReactNode } from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import {
-  Platform,
   Pressable,
   RefreshControl,
-  SafeAreaView,
   ScrollView,
   StatusBar,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { SellerTrayBrand } from '../components/SellerTrayBrand';
 import { sellerTrayTheme as theme } from '../theme/sellerTrayTheme';
@@ -77,7 +76,7 @@ export function MobileShell({
   }
 
   return (
-    <SafeAreaView style={[styles.safeArea, dark && darkStyles.safeArea]}>
+    <SafeAreaView edges={["top", "right", "bottom", "left"]} style={[styles.safeArea, dark && darkStyles.safeArea]}>
       <StatusBar
         barStyle={dark ? 'light-content' : 'dark-content'}
       />
@@ -233,7 +232,7 @@ function SyncPill({ state }: { state: SellerTraySyncState }) {
 }
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: theme.colors.cloud, paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight ?? 0) : 0 },
+  safeArea: { flex: 1, backgroundColor: theme.colors.cloud },
   frame: { flex: 1, backgroundColor: theme.colors.cloud },
   header: { minHeight: 64, paddingHorizontal: 16, paddingVertical: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.border, backgroundColor: theme.colors.cloud },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
@@ -250,7 +249,7 @@ const styles = StyleSheet.create({
   branchButton: { minHeight: 44, borderRadius: 11, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.mintSoft, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 4 },
   branchButtonText: { color: theme.colors.greenDark, fontSize: 12, fontWeight: '900' },
   content: { paddingHorizontal: 16, paddingTop: 16, paddingBottom: 32 },
-  bottomNav: { flexDirection: 'row', borderTopWidth: 1, borderTopColor: theme.colors.border, backgroundColor: theme.colors.white, paddingHorizontal: 4, paddingTop: 7, paddingBottom: Platform.OS === 'android' ? 14 : 10, gap: 1 },
+  bottomNav: { flexDirection: 'row', borderTopWidth: 1, borderTopColor: theme.colors.border, backgroundColor: theme.colors.white, paddingHorizontal: 4, paddingTop: 7, paddingBottom: 10, gap: 1 },
   navButton: { flex: 1, minHeight: 58, borderRadius: 12, alignItems: 'center', justifyContent: 'center', gap: 4, paddingHorizontal: 2 },
   navButtonActive: { backgroundColor: theme.colors.mintSoft },
   navIconWrap: { minWidth: 30, alignItems: 'center', position: 'relative' },

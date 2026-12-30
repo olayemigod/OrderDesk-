@@ -63,7 +63,7 @@ export function SubscriptionStatusCard({ role, subscription, loading, error }: P
       ) : null}
 
       {subscription.baseStatus === 'active' && periodEnd ? (
-        <Text style={[styles.body, appearance.dark && darkStyles.bodyText]}>Current billing period ends {periodEnd}.</Text>
+        <Text style={[styles.body, appearance.dark && darkStyles.bodyText]}>Current access period ends {periodEnd}.</Text>
       ) : null}
 
       {subscription.baseStatus === 'grace' && graceEnd ? (
@@ -151,7 +151,7 @@ function statusLabel(value: SubscriptionAccess['effectiveStatus']): string {
   const labels: Record<SubscriptionAccess['effectiveStatus'], string> = {
     pending_setup: 'Preparation',
     trial: 'Preparation',
-    active: 'Active',
+    active: 'Access available',
     past_due: 'Past due',
     grace: 'Grace',
     suspended: 'Suspended',
