@@ -14,6 +14,7 @@ import {
 } from '../theme/AppearanceContext';
 import { AccountDataControls } from './AccountDataControls';
 import { BusinessProfileView } from './BusinessProfileView';
+import { CommercialBillingSummary } from './CommercialBillingSummary';
 import { CommercialActionAuditView } from './CommercialActionAuditView';
 import { CustomersView } from './CustomersView';
 import { CustomerNotificationSettings } from './CustomerNotificationSettings';
@@ -142,6 +143,7 @@ export function SettingsHub({
               loading={subscription.loading}
               error={subscription.error}
             />
+            <CommercialBillingSummary key={business.id + ':' + business.role} tenantId={business.id} role={business.role} />
           </View>
         ) : null}
         {section === 'security' ? (
