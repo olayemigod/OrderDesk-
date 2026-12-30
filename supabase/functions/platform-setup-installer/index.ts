@@ -1,3 +1,4 @@
+import { hostedEmailDeliveryAllowed } from '../_shared/hosted-environment.mjs';
 import { createClient } from 'npm:@supabase/supabase-js@2.115.0';
 
 type JsonRecord = Record<string, unknown>;
@@ -222,6 +223,9 @@ Deno.serve(async (request) => {
 
   try {
     if (action === 'invite') {
+      if (!hostedEmailDeliveryAllowed(SUPABASE_URL)) {
+        return json({ error: 'Installer invitation delivery is unavailable in this environment' }, 503);
+      }
       const email = cleanEmail(body.email);
       if (!email || !workerId) return json({ error: 'Installer email and setup worker are required' }, 400);
       if (!INVITE_REDIRECT_URL || !/^https:\/\//.test(INVITE_REDIRECT_URL)) {

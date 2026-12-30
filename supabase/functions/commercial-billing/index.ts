@@ -39,6 +39,32 @@ Deno.serve(async (request) => {
       return json({ ok: true, center });
     }
 
+    if (body.action === 'branch_plan_preview') {
+      const branchId = cleanUuid(body.branchId);
+      if (!branchId) return json({ error: 'Select a Branch' }, 400);
+      const preview = await rpc<JsonRecord>('get_sellertray_branch_purchase_preview_service', {
+        p_tenant_id: tenantId, p_branch_id: branchId, p_actor_user_id: userId,
+      });
+      return json({ ok: true, preview });
+    }
+
+    if (body.action === 'select_payment_method') {
+      const obligationId = cleanUuid(body.installmentObligationId);
+      const methodVersionId = cleanUuid(body.paymentMethodVersionId);
+      const commandId = cleanUuid(body.commandId);
+      if (!obligationId || !methodVersionId || !commandId) {
+        return json({ error: 'Branch installment, payment method and command are required' }, 400);
+      }
+      const selectionId = await rpc<string>('select_sellertray_commercial_payment_method_merchant', {
+        p_tenant_id: tenantId,
+        p_installment_obligation_id: obligationId,
+        p_payment_method_version_id: methodVersionId,
+        p_command_id: commandId,
+        p_actor_user_id: userId,
+      });
+      return json({ ok: true, selectionId });
+    }
+
     if (body.action === 'recovery_status' || body.action === 'request_recovery') {
       const orderId = cleanUuid(body.commercialOrderId);
       if (!orderId) return json({ error: 'Commercial purchase is required' }, 400);
@@ -106,43 +132,23 @@ Deno.serve(async (request) => {
 });
 
 async function billingCenter(tenantId: string, userId: string): Promise<JsonRecord> {
-  const [billing, agreements, processing] = await Promise.all([
-    rpc<JsonRecord>('get_sellertray_commercial_billing_center', {
-      p_tenant_id: tenantId,
-      p_actor_user_id: userId,
-    }),
-    rpc<JsonRecord>('get_sellertray_agreement_package_center', {
-      p_tenant_id: tenantId,
-      p_actor_user_id: userId,
-    }),
-    rest<Array<JsonRecord>>(`/rest/v1/sellertray_agreement_package_processing?select=commercial_order_id,installment_obligation_id,status&tenant_id=eq.${encodeURIComponent(tenantId)}&limit=200`),
-  ]);
-
-  const forms = Array.isArray(agreements.orderForms) ? agreements.orderForms.map(record) : [];
-  const processingRows = Array.isArray(processing) ? processing.map(record) : [];
+  const billing = await rpc<JsonRecord>('get_sellertray_commercial_billing_center', {
+    p_tenant_id: tenantId,
+    p_actor_user_id: userId,
+  });
   const orders = Array.isArray(billing.orders) ? billing.orders.map((raw) => {
     const order = record(raw);
-    const commercialOrderId = stringValue(order.commercialOrderId);
-    const installmentObligationId = stringValue(order.installmentObligationId);
-    const form = forms
-      .filter((candidate) => stringValue(candidate.commercialOrderId) === commercialOrderId)
-      .sort((a, b) => String(b.issuedAt ?? '').localeCompare(String(a.issuedAt ?? '')))[0] ?? null;
-    const hasProcessing = processingRows.some((candidate) =>
-      stringValue(candidate.commercial_order_id) === commercialOrderId
-      || (installmentObligationId && stringValue(candidate.installment_obligation_id) === installmentObligationId));
-    const confirmation = form ? record(form.confirmation) : {};
-    const orderFormState: OrderFormState = form
-      ? (stringValue(confirmation.id) ? 'confirmed' : 'ready_for_review')
-      : hasProcessing ? 'preparing' : 'legacy';
-    return {
-      ...order,
-      orderFormId: form ? stringValue(form.id) : null,
-      orderFormReference: form ? stringValue(form.orderFormReference) : null,
-      orderFormState,
+    const state = order.orderFormState;
+    // Old or malformed responses must not classify a native purchase as legacy.
+    const orderFormState: OrderFormState = state === 'confirmed' || state === 'ready_for_review'
+      || state === 'preparing' || (state === 'legacy' && order.orderKind !== 'branch_commercial_v2')
+      ? state : 'preparing';
+    return { ...order, orderFormState,
+      orderFormId: stringValue(order.orderFormId) || null,
+      orderFormReference: stringValue(order.orderFormReference) || null,
     };
   }) : [];
-
-  return { ...billing, orders };
+  return { ...billing, orders, nativeBranchPurchaseEnabled: false };
 }
 
 async function rpc<T>(name: string, body: JsonRecord): Promise<T> {
@@ -203,7 +209,15 @@ function safeBillingMessage(error: unknown): string {
     /Unsupported installment structure/i,
     /Commercial order reference is already used/i,
     /^Commercial purchase not found for this Business$/i,
+    /^Branch plan comparison requires Business and Branch access$/i,
     /^Recovery request command id already belongs to different facts$/i,
+    /^Branch commercial obligation not found for this Business$/i,
+    /^This SellerTray purchase is no longer payable$/i,
+    /^Review and confirm this SellerTray Order Form before selecting payment$/i,
+    /^No payable Branch installment remains$/i,
+    /^Selected commercial payment method is not currently available$/i,
+    /^Resolve the existing secure checkout before changing payment method$/i,
+    /^Commercial payment-method selection command is already used for different facts$/i,
   ];
   return allowed.some((pattern) => pattern.test(raw)) ? raw : 'Unable to update SellerTray billing';
 }

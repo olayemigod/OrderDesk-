@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { allowsCommercialActionAtAssurance } from './admin-assurance.mjs';
 
 // This contract protects the bounded pre-C2 first-merchant acceptance bridge.
 const source = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
@@ -87,3 +89,20 @@ if (auditedIssueRpc <= auditedTemplateRpc) {
 }
 
 console.log('commercial-agreements C1B reconciliation and first-merchant acceptance contract passed');
+
+const assuranceGate = source.indexOf('if (!allowsCommercialActionAtAssurance(action, token))');
+const identityGate = source.indexOf('await admin.auth.getUser(token)');
+const firstAdminAction = source.indexOf("if (action === 'admin_overview')");
+assert.ok(identityGate >= 0 && assuranceGate > identityGate && firstAdminAction > assuranceGate,
+  'Legacy Admin assurance must run after verified identity and before dispatch');
+assert.ok(source.indexOf('if (RETIRED_AGREEMENT_MUTATIONS.has(action))') < assuranceGate);
+const tokenWithAal = (aal) => 'fixture.' + Buffer.from(JSON.stringify({ aal })).toString('base64url') + '.fixture';
+for (const action of ['admin_overview','admin_onboarding','admin_publish_subscription_price','admin_publish_setup_price','admin_create_initial_purchase','admin_mark_setup_ready']) {
+  assert.equal(allowsCommercialActionAtAssurance(action, tokenWithAal('aal1')), false);
+  assert.equal(allowsCommercialActionAtAssurance(action, tokenWithAal('aal2')), true);
+  assert.equal(allowsCommercialActionAtAssurance(action, tokenWithAal(undefined)), false);
+  assert.equal(allowsCommercialActionAtAssurance(action, 'malformed'), false);
+}
+assert.equal(allowsCommercialActionAtAssurance('merchant_list', tokenWithAal('aal1')), true);
+assert.equal(allowsCommercialActionAtAssurance(null, tokenWithAal('aal2')), false);
+console.log('commercial-agreements verified-identity/AAL2 dispatch contract passed');

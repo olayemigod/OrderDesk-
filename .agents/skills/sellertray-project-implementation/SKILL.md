@@ -4,7 +4,7 @@ description: "Governing skill for every SellerTray redesign, implementation, ref
 metadata:
   author: ProcessEdge Solutions Limited
   product: SellerTray
-  version: "0.1.22"
+  version: "0.1.23"
   status: governing
 ---
 
@@ -485,6 +485,16 @@ The current governed Money Foundation implements the rules above with the follow
 5. Returns/refunds must reverse the corresponding historical tax for the approved returned quantity/value rather than applying today’s settings to rewrite the original tax history.
 6. Reporting must distinguish subtotal/revenue basis, tax and gross transaction total as required so collected tax is not silently treated as ordinary sales revenue.
 
+## Approved bank partnership and revenue-sharing direction (2026-12-10)
+
+- Prioritise Kuda, ProvidusUnity and Moniepoint only for the current new merchant banking partnership initiative: low-cost invoice-specific transfer collection, direct bank verification and connected POS as applicable. Deprioritise new Monnify, Paystack, Flutterwave, Wema/ALATPay and NetPlus partnership development. Preserve existing Paystack and Flutterwave merchant payment functionality, historical payment references, and separate platform subscription billing.
+- Bank-funded revenue sharing is approved as a commercial negotiation model: SellerTray may receive an agreed portion of the bank's own processing revenue or a bank-funded partnership commission, without increasing the merchant's agreed payment tariff solely to fund SellerTray's share. The bank remains responsible for regulated payment processing and direct merchant settlement; SellerTray must not hold or route merchant customer funds through its operating account.
+- Preserve zero SellerTray percentage-of-sales/GMV charges to merchants. A bank-funded commission is distinct from a merchant-facing sales commission. No new merchant-facing flat payment surcharge, revenue-share percentage, minimum commitment or binding commercial agreement is approved by this decision alone.
+- Actual bank tariff, revenue-share terms, merchant onboarding and authorisation, regulatory obligations, API access and settlement arrangements must be confirmed before activation. Keep any partnership commission accounting separate from merchant invoice settlement, customer balances, and existing subscription/usage billing.
+- Integrate any approved provider through the existing shared payment core, preserving tenant and branch scope, verification and idempotency, partial-payment policy, audit history, and WhatsApp compatibility. This workstream does not supersede ongoing release corrections or authorise production changes.
+
+The new bank-partnership implementation follows C2 release qualification; this policy is not a release prerequisite or authority to activate a new provider.
+
 # 10. Bluetooth printing and hardware
 
 Android mobile printing should support Bluetooth ESC/POS, initially 58mm and 80mm.
@@ -821,3 +831,7 @@ For Test `iukgsukdoowvnhlfmpml` only, the owner replaced the blanket HTTPS block
 ## Owner-approved clean synthetic Test baseline
 
 For `iukgsukdoowvnhlfmpml` only, obsolete synthetic merchants, staff, administrators, transactions and Auth accounts may be removed. This supersedes earlier instructions to preserve those rows in hosted Test. Preserve the verified offline archives and historical evidence, Supabase-managed system schemas, infrastructure, platform configuration, Production, Tandar and Build 49. Qualify the exact 568-migration candidate and use a Test-bound execution path with verified scope, provider isolation and failure recovery. Use dedicated Test credentials and fresh synthetic personas, branches and operating records. Use sandbox or mocked providers and continue independent acceptance when an individual provider is unavailable. No new paid resources or Production cutover.
+
+
+## 28 December 2026 — approved historical Preview archival substitution
+The owner explicitly approved accepting the preserved original five Vercel Preview captures as historical archival evidence, subject to archive integrity verification, and retiring the dependency on continued live availability of those historical deployment IDs and reviewer links. Follow the authoritative implementation boundary in ENVIRONMENTS_RESOURCES.md. Do not confuse archived content with current hosted access, replace original artifacts, or weaken new Test preview protection, provider isolation, or OA4/OA5/C2 sequencing. Existing archival checksum evidence must be revalidated before closing the substituted historical dependency gate.

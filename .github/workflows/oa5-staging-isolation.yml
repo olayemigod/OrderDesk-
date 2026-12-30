@@ -119,11 +119,24 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      # These two checks pin the previously qualified 461-file Method B
+      # corpus. Forward migrations are validated by current Database CI;
+      # never change the historical fingerprint to fit a newer corpus.
+      - name: Checkout immutable historical Method B migration corpus
+        uses: actions/checkout@v7
+        with:
+          ref: 908647c78eb15cd24f193a7bd130ee29cc22cabc
+          path: .historical-method-b
+          persist-credentials: false
+          sparse-checkout: supabase/migrations
+          sparse-checkout-cone-mode: true
       - name: Set up Node 22
         uses: actions/setup-node@v6
         with:
           node-version: '22'
       - name: Test OA5 isolated staging contract (offline only)
+        env:
+          SELLERTRAY_HISTORICAL_METHOD_B_CORPUS: ${{ github.workspace }}/.historical-method-b/supabase/migrations
         run: |
           node --test scripts/qa/oa5-staging-isolation.test.mjs scripts/qa/oa5-migration-boundary.test.mjs scripts/qa/oa5-test-merchant-fixtures.test.mjs scripts/qa/oa5-android-qa-variant.test.mjs
           node scripts/qa/oa5-test-merchant-fixtures.mjs --check
@@ -133,9 +146,9 @@ jobs:
           node --test scripts/qa/oa5-test-provider-containment.test.mjs
           node --test scripts/qa/oa5-test-worker-egress.test.mjs
           node --test scripts/qa/oa5-test-rebuild-method-review.test.mjs scripts/qa/oa5-method-b-scheduler-review.test.mjs
-          node scripts/qa/oa5-method-b-scheduler-review.mjs supabase/migrations
+          node scripts/qa/oa5-method-b-scheduler-review.mjs .historical-method-b/supabase/migrations
           node --test scripts/qa/oa5-method-b-scheduler-wrapper.test.mjs
-          node scripts/qa/oa5-method-b-scheduler-wrapper.mjs supabase/migrations
+          node scripts/qa/oa5-method-b-scheduler-wrapper.mjs .historical-method-b/supabase/migrations
           node --test scripts/qa/oa5-method-b-replay-package.test.mjs scripts/qa/oa5-method-b-replay-runner.test.mjs
           node --test scripts/qa/oa5-test-post-canonical-auth-quarantine.test.mjs
           node --test scripts/qa/oa5-test-historical-auth-lineage.test.mjs

@@ -38,5 +38,6 @@ assert.match(nav,/AVAILABLE_MERCHANT_PORTAL_PAGE_IDS/);
 assert.match(settings,/publishBusinessProfileUpdated\(\{ tenantId/);
 assert.match(events,/window\.dispatchEvent/);
 assert.match(app,/onReviewOrderForm=\{\(\) => navigate\('agreements'\)\}/);
-assert.match(app,/onContinueToBilling=\{\(\) => navigate\('sellertray_billing'\)\}/);
+assert.match(app,/onContinueToBilling=\{\(\) => void continueToBilling\(\)\}/);
+assert.match(app,/navigate\('sellertray_billing', guidance\)/);
 console.log('Merged Merchant Web auth, route, identity, commercial journey and current OA5 compatibility preflight passed.');

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { errorMessage, supabase } from './supabase';
 import { SellerTrayInput, SellerTraySelect } from './SellerTrayElements';
+import { initialPurchasePresentation } from './initialPurchasePresentation';
 
 type PurchasePlan = { code: string; name: string; billingCycle: string; currency: string; subscriptionGrossAmount: number; branchSetupGrossAmount: number };
 type PurchaseBranch = { id: string; code: string; name: string; isDefault: boolean };
@@ -9,6 +10,7 @@ type InitialPurchaseProps = { tenantId: string; centerData: unknown; onChanged: 
 
 export default function SellerTrayInitialPurchase({ tenantId, centerData, onChanged, onContinueToOrderForm }: InitialPurchaseProps) {
   const center = useMemo(() => parseCenter(centerData), [centerData]);
+  const presentation = initialPurchasePresentation(centerData);
   const [selectedPlan, setSelectedPlan] = useState('');
   const [selectedBranches, setSelectedBranches] = useState<string[]>([]);
   const [structure, setStructure] = useState('two_installment_70_30');
@@ -30,7 +32,7 @@ export default function SellerTrayInitialPurchase({ tenantId, centerData, onChan
   const purchaseTotal = plan ? plan.subscriptionGrossAmount + branchSetupTotal : 0;
 
   async function purchase() {
-    if (!center.canPurchaseInitial || !plan || !selectedBranches.length || submitting) return;
+    if (!presentation.canPurchase || !plan || !selectedBranches.length || submitting) return;
     const storageKey = `sellertray:first-purchase:${tenantId}`;
     const stored = safeSessionStorageGet(storageKey);
     const commandId = isUuid(stored) ? stored : crypto.randomUUID();
@@ -61,9 +63,10 @@ export default function SellerTrayInitialPurchase({ tenantId, centerData, onChan
     {error ? <div className="error-banner">{error}<button type="button" onClick={() => setError(null)}>Dismiss</button></div> : null}
 
     {!center.availablePlans.length ? <div className="empty-state"><strong>No SellerTray plan is currently available</strong><p>Subscription and Branch setup prices must be published before the first purchase can be prepared.</p></div> : <>
+      {!presentation.canPurchase ? <div className="warning-banner" role="status">{presentation.blockedReason}</div> : null}
       <div className="settings-grid two">
         {center.availablePlans.map((option) => <label className="role-lock" key={`${option.code}:${option.currency}`}>
-          <span><SellerTrayInput type="radio" name="sellertray-plan" checked={selectedPlan === option.code} disabled={!center.canPurchaseInitial || submitting} onChange={() => setSelectedPlan(option.code)} /> {option.name}</span>
+          <span><SellerTrayInput type="radio" name="sellertray-plan" checked={selectedPlan === option.code} disabled={!presentation.canPurchase || submitting} onChange={() => setSelectedPlan(option.code)} /> {option.name}</span>
           <strong>{money(option.subscriptionGrossAmount, option.currency)} / year</strong>
           <small>Branch setup: {money(option.branchSetupGrossAmount, option.currency)} per selected Branch</small>
         </label>)}
@@ -72,13 +75,13 @@ export default function SellerTrayInitialPurchase({ tenantId, centerData, onChan
       <div className="section-heading"><div><h3>Branches included in setup</h3><p className="muted">Choose the Branches included in this first SellerTray purchase.</p></div></div>
       <div className="settings-grid two">
         {center.activeBranches.map((branch) => <label className="role-lock" key={branch.id}>
-          <span><SellerTrayInput type="checkbox" checked={selectedBranches.includes(branch.id)} disabled={!center.canPurchaseInitial || submitting} onChange={() => setSelectedBranches((current) => current.includes(branch.id) ? current.filter((id) => id !== branch.id) : [...current, branch.id])} /> {branch.name}</span>
+          <span><SellerTrayInput type="checkbox" checked={selectedBranches.includes(branch.id)} disabled={!presentation.canPurchase || submitting} onChange={() => setSelectedBranches((current) => current.includes(branch.id) ? current.filter((id) => id !== branch.id) : [...current, branch.id])} /> {branch.name}</span>
           <small>{branch.code}{branch.isDefault ? ' · Default Branch' : ''}</small>
         </label>)}
       </div>
 
       <label className="field-label">Payment option
-        <SellerTraySelect value={structure} disabled={!center.canPurchaseInitial || submitting} onChange={(event) => setStructure(event.target.value)}>
+        <SellerTraySelect value={structure} disabled={!presentation.canPurchase || submitting} onChange={(event) => setStructure(event.target.value)}>
           {center.supportedInstallmentStructures.map((value) => <option key={value} value={value}>{installmentLabel(value)}</option>)}
         </SellerTraySelect>
       </label>
@@ -92,7 +95,7 @@ export default function SellerTrayInitialPurchase({ tenantId, centerData, onChan
 
       <div className="access-card">
         <span style={{ flex: 1 }}><strong>Prepare your Order Form</strong><small>Your Order Form will show the exact plan, Branches, prices and payment schedule for review before you confirm the purchase or make payment.</small></span>
-        {center.canPurchaseInitial ? <button type="button" className="primary-button" disabled={!plan || !selectedBranches.length || submitting} onClick={() => void purchase()}>{submitting ? 'Preparing Order Form…' : 'Continue to Order Form'}</button> : <span className="role-pill">Business Owner only</span>}
+        {presentation.canPurchase ? <button type="button" className="primary-button" disabled={!plan || !selectedBranches.length || submitting} onClick={() => void purchase()}>{submitting ? 'Preparing Order Form…' : 'Continue to Order Form'}</button> : presentation.reviewRequired ? <button type="button" className="primary-button" onClick={onContinueToOrderForm}>Review Master Agreement</button> : <span className="role-pill">{presentation.blockedReason}</span>}
       </div>
     </>}
   </article>;

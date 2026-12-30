@@ -27,6 +27,7 @@ import { SellerTraySelect } from './SellerTrayElements';
 import { AVAILABLE_MERCHANT_PORTAL_NAVIGATION, MERCHANT_PORTAL_SECTIONS, type MerchantPortalPage, type MerchantPortalSection } from './portalNavigation';
 import { errorMessage, supabase } from './supabase';
 import { branchAccessLabel, branchRecoveryLabel, useCurrentBranchAccess } from './currentBranchAccess';
+import { guardCommercialRoute, projectMerchantOnboarding, type MerchantOnboardingGuidance } from './merchantOnboardingGuidance';
 
 type MerchantRole = 'owner' | 'manager' | 'staff';
 type ManagementRole = 'owner' | 'manager';
@@ -116,6 +117,46 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
   const business = managementBusinesses.find((row) => row.id === businessId) ?? null;
   const branch = branches.find((row) => row.id === branchId) ?? null;
   const branchAccess = useCurrentBranchAccess(business?.id ?? '',branch?.id ?? '',session?.user.id ?? '');
+  const onboardingScope = business?.id && session?.user.id ? business.id + ':' + session.user.id : '';
+  const onboardingScopeRef = useRef('');
+  onboardingScopeRef.current = onboardingScope;
+  const onboardingRequest = useRef(0);
+  const [onboarding, setOnboarding] = useState<{ scope: string; status: 'loading' | 'ready' | 'error'; guidance: MerchantOnboardingGuidance | null } | null>(null);
+  const currentOnboarding = onboarding?.scope === onboardingScope ? onboarding : null;
+  const onboardingGuidance = currentOnboarding?.guidance ?? null;
+  const agreementFirst = onboardingGuidance?.requireAgreementFirst === true;
+  const loadOnboarding = useCallback(async (tenantId: string, scope: string) => {
+    if (!tenantId || !scope || onboardingScopeRef.current !== scope) return null;
+    const requestId = ++onboardingRequest.current;
+    setOnboarding((previous) => ({ scope, status: 'loading', guidance: previous?.scope === scope ? previous.guidance : null }));
+    try {
+      const { data, error: rpcError } = await supabase.rpc('get_sellertray_onboarding_state', { p_tenant_id: tenantId });
+      if (rpcError) throw rpcError;
+      const guidance = projectMerchantOnboarding(data, tenantId);
+      if (!guidance) throw new Error('Onboarding status unavailable');
+      if (onboardingScopeRef.current !== scope || requestId !== onboardingRequest.current) return null;
+      setOnboarding({ scope, status: 'ready', guidance });
+      return guidance;
+    } catch {
+      if (onboardingScopeRef.current === scope && requestId === onboardingRequest.current) {
+        setOnboarding({ scope, status: 'error', guidance: null });
+      }
+      return null;
+    }
+  }, []);
+  useEffect(() => {
+    if (!onboardingScope || !businessId) { setOnboarding(null); return; }
+    void loadOnboarding(businessId, onboardingScope);
+    return () => { onboardingRequest.current += 1; };
+  }, [businessId, onboardingScope, loadOnboarding]);
+  // Direct links, restored routes, and browser Back/Forward obey the same
+  // first-purchase prerequisite after the current Business read model resolves.
+  useEffect(() => {
+    const guarded = guardCommercialRoute(page, onboardingGuidance);
+    if (!businessId || guarded === page) return;
+    setPage(guarded);
+    syncMerchantPageUrl(businessId, guarded, 'replace');
+  }, [page, businessId, onboardingGuidance]);
 
   async function loadBusinesses() {
     setLoading(true); setError(null);
@@ -200,9 +241,19 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
     };
   }, [businessId, loadUnreadCount]);
 
-  async function refresh() { branchAccess.refresh(); if (businessId) await Promise.all([loadWorkspace(businessId), loadUnreadCount(businessId)]); }
+  async function refresh() { branchAccess.refresh(); if (businessId) await Promise.all([loadWorkspace(businessId), loadUnreadCount(businessId), loadOnboarding(businessId, onboardingScope)]); }
   async function signOut() { await supabase.auth.signOut(); }
-  function navigate(next: Page) { setPage(next); if (businessId) syncMerchantPageUrl(businessId, next, 'push'); setNavOpen(false); }
+  function navigate(next: Page, guidance = onboardingGuidance) {
+    next = guardCommercialRoute(next, guidance);
+    setPage(next); if (businessId) syncMerchantPageUrl(businessId, next, 'push'); setNavOpen(false);
+  }
+  async function continueToBilling() {
+    const scope = onboardingScope;
+    const guidance = await loadOnboarding(businessId, scope);
+    if (onboardingScopeRef.current !== scope) return;
+    if (!guidance) { setError('Unable to verify the current commercial onboarding step. Refresh and try again.'); return; }
+    navigate('sellertray_billing', guidance);
+  }
   function openBranchPage(next: Page, nextBranchId: string) { setBranchId(nextBranchId); navigate(next); }
   function toggleSection(section: MerchantPortalSection) { setCollapsedSections((current) => { const next = new Set(current); if (next.has(section)) next.delete(section); else next.add(section); return next; }); }
 
@@ -220,6 +271,7 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
   const managementRole = business.role as ManagementRole;
   const currentNav = NAV.find((item) => item.id === page);
   const currentPageLabel = page === 'notifications' ? 'Notifications' : currentNav?.label ?? 'Dashboard';
+  const commercialNavigationPending = COMMERCIAL_JOURNEY_PAGES.includes(page) && page !== 'agreements' && (!currentOnboarding || currentOnboarding.status === 'loading' || agreementFirst);
   const managementPage = page === 'products' || page === 'categories' || page === 'units' || page === 'suppliers' || page === 'branches' || page === 'team' || page === 'devices' || page === 'feedback' || page === 'settings';
 
   return <div className={navOpen ? 'app-shell nav-open' : 'app-shell'}>
@@ -230,9 +282,9 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
         {MERCHANT_PORTAL_SECTIONS.map((section) => {
           const items = NAV.filter((item) => item.section === section);
           if (!items.length) return null;
-          if (section === 'Dashboard') { const item = items[0]; return <div key={section} className="nav-dashboard-link"><button aria-current={page === item.id ? 'page' : undefined} className={page === item.id ? 'nav-button active' : 'nav-button'} onClick={() => navigate(item.id)}><span className="nav-button-icon"><NavIcon name={item.id} /></span><span className="nav-button-label">{item.label}</span></button></div>; }
+          if (section === 'Dashboard') { const item = items[0]; return <div key={section} className="nav-dashboard-link"><button aria-current={page === item.id ? 'page' : undefined} className={page === item.id ? 'nav-button active' : 'nav-button'} disabled={agreementFirst && (item.id === 'sellertray_billing' || item.id === 'setup')} title={agreementFirst && (item.id === 'sellertray_billing' || item.id === 'setup') ? 'Review the Master Agreement first' : undefined} onClick={() => navigate(item.id)}><span className="nav-button-icon"><NavIcon name={item.id} /></span><span className="nav-button-label">{item.label}</span></button></div>; }
           const collapsed = collapsedSections.has(section);
-          return <div key={section} className="nav-group"><button className="nav-section-button" aria-expanded={!collapsed} onClick={() => toggleSection(section)}><span>{section}</span><span className={collapsed ? 'nav-chevron collapsed' : 'nav-chevron'}><ShellIcon name="chevron" /></span></button><div className={collapsed ? 'nav-group-items collapsed' : 'nav-group-items'}>{items.map((item) => <button key={item.id} aria-current={page === item.id ? 'page' : undefined} className={page === item.id ? 'nav-button active' : 'nav-button'} onClick={() => navigate(item.id)}><span className="nav-button-icon"><NavIcon name={item.id} /></span><span className="nav-button-label">{item.label}</span></button>)}</div></div>;
+          return <div key={section} className="nav-group"><button className="nav-section-button" aria-expanded={!collapsed} onClick={() => toggleSection(section)}><span>{section}</span><span className={collapsed ? 'nav-chevron collapsed' : 'nav-chevron'}><ShellIcon name="chevron" /></span></button><div className={collapsed ? 'nav-group-items collapsed' : 'nav-group-items'}>{items.map((item) => <button key={item.id} aria-current={page === item.id ? 'page' : undefined} className={page === item.id ? 'nav-button active' : 'nav-button'} disabled={agreementFirst && (item.id === 'sellertray_billing' || item.id === 'setup')} title={agreementFirst && (item.id === 'sellertray_billing' || item.id === 'setup') ? 'Review the Master Agreement first' : undefined} onClick={() => navigate(item.id)}><span className="nav-button-icon"><NavIcon name={item.id} /></span><span className="nav-button-label">{item.label}</span></button>)}</div></div>;
         })}
       </nav>
       <div className="sidebar-foot"><div className="account-summary"><BusinessAvatar logoUrl={businessIdentity?.logoUrl ?? ''} fallback={accountInitial(session.user.email)} businessName={displayBusinessName} /><div><strong>{displayBusinessName}</strong><span>{title(business.role)} · {session.user.email ?? 'SellerTray account'}</span></div></div><button className="text-button" onClick={() => void signOut()}>Sign out</button></div>
@@ -247,12 +299,17 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
       {error ? <div className="error-banner">{error}<button onClick={() => setError(null)}>Dismiss</button></div> : null}
       <section className="context-bar" aria-label="Current business context"><Context label="Business code" value={business.merchantCode || '—'} /><Context label="Branch access" value={branchAccess.loading ? 'Checking access…' : branchAccessLabel(branchAccess.access)} /><Context label="Active Branch" value={branch?.name ?? 'No active Branch'} /></section>
       {branchAccess.access?.accessMode === 'read_only' ? <section className="context-bar" aria-label="Branch access guidance">
-        <span>{branchAccessLabel(branchAccess.access)}. {branchRecoveryLabel(branchAccess.access)}.</span>
-        {branchAccess.access.recoveryAction === 'review_billing' ? <button className="secondary-button" onClick={() => navigate('sellertray_billing')}>Open Billing</button> : null}
+        <span>{branchAccessLabel(branchAccess.access)}. {agreementFirst ? 'Review the current Master Agreement before Billing' : currentOnboarding?.status === 'ready' || branchAccess.access.recoveryAction !== 'review_billing' ? branchRecoveryLabel(branchAccess.access) : 'Verify the current commercial onboarding step'}.</span>
+        {branchAccess.access.recoveryAction === 'review_billing' ? agreementFirst
+          ? <button className="secondary-button" onClick={() => navigate('agreements')}>{onboardingGuidance?.nextAction === 'await_master_agreement_publication' ? 'View Agreement status' : 'Review Master Agreement'}</button>
+          : currentOnboarding?.status === 'ready'
+            ? <button className="secondary-button" onClick={() => void continueToBilling()}>Open Billing</button>
+            : <button className="secondary-button" disabled={currentOnboarding?.status !== 'error'} onClick={() => void loadOnboarding(businessId, onboardingScope)}>{currentOnboarding?.status === 'error' ? 'Retry onboarding status' : 'Checking onboarding status…'}</button>
+          : null}
       </section> : null}
       {branchAccess.access?.validUntil ? <p className="muted">Current access boundary: {new Date(branchAccess.access.validUntil).toLocaleString()}</p> : null}
       {pendingInvitationId ? <IncomingBusinessInvitations onMembershipChanged={loadBusinesses} /> : null}
-      {COMMERCIAL_JOURNEY_PAGES.includes(page) ? <CommercialJourneyNavigation activePage={page} onNavigate={navigate} /> : null}
+      {COMMERCIAL_JOURNEY_PAGES.includes(page) ? <CommercialJourneyNavigation activePage={page} onNavigate={navigate} agreementFirst={agreementFirst} /> : null}
       {page === 'overview' && <DashboardOverview tenantId={business.id} currency={business.currency} go={navigate} openBranch={openBranchPage} />}
       {page === 'notifications' && <MerchantNotificationsManagement key={business.id} tenantId={business.id} unreadCount={unreadCount} onUnreadChanged={() => void loadUnreadCount(business.id)} />}
       {page === 'sales' && branch && <SalesManagement tenantId={business.id} branchId={branch.id} />}
@@ -264,15 +321,16 @@ export default function MerchantApp({ handoffTarget = null }: MerchantAppProps) 
       {page === 'returns' && !branch && <PageTable eyebrow="Returns" title="Choose a Branch" note="Select a Branch to review completed returns."><Empty title="No active Branch" body="Returns are reviewed within a Branch so refund, UOM and restored-stock context remain clear." /></PageTable>}
       {page === 'inventory' && <InventoryManagement tenantId={business.id} branch={branch} branches={branches} />}
       {page === 'payments' && <PaymentsManagement tenantId={business.id} />}
-      {page === 'sellertray_billing' && <SellerTrayBillingManagement tenantId={business.id} onReviewOrderForm={() => navigate('agreements')} />}
+      {commercialNavigationPending ? <article className="panel" role="status"><p className="muted">Checking the current commercial onboarding step…</p></article> : null}
+      {page === 'sellertray_billing' && !commercialNavigationPending && <SellerTrayBillingManagement tenantId={business.id} onReviewOrderForm={() => navigate('agreements')} />}
       {page === 'cash' && <CashShiftsManagement tenantId={business.id} currency={business.currency} branches={branches} initialBranchId={branchId} />}
       {page === 'expenses' && <BusinessExpensesManagement tenantId={business.id} currency={business.currency} branches={branches} initialBranchId={branchId} />}
       {page === 'whatsapp' && <WhatsAppManagement tenantId={business.id} role={managementRole} branches={branches} connectionStatusHint={business.whatsappConnectionStatus} />}
       {page === 'reports' && <ReportCenter tenantId={business.id} currency={business.currency} branches={branches} go={navigate} openBranch={openBranchPage} />}
       {page === 'ai' && (branch ? <AiInsights tenantId={business.id} key={JSON.stringify([business.id,branch.id,session?.user.id])} branchId={branch.id} branchName={branch.name} accessRestricted={branchAccess.access?.accessMode === 'read_only'} /> : <p className="muted">Select an available Branch to use Ask SellerTray.</p>)}
       {page === 'purchasing' && <PurchasingManagement tenantId={business.id} currency={business.currency} />}
-      {page === 'agreements' && <CommercialAgreementsManagement tenantId={business.id} onContinueToBilling={() => navigate('sellertray_billing')} />}
-      {page === 'setup' && <SetupSchedulingManagement key={business.id} tenantId={business.id} />}
+      {page === 'agreements' && <CommercialAgreementsManagement tenantId={business.id} onContinueToBilling={() => void continueToBilling()} />}
+      {page === 'setup' && !commercialNavigationPending && <SetupSchedulingManagement key={business.id} tenantId={business.id} />}
       {managementPage && <ManagementPage page={page} tenantId={business.id} currency={business.currency} onBranchesChanged={refresh} />}
     </main>
   </div>;
@@ -284,7 +342,7 @@ function BusinessAvatar({ logoUrl, fallback, businessName }: { logoUrl: string; 
   if (!logoUrl || failed) return <span className="account-avatar">{fallback}</span>;
   return <span className="account-avatar"><img src={logoUrl} alt={`${businessName} logo`} onError={() => setFailed(true)} style={{ width: '100%', height: '100%', objectFit: 'contain', borderRadius: 'inherit' }} /></span>;
 }
-function CommercialJourneyNavigation({ activePage, onNavigate }: { activePage: Page; onNavigate: (page: Page) => void }) {
+function CommercialJourneyNavigation({ activePage, onNavigate, agreementFirst }: { activePage: Page; onNavigate: (page: Page) => void; agreementFirst: boolean }) {
   const steps: Array<{ page: Page; label: string }> = [
     { page:'agreements', label:'1. Agreements' },
     { page:'sellertray_billing', label:'2. Billing' },
@@ -292,7 +350,7 @@ function CommercialJourneyNavigation({ activePage, onNavigate }: { activePage: P
   ];
   return <section className="commercial-journey" aria-label="SellerTray activation journey">
     <div className="commercial-journey-copy"><p className="eyebrow">SellerTray setup</p><strong>Complete the requirements for activation</strong><span>Agreement acceptance, payment and Branch setup remain governed steps.</span></div>
-    <div className="commercial-journey-actions">{steps.map(step => <button key={step.page} type="button" className={activePage===step.page?'secondary-button active':'secondary-button'} aria-current={activePage===step.page?'step':undefined} onClick={()=>onNavigate(step.page)}>{step.label}</button>)}</div>
+    <div className="commercial-journey-actions">{steps.map(step => <button key={step.page} type="button" className={activePage===step.page?'secondary-button active':'secondary-button'} aria-current={activePage===step.page?'step':undefined} disabled={agreementFirst && step.page !== 'agreements'} title={agreementFirst && step.page !== 'agreements' ? 'Review the Master Agreement first' : undefined} onClick={()=>onNavigate(step.page)}>{step.label}</button>)}</div>
   </section>;
 }
 function parseBusinessIdentity(value: unknown): BusinessIdentity {

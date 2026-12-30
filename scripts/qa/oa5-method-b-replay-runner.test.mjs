@@ -4,7 +4,7 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {TEST_URL,TEST_REF,assertTarget,quietSql,batchActions} from './oa5-method-b-replay-runner.mjs';
 import {planReplay} from './oa5-method-b-replay-package.mjs';
-const dir=fileURLToPath(new URL('../../supabase/migrations/',import.meta.url));
+const dir=process.env.SELLERTRAY_HISTORICAL_METHOD_B_CORPUS || fileURLToPath(new URL('../../supabase/migrations/',import.meta.url));
 test('only exact direct Test endpoint with full TLS verification is accepted',()=>{
  assert.doesNotThrow(()=>assertTarget(TEST_URL));
  for(const url of [

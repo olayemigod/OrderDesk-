@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {SPECS,renderReviewedSchedulerFile,reviewWrappers} from './oa5-method-b-scheduler-wrapper.mjs';
 
-const dir=new URL('../../supabase/migrations/',import.meta.url).pathname;
+const dir=process.env.SELLERTRAY_HISTORICAL_METHOD_B_CORPUS || new URL('../../supabase/migrations/',import.meta.url).pathname;
 test('exact four canonical files render with guards before original commit',()=>{
  assert.equal(reviewWrappers(dir).length,4);
  for(const spec of SPECS){

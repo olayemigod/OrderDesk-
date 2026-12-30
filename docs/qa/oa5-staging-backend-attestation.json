@@ -1,15 +1,16 @@
 {
   "schema_version": 1,
-  "state": "blocked",
-  "approved_staging_project_ref": null,
-  "reviewed_source_sha": null,
-  "clean_migration_replay_verified": false,
-  "historical_agreement_evidence_archived": false,
-  "restore_path_verified": false,
-  "vercel_preview_dependencies_reconciled": false,
-  "qa_preview_access_protection_preflight_verified": false,
-  "test_only_auth_and_provider_config_verified": false,
-  "qa_edge_functions_deployed_and_verified": false,
-  "approved_at": null,
-  "evidence_note": "Not yet attested. Vercel Preview access protection preflight is unverified, including historical reviewer continuity and public Production reachability. Do not bind any Merchant Web/Admin Web preview or mobile QA build to this project. Source file must be reviewed and updated with actual evidence before Test/Staging acceptance."
+  "state": "verified",
+  "approved_staging_project_ref": "iukgsukdoowvnhlfmpml",
+  "reviewed_source_sha": "022f9138126aa850071e7f60871883da6d9687d9",
+  "clean_migration_replay_verified": true,
+  "historical_agreement_evidence_archived": true,
+  "restore_path_verified": true,
+  "vercel_preview_dependencies_reconciled": true,
+  "qa_preview_access_protection_preflight_verified": true,
+  "test_only_auth_and_provider_config_verified": true,
+  "qa_edge_functions_deployed_and_verified": true,
+  "qa_android_build_authorized": false,
+  "approved_at": "29/12/2026",
+  "evidence_note": "28-29 December 2026: existing isolated Test only; owner approved historical archival substitution and protected Merchant/Admin preview preparation. Original five archived deployments and 38 files reverified, existing atomic clean replay and restore evidence previously qualified, 574 native migrations with 572 prefix and verified incremental migration custody, 12 active JWT-protected Test services, no active jobs/queued provider requests or live credentials, real AAL2 and Data API denials, correct Test-only Vercel defaults, both current existing previews anonymously redirected to Vercel SSO and owner reached sign-in pages, canonical Production domains HTTP 200. See docs/qa/c2-test-preview-attestation-20261229.md. This attests contained web preview preparation only. No QA Android build, external sandbox/provider acceptance, Test custom-domain binding, real merchant, OA4/OA5 acceptance, Production or C2 runtime cutover authorized."
 }

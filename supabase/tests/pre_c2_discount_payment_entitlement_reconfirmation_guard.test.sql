@@ -251,6 +251,114 @@ select extensions.is(
   'test starts with 70% installment rounded to 700.01'
 ) from discount_guard_fixture f;
 
+-- Historical order_kind can be NULL. Preserve its confirmed whole-order
+-- legal subject and exact legacy installment, not a new C2/legacy inference.
+select extensions.ok(
+ (select o.order_kind is null from public.sellertray_commercial_orders o where o.id=f.order_id)
+ and public.get_sellertray_agreement_subject_readiness_service(f.tenant_id,f.order_id,f.obligation_id)
+   @> jsonb_build_object('orderFormState','confirmed','orderFormId',f.original_form_id),
+ 'Confirmed historical whole-order Form remains payable for a nullable legacy order kind')
+from discount_guard_fixture f;
+
+select extensions.ok(
+ public.get_sellertray_commercial_settlement_detail_internal(f.tenant_id,f.order_id)
+ @> jsonb_build_object('installmentObligationId',f.obligation_id,'orderFormState','confirmed')
+ and public.get_sellertray_commercial_settlement_detail_internal(f.tenant_id,f.order_id)->'billingState' <> 'null'::jsonb,
+ 'Billing preserves the exact legacy obligation and confirmation for historical orders')
+from discount_guard_fixture f;
+
+-- Legacy orders have one commercial-order-scoped obligation (the
+-- nulls-not-distinct subject key). Exercise two legal subjects, not an
+-- invalid second Business-level monetary obligation. Preserve the original
+-- historical whole-order confirmation outside this disposable subtransaction.
+create function pg_temp.prove_legacy_exact_agreement_subject() returns jsonb
+language plpgsql as $proof$
+declare
+ f discount_guard_fixture%rowtype;
+ v_processing uuid;
+ v_result jsonb;
+ v_form uuid;
+ v_before jsonb;
+ v_after jsonb;
+ v_proof jsonb;
+ v_wrong_denied boolean:=false;
+ v_checkout_denied boolean:=false;
+begin
+ select * into strict f from discount_guard_fixture;
+ begin
+   select jsonb_build_object(
+     'form',to_jsonb(o),
+     'confirmation',(select to_jsonb(c) from public.sellertray_order_form_confirmations c
+       where c.tenant_id=f.tenant_id and c.order_form_id=o.id),
+     'packages',(select jsonb_agg(to_jsonb(p) order by p.id) from public.sellertray_agreement_packages p
+       where p.tenant_id=f.tenant_id and p.order_form_id=o.id),
+     'legacy',(select to_jsonb(s) from public.tenant_subscriptions s where s.tenant_id=f.tenant_id)
+   ) into strict v_before
+   from public.sellertray_commercial_order_forms o where o.id=f.original_form_id;
+   begin
+     perform sellertray_private.register_agreement_processing_internal(f.tenant_id,f.order_id,gen_random_uuid());
+   exception when check_violation then v_wrong_denied:=true;
+   end;
+   v_processing:=sellertray_private.register_agreement_processing_internal(f.tenant_id,f.order_id,f.obligation_id);
+   v_proof:=jsonb_build_object(
+     'wrongSubjectDenied',v_wrong_denied,
+     'pendingExact',sellertray_private.get_agreement_subject_readiness_internal(f.tenant_id,f.order_id,f.obligation_id)
+       @> '{"orderFormState":"preparing","orderFormId":null,"agreementProcessingStatus":"pending"}',
+     'historicalConfirmed',sellertray_private.get_agreement_subject_readiness_internal(f.tenant_id,f.order_id,null)
+       @> jsonb_build_object('orderFormState','confirmed','orderFormId',f.original_form_id)
+   );
+   begin
+     perform public.reserve_sellertray_installment_checkout(
+       f.tenant_id,f.schedule_id,gen_random_uuid(),f.actor_id,
+       'discount-gate-'||left(f.actor_id::text,8)||'@example.com');
+   exception when check_violation then v_checkout_denied:=true;
+   end;
+   insert into public.sellertray_commercial_agreement_template_versions(
+     agreement_family,version_code,title,content_body,content_sha256,
+     effective_from,published_by_user_id,publication_scope,
+     production_authorized_at,production_authorized_by_user_id,production_authorization_reason)
+   values('installment_agreement','exact-subject-'||left(f.tenant_id::text,8),
+     'Installment Order Form','Synthetic exact legacy obligation legal proof',
+     repeat('0',64),now()-interval '1 second',f.actor_id,'production',
+     now()-interval '1 second',f.actor_id,'Rollback-only exact subject regression');
+   v_result:=sellertray_private.process_next_agreement_package_internal(f.tenant_id);
+   v_form:=(v_result->>'orderFormId')::uuid;
+   select jsonb_build_object(
+     'form',to_jsonb(o),
+     'confirmation',(select to_jsonb(c) from public.sellertray_order_form_confirmations c
+       where c.tenant_id=f.tenant_id and c.order_form_id=o.id),
+     'packages',(select jsonb_agg(to_jsonb(p) order by p.id) from public.sellertray_agreement_packages p
+       where p.tenant_id=f.tenant_id and p.order_form_id=o.id),
+     'legacy',(select to_jsonb(s) from public.tenant_subscriptions s where s.tenant_id=f.tenant_id)
+   ) into strict v_after
+   from public.sellertray_commercial_order_forms o where o.id=f.original_form_id;
+   v_proof:=v_proof||jsonb_build_object(
+     'checkoutDenied',v_checkout_denied,
+     'resolved',v_result @> '{"processed":1,"processingStatus":"resolved"}'
+       and v_result->>'processingId'=v_processing::text,
+     'exactForm',v_form is distinct from f.original_form_id and exists(
+       select 1 from public.sellertray_commercial_order_forms o where o.id=v_form
+       and o.tenant_id=f.tenant_id and o.commercial_order_id=f.order_id
+       and o.installment_obligation_id=f.obligation_id
+       and o.order_form_reference='ST-OF-'||replace(f.order_id::text,'-','')||'-'||replace(f.obligation_id::text,'-','')),
+     'newNotConfirmed',sellertray_private.get_agreement_subject_readiness_internal(f.tenant_id,f.order_id,f.obligation_id)
+       @> jsonb_build_object('orderFormState','ready_for_review','orderFormId',v_form),
+     'historyUnchanged',v_before=v_after,
+     'sameQueue',sellertray_private.register_agreement_processing_internal(f.tenant_id,f.order_id,f.obligation_id)=v_processing,
+     'oneAttempt',(select attempt_count=1 and status='resolved' from public.sellertray_agreement_package_processing where id=v_processing),
+     'noSecondWork',sellertray_private.process_next_agreement_package_internal(f.tenant_id) @> '{"processed":0}',
+     'noEntitlement',not exists(select 1 from public.sellertray_commercial_entitlement_events e
+       where e.tenant_id=f.tenant_id and e.commercial_order_id=f.order_id)
+   );
+   raise exception 'Rollback exact legacy legal subject proof' using errcode='ZX913';
+ exception when sqlstate 'ZX913' then return v_proof;
+ end;
+end;
+$proof$;
+select extensions.ok(pg_temp.prove_legacy_exact_agreement_subject() @>
+ '{"wrongSubjectDenied":true,"pendingExact":true,"historicalConfirmed":true,"checkoutDenied":true,"resolved":true,"exactForm":true,"newNotConfirmed":true,"historyUnchanged":true,"sameQueue":true,"oneAttempt":true,"noSecondWork":true,"noEntitlement":true}',
+ 'Exact legacy installment subject cannot borrow historical whole-order confirmation; worker issues its own form without changing history');
+
 -- Reserve and initialize through the real Paystack checkout state machine.
 -- The BEFORE INSERT payment guard does not permit directly inserting an
 -- initialized Paystack URL; a production checkout must begin as preparing.
@@ -299,6 +407,20 @@ select extensions.is(
   )->>'status'),'superseded'::text,
   'old checkout command replay does not resurrect a superseded payment URL'
 ) from discount_guard_fixture f;
+
+-- The old committed checkout replays above, but a fresh command must
+-- still fail until the superseding exact current Form is confirmed.
+select extensions.ok(
+ public.get_sellertray_agreement_subject_readiness_service(f.tenant_id,f.order_id,f.obligation_id)
+ ->>'orderFormState' in ('ready_for_review','preparing'),
+ 'Superseding discount Form is not inferred confirmed from the historical signature')
+from discount_guard_fixture f;
+select extensions.throws_ok(format(
+ 'select public.reserve_sellertray_installment_checkout(%L,%L,%L,%L,%L)',
+ f.tenant_id,f.schedule_id,gen_random_uuid(),f.actor_id,
+ 'discount-gate-'||left(f.actor_id::text,8)||'@example.com'),
+ '23514',null,'A fresh checkout cannot bypass the unconfirmed discount Form')
+from discount_guard_fixture f;
 
 do $$
 declare f discount_guard_fixture%rowtype;

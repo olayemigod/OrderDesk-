@@ -61,11 +61,32 @@ select extensions.throws_ok(
   '23505',null::text,'A reused invitation command cannot change the reserved email'
 );
 
+-- The Edge Function uses the restricted service role, not postgres.
+grant select on table oa5_invite_fixture to service_role;
+select extensions.ok(
+  not has_table_privilege('service_role','auth.users','SELECT')
+  and not has_function_privilege('anon','public.get_sellertray_setup_installer_profile(uuid)','EXECUTE')
+  and not has_function_privilege('authenticated','public.get_sellertray_setup_installer_profile(uuid)','EXECUTE')
+  and has_function_privilege('service_role','public.get_sellertray_setup_installer_profile(uuid)','EXECUTE'),
+  'Profile stays service-only without broad Auth read permission'
+);
+set local role service_role;
 select extensions.ok(
   public.get_sellertray_setup_installer_profile(f.installer_id)->>'isInstaller'='true'
   and public.get_sellertray_setup_installer_profile(f.installer_id)->>'status'='pending',
   'Reserved and unlinked Auth recipient remains an internal installer at first login'
 ) from oa5_invite_fixture f;
+select extensions.ok(
+  public.get_sellertray_setup_installer_profile(f.normal_user_id)
+    = '{"isInstaller":false,"status":null}'::jsonb,
+  'Normal merchant profile resolves using the actual Edge Function database role'
+) from oa5_invite_fixture f;
+select extensions.ok(
+  public.get_sellertray_setup_installer_profile(null::uuid)
+    = '{"isInstaller":false,"status":null}'::jsonb,
+  'Null identity has no installer authority'
+);
+reset role;
 
 select extensions.throws_ok(
   $test$insert into public.tenant_members(tenant_id,user_id,role)
@@ -120,6 +141,43 @@ select extensions.is(
     'Reconcile ProcessEdge installer after email delivery'
   ),f.installer_id,'Reconciliation replay does not duplicate staff registration'
 ) from oa5_invite_fixture f;
+
+-- The stored staff status takes precedence over reservation fallback.
+set local role service_role;
+select extensions.ok(
+  public.get_sellertray_setup_installer_profile(f.installer_id)
+    = '{"isInstaller":true,"status":"pending"}'::jsonb,
+  'Linked pending installer remains internal'
+) from oa5_invite_fixture f;
+reset role;
+update public.sellertray_internal_setup_staff s set status='active',activated_at=now()
+  from oa5_invite_fixture f where s.user_id=f.installer_id;
+set local role service_role;
+select extensions.ok(
+  public.get_sellertray_setup_installer_profile(f.installer_id)
+    = '{"isInstaller":true,"status":"active"}'::jsonb,
+  'Active installer status is preserved under service_role'
+) from oa5_invite_fixture f;
+reset role;
+update public.sellertray_internal_setup_staff s set status='suspended'
+  from oa5_invite_fixture f where s.user_id=f.installer_id;
+set local role service_role;
+select extensions.ok(
+  public.get_sellertray_setup_installer_profile(f.installer_id)
+    = '{"isInstaller":true,"status":"suspended"}'::jsonb,
+  'Suspended installer remains internal, never falls through to merchant'
+) from oa5_invite_fixture f;
+reset role;
+update public.sellertray_internal_setup_staff s set status='revoked'
+  from oa5_invite_fixture f where s.user_id=f.installer_id;
+set local role service_role;
+select extensions.ok(
+  public.get_sellertray_setup_installer_profile(f.installer_id)
+    = '{"isInstaller":true,"status":"revoked"}'::jsonb,
+  'Revoked installer remains internal, never falls through to merchant'
+) from oa5_invite_fixture f;
+reset role;
+
 
 select extensions.throws_ok(
   $test$insert into public.tenant_members(tenant_id,user_id,role)

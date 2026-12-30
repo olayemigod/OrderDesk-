@@ -16,6 +16,8 @@ const billing = read('src/SellerTrayBillingManagement.tsx');
 const initialPurchase = read('src/SellerTrayInitialPurchase.tsx');
 const setup = read('src/SetupSchedulingManagement.tsx');
 const prepurchaseAuthority = read('../../supabase/functions/master-agreement-prepurchase/index.ts');
+const packageAuthority = read('../../supabase/functions/master-agreements/index.ts');
+const reviewEvidence = read('../../supabase/functions/master-agreements/agreement-review-pdf.ts');
 const commercialBilling = read('../../supabase/functions/commercial-billing/index.ts');
 const separationMigration = read('../../supabase/migrations/20261030173500_separate_master_agreement_order_form_confirmation.sql');
 const checkoutGate = read('../../supabase/migrations/20261030210000_order_form_checkout_confirmation_gate.sql');
@@ -38,7 +40,8 @@ requireValue(excludes(navigation, ["label: 'SellerTray Billing'", "label: 'Maste
 requireValue(
   merchantApp.includes("page === 'sellertray_billing'")
     && merchantApp.includes("onReviewOrderForm={() => navigate('agreements')}")
-    && merchantApp.includes("onContinueToBilling={() => navigate('sellertray_billing')}")
+    && merchantApp.includes('onContinueToBilling={() => void continueToBilling()}')
+    && merchantApp.includes("navigate('sellertray_billing', guidance)")
     && billing.includes('onReviewOrderForm: () => void')
     && initialPurchase.includes('onContinueToOrderForm: () => void'),
   'Commercial onboarding transitions must use the existing MerchantApp navigation authority in both directions.',
@@ -98,7 +101,10 @@ requireValue(excludes(agreements, ['<pre', '{master.contentBody}', 'Read Master 
 requireValue(agreements.includes('This accepts only the current Master Agreement. It does not confirm any purchase, plan or Order Form.'), 'Master acceptance copy must remain separate from purchase confirmation.');
 requireValue(
   agreements.includes('currentOrderFormConfirmed')
-    && agreements.includes("agreementsComplete && (!hasOrderForms || currentOrderFormConfirmed)")
+    && agreements.includes('canContinueToBilling')
+    && agreements.includes('purchaseReadiness.every(')
+    && agreements.includes('purchaseReadiness !== null')
+    && agreements.includes('Order Forms being prepared')
     && agreements.includes('Purchase confirmed. Continue to Billing to complete the amount due.')
     && agreements.includes('onClick={onContinueToBilling}')
     && agreements.includes('<CommercialAgreementPackageManagement tenantId={tenantId} onChanged={load} />')
@@ -118,9 +124,23 @@ requireValue(
   packageAgreements.includes('<VerifiedPdfPreview')
     && packageAgreements.includes('fetchVerifiedPdf(document)')
     && packageAgreements.includes('onFirstPageRendered={markDocumentRendered}')
-    && packageAgreements.includes('setReviewedFingerprint(reviewDocument.packageFingerprint)')
+    && packageAgreements.includes('setReviewedDocumentKey(`${reviewDocument.artifactId}:${reviewDocument.pdfSha256}`)')
+    && packageAgreements.includes('reviewedDocumentKey === `${reviewDocument.artifactId}:${reviewDocument.pdfSha256}`')
+    && packageAgreements.includes('reviewScope === `${tenantId}:${selected?.id}`')
+    && packageAgreements.includes('document.artifactKind !== artifactKind')
     && excludes(packageAgreements, ["window.open(", "target=\"_blank\"", 'popup.location.href', '<iframe']),
   'Order Form review must require the same verified in-app PDF render instead of popup creation or native-browser frame behavior.',
+);
+requireValue(
+  packageAgreements.includes('reviewedPdfArtifactId: reviewDocument.artifactId')
+    && packageAgreements.includes('reviewedPdfSha256: reviewDocument.pdfSha256')
+    && packageAuthority.includes('assertReviewedPdfEvidence(expected, reviewedPdfArtifactId, reviewedPdfSha256)')
+    && reviewEvidence.includes('artifactId !== expected.reviewed_pdf_artifact_id')
+    && reviewEvidence.includes('pdfSha256 !== expected.reviewed_pdf_sha256')
+    && packageAgreements.includes("selected.confirmation ? <button")
+    && packageAgreements.includes("openDocument('executed_pdf')")
+    && packageAgreements.includes('View full agreement package'),
+  'Purchase confirmation must bind the rendered standalone document and expose the full archive separately only after confirmation.',
 );
 requireValue(excludes(packageAgreements, ['masterAcceptanceCreated', "'Accept & Continue'", 'I accept the Master Agreement, confirm this purchase']), 'Order Form confirmation must never double as Master acceptance.');
 requireValue(
@@ -143,6 +163,7 @@ requireValue(
     && billing.includes("functions.invoke('billing-checkout'") && billing.includes("response.status === 'retry_required'"),
   'Billing must block new payment UX until governed Order Form confirmation while preserving legacy/retry handling.',
 );
+requireValue(billing.includes('Branch: {row.branchName}') && billing.includes('branchName: stringOrNull(row.branchId)') && billing.includes('parseHistory(row.directPayments)') && billing.includes('parseHistory(row.gatewayPayments)'), 'Billing history must show server-attributed Branch labels without guessing from the active Branch.');
 const checkoutReplayIndex = checkoutGate.indexOf("where s.tenant_id=p_tenant_id and s.checkout_kind='installment' and s.command_id=p_command_id");
 const activeCheckoutIndex = checkoutGate.indexOf("s.status in ('preparing','initialized','paid')");
 const orderFormGateIndex = checkoutGate.indexOf('select f.id into v_order_form_id');
@@ -169,3 +190,4 @@ if (failures.length) {
   process.exit(1);
 }
 console.log('SellerTray separated Master Agreement, Order Form, rendered PDF review and payment preflight passed.');
+

@@ -1,6 +1,8 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.115.0';
 import { buildAgreementPackagePdf, inspectUploadedMasterPdf, sha256Hex, type AgreementPdfInput } from './agreement-pdf.ts';
 
+import { assertReviewedPdfEvidence, currentReviewEvidence, revisionedPdfPath } from './agreement-review-pdf.ts';
+
 type JsonRecord = Record<string, unknown>;
 type ArtifactKind = 'review_pdf' | 'executed_pdf';
 type Action =
@@ -81,7 +83,7 @@ Deno.serve(async (request) => {
 
     if (action === 'merchant_accept') {
       return json({
-        error: 'Master Agreement acceptance now completes with the exact current Order Form. Refresh Agreements and confirm the purchase package.',
+        error: 'Review and accept the current Master Agreement separately in Agreements before confirming a purchase.',
       }, 409);
     }
 
@@ -97,6 +99,14 @@ Deno.serve(async (request) => {
       }
       if (body.authorityConfirmed !== true) return json({ error: 'Confirm your authority and purchase approval before continuing' }, 400);
 
+      // Do not let an incomplete historical review PDF authorize a new
+      // confirmation. Existing confirmed evidence remains immutable, including
+      // legitimate retries, and superseded forms are rejected by the SQL RPC.
+      const before = await merchantCenter(tenantId, userId);
+      if (!Array.isArray(before.orderForms) || !before.orderForms.some((item) => cleanUuid(record(item).id) === orderFormId)) {
+        return json({ error: 'Order Form not found' }, 404);
+      }
+      const reviewEvidence = await requireCurrentReviewPdf(tenantId, orderFormId, expectedPackageId, expectedPackageFingerprint, cleanUuid(body.reviewedPdfArtifactId), cleanHash(body.reviewedPdfSha256));
       const userAgent = cleanText(request.headers.get('user-agent'), 512);
       const result = await rpc<JsonRecord>('confirm_sellertray_agreement_package_reviewed', {
         p_tenant_id: tenantId,
@@ -108,6 +118,7 @@ Deno.serve(async (request) => {
           channel: 'merchant_web',
           authority_confirmed: true,
           electronic_signature_method: 'authenticated_typed_legal_name',
+          ...reviewEvidence,
           ...(userAgent ? { user_agent: userAgent } : {}),
         },
         p_command_id: commandId,
@@ -266,9 +277,10 @@ async function ensureAgreementArtifact(input: {
   const requiredMasterId = pinnedMasterId ?? currentMasterId;
   if (!requiredMasterId) throw new Error('SellerTray Master Agreement is not yet published');
 
-  const { data: confirmation } = await admin.from('sellertray_order_form_confirmations')
-    .select('id,agreement_package_id,confirmed_legal_name,confirmed_role,confirmed_at,confirmed_by_user_id,package_fingerprint')
+  const { data: confirmation, error: confirmationError } = await admin.from('sellertray_order_form_confirmations')
+    .select('id,agreement_package_id,confirmed_legal_name,confirmed_role,confirmed_at,confirmed_by_user_id,package_fingerprint,request_evidence')
     .eq('tenant_id', input.tenantId).eq('order_form_id', input.orderFormId).maybeSingle();
+  if (confirmationError) throw new Error('Unable to verify Order Form confirmation');
 
   const { data: currentAcceptance } = await admin.from('sellertray_master_agreement_acceptances')
     .select('id,agreement_version_id,accepted_legal_name,accepted_role,accepted_at,accepted_by_user_id,request_evidence')
@@ -315,7 +327,7 @@ async function ensureAgreementArtifact(input: {
     .select('accepted_legal_name,accepted_role,accepted_at,accepted_by_user_id')
     .eq('tenant_id', input.tenantId).eq('agreement_version_id', master.id).maybeSingle();
 
-  if (input.artifactKind === 'executed_pdf' && (!packageAcceptance || !confirmation)) {
+  if (input.artifactKind === 'executed_pdf' && (!packageAcceptance || !confirmation || confirmation.agreement_package_id !== packageRow.id || confirmation.package_fingerprint !== packageRow.package_fingerprint)) {
     throw new Error('Executed Agreement Package PDF is available after Master Agreement acceptance and Order Form confirmation');
   }
 
@@ -323,7 +335,19 @@ async function ensureAgreementArtifact(input: {
     .select('id,storage_bucket,storage_path,pdf_sha256,byte_size,package_fingerprint,generated_at')
     .eq('tenant_id', input.tenantId).eq('agreement_package_id', packageRow.id).eq('artifact_kind', input.artifactKind).maybeSingle();
 
-  if (existing) return signedArtifact(existing, input.artifactKind, form.order_form_reference, packageRow.id);
+  if (existing) {
+    if (input.artifactKind === 'review_pdf' && !confirmation
+      && existing.storage_path !== revisionedPdfPath(input.tenantId, packageRow.id, input.artifactKind)) {
+      const successor = await admin.from('sellertray_commercial_order_forms')
+        .select('id').eq('tenant_id', input.tenantId).eq('supersedes_order_form_id', input.orderFormId).limit(1).maybeSingle();
+      if (successor.error || !successor.data) {
+        throw new Error('This unconfirmed Order Form PDF needs a governed replacement before purchase confirmation. Contact SellerTray support.');
+      }
+      // The superseded form remains downloadable historical evidence; its
+      // replacement is the only document eligible for new confirmation.
+    }
+    return signedArtifact(existing, input.artifactKind, form.order_form_reference, packageRow.id);
+  }
 
   let sourceDocument: AgreementPdfInput['masterAgreement']['sourceDocument'] = null;
   if (source) {
@@ -341,6 +365,34 @@ async function ensureAgreementArtifact(input: {
     };
   }
 
+  // The optional archive preserves the exact reviewed standalone PDF, not a
+  // regenerated copy. Existing legacy confirmations keep their historical format.
+  let reviewedOrderFormPdf: Uint8Array | undefined;
+  if (input.artifactKind === 'executed_pdf' && confirmation) {
+    const linked = await admin.from('sellertray_agreement_package_artifacts')
+      .select('id,storage_bucket,storage_path,pdf_sha256,byte_size,package_fingerprint')
+      .eq('tenant_id', input.tenantId).eq('agreement_package_id', packageRow.id)
+      .eq('order_form_id', input.orderFormId).eq('artifact_kind', 'review_pdf').maybeSingle();
+    if (linked.error) throw new Error('Unable to verify historical Order Form PDF');
+    const review = linked.data;
+    const evidence = record(confirmation.request_evidence);
+    if (review?.storage_path === revisionedPdfPath(input.tenantId, packageRow.id, 'review_pdf')) {
+      const expected = currentReviewEvidence(review, input.tenantId, packageRow.id, packageRow.package_fingerprint);
+      assertReviewedPdfEvidence(expected, evidence.reviewed_pdf_artifact_id, evidence.reviewed_pdf_sha256);
+      const downloaded = await admin.storage.from(review.storage_bucket).download(review.storage_path);
+      if (downloaded.error || !downloaded.data) throw new Error('Unable to load the confirmed Order Form PDF');
+      reviewedOrderFormPdf = new Uint8Array(await downloaded.data.arrayBuffer());
+      if (reviewedOrderFormPdf.byteLength !== Number(review.byte_size)
+        || await sha256Hex(reviewedOrderFormPdf) !== expected.reviewed_pdf_sha256) {
+        throw new Error('Confirmed Order Form PDF integrity check failed');
+      }
+    } else if (evidence.reviewed_pdf_artifact_id && (!review
+      || evidence.reviewed_pdf_artifact_id !== review.id
+      || evidence.reviewed_pdf_sha256 !== review.pdf_sha256)) {
+      throw new Error('Recorded historical Order Form PDF evidence is unavailable');
+    }
+  }
+
   const generatedAt = input.artifactKind === 'executed_pdf'
     ? latestIso(packageAcceptance?.accepted_at, confirmation?.confirmed_at)
     : packageRow.created_at;
@@ -350,6 +402,7 @@ async function ensureAgreementArtifact(input: {
     packageId: packageRow.id,
     packageFingerprint: packageRow.package_fingerprint,
     generatedAt,
+    reviewedOrderFormPdf,
     masterAgreement: {
       id: master.id,
       versionCode: master.version_code,
@@ -385,7 +438,7 @@ async function ensureAgreementArtifact(input: {
   });
 
   const pdfSha256 = await sha256Hex(pdfBytes);
-  const storagePath = `${input.tenantId}/${packageRow.id}/${input.artifactKind}.pdf`;
+  const storagePath = revisionedPdfPath(input.tenantId, packageRow.id, input.artifactKind);
   const upload = await admin.storage.from(AGREEMENT_BUCKET).upload(storagePath, pdfBytes, {
     contentType: 'application/pdf',
     cacheControl: '0',
@@ -423,6 +476,22 @@ async function ensureAgreementArtifact(input: {
   return signedArtifact(raced, input.artifactKind, form.order_form_reference, packageRow.id);
 }
 
+async function requireCurrentReviewPdf(tenantId: string, orderFormId: string, packageId: string, fingerprint: string, reviewedPdfArtifactId: string | null, reviewedPdfSha256: string | null) {
+  if (!admin) throw new Error('Server configuration error');
+  const confirmation = await admin.from('sellertray_order_form_confirmations')
+    .select('id').eq('tenant_id', tenantId).eq('order_form_id', orderFormId).maybeSingle();
+  if (confirmation.error) throw new Error('Unable to verify Order Form confirmation evidence');
+  if (confirmation.data) return {}; // Existing confirmation retries still go through the exact governed SQL RPC.
+  const review = await admin.from('sellertray_agreement_package_artifacts')
+    .select('id,storage_path,package_fingerprint,pdf_sha256')
+    .eq('tenant_id', tenantId).eq('agreement_package_id', packageId)
+    .eq('order_form_id', orderFormId).eq('artifact_kind', 'review_pdf').maybeSingle();
+  if (review.error) throw new Error('Unable to verify current Order Form PDF evidence');
+  const expected = currentReviewEvidence(review.data, tenantId, packageId, fingerprint);
+  assertReviewedPdfEvidence(expected, reviewedPdfArtifactId, reviewedPdfSha256);
+  return expected;
+}
+
 async function signedArtifact(row: JsonRecord, artifactKind: ArtifactKind, orderReference: string, packageId: string): Promise<JsonRecord> {
   if (!admin) throw new Error('Server configuration error');
   const bucket = cleanText(row.storage_bucket, 100) ?? AGREEMENT_BUCKET;
@@ -430,7 +499,7 @@ async function signedArtifact(row: JsonRecord, artifactKind: ArtifactKind, order
   if (!path) throw new Error('Agreement Package PDF storage evidence is incomplete');
   const { data, error } = await admin.storage.from(bucket).createSignedUrl(path, 600);
   if (error || !data?.signedUrl) throw new Error(error?.message ?? 'Unable to create secure Agreement Package PDF link');
-  const suffix = artifactKind === 'executed_pdf' ? 'Executed' : 'Review';
+  const suffix = artifactKind === 'executed_pdf' ? 'Full-Executed-Agreement-Package' : 'Order-Form';
   return {
     artifactId: row.id,
     artifactKind,
@@ -586,3 +655,4 @@ function json(payload: JsonRecord, status = 200): Response {
     headers: { ...corsHeaders, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
   });
 }
+

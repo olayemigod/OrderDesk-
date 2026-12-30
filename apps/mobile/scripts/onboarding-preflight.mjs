@@ -90,10 +90,10 @@ requireValue(
 requireValue(
   handoffClient.includes("supabase.functions.invoke('merchant-web-handoff'") &&
     !handoffClient.includes('sellertray-merchant.vercel.app') &&
-    handoffClient.includes("const MERCHANT_WEB_ORIGIN = 'https://app.sellertray.com'") &&
-    handoffClient.includes('url.origin === MERCHANT_WEB_ORIGIN') &&
-    handoffClient.includes("url.hash.startsWith('#st_handoff=')"),
-  'Mobile Merchant Web continuation must use the governed handoff service and fail closed to the canonical Merchant Web production origin',
+    handoffClient.includes('merchantWebOriginForBackend(process.env.EXPO_PUBLIC_SUPABASE_URL)') &&
+    handoffClient.includes('url.origin === merchantWebOrigin') &&
+    handoffClient.includes('^#st_handoff=[A-Za-z0-9_-]{40,128}$'),
+  'Mobile Merchant Web continuation must use the governed handoff service and fail closed to the canonical Merchant Web origin for the configured backend',
 );
 requireValue(
   handoffMigration.includes('sellertray_merchant_web_handoffs') &&

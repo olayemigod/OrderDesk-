@@ -8,6 +8,13 @@ export type MerchantHandoffTarget = {
 
 const HANDOFF_PAGES = new Set<MerchantPortalPage>(['agreements', 'sellertray_billing', 'setup']);
 
+export function merchantWebOriginForBackend(supabaseUrl: string | undefined): string | null {
+  const url = supabaseUrl?.endsWith('/') ? supabaseUrl.slice(0, -1) : supabaseUrl;
+  if (url === 'https://eujxswjspolugrzlsjnn.supabase.co') return 'https://app.sellertray.com';
+  if (url === 'https://iukgsukdoowvnhlfmpml.supabase.co') return 'https://test.sellertray.com';
+  return null;
+}
+
 export async function consumeMerchantWebHandoff(): Promise<MerchantHandoffTarget | null> {
   const parameters = new URLSearchParams(window.location.hash.replace(/^#/, ''));
   const handoffToken = parameters.get('st_handoff')?.trim() ?? '';
@@ -16,6 +23,11 @@ export async function consumeMerchantWebHandoff(): Promise<MerchantHandoffTarget
   // Remove the one-time bearer from the address bar before making any request,
   // rendering application UI, or allowing subsequent navigation/referrer use.
   window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+
+  const merchantWebOrigin = merchantWebOriginForBackend(import.meta.env.VITE_SUPABASE_URL?.trim());
+  if (!merchantWebOrigin || window.location.origin !== merchantWebOrigin) {
+    throw new Error('This SellerTray continuation is not available at this destination. Return to the mobile app and try again.');
+  }
 
   if (!/^[A-Za-z0-9_-]{40,128}$/.test(handoffToken)) {
     throw new Error('This SellerTray continuation link is invalid. Return to the mobile app and try again.');

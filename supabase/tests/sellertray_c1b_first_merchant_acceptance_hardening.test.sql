@@ -112,7 +112,7 @@ select extensions.ok(
 
 select extensions.ok(
   (select support_mutation_denied from c1b_acceptance_hardening_fixture),
-  'Platform Support remains review-only for first-merchant commercial mutations'
+  'Platform Support without an explicit pricing grant remains review-only for first-merchant commercial mutations'
 );
 
 select extensions.ok(
@@ -127,16 +127,16 @@ select extensions.ok(
   position('coalesce(v_role' in lower(pg_get_functiondef(
     'public.get_sellertray_commercial_onboarding_admin(uuid,uuid)'::regprocedure
   )))>0
-  and position('is distinct from ''admin''' in lower(pg_get_functiondef(
+  and position('public.platform_admin_has_capability(p_actor_user_id,''admin.pricing.manage'',null,now())' in lower(pg_get_functiondef(
     'public.publish_sellertray_subscription_price_pair_admin(text,text,numeric,numeric,timestamptz,text,uuid)'::regprocedure
   )))>0
-  and position('is distinct from ''admin''' in lower(pg_get_functiondef(
+  and position('public.platform_admin_has_capability(p_actor_user_id,''admin.pricing.manage'',null,now())' in lower(pg_get_functiondef(
     'public.publish_sellertray_branch_setup_price_admin(text,numeric,numeric,timestamptz,text,uuid)'::regprocedure
   )))>0
   and position('is distinct from ''admin''' in lower(pg_get_functiondef(
     'public.create_sellertray_initial_installment_purchase_admin(uuid,text,text,uuid[],text,text,text,uuid)'::regprocedure
   )))>0,
-  'all exposed first-merchant service RPCs use NULL-safe Platform Admin role guards'
+  'all exposed first-merchant service RPCs retain null-safe role or explicit platform pricing capability guards'
 );
 
 select extensions.ok(

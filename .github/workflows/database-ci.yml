@@ -55,6 +55,28 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Verify inventory cost and evidence gateway contract
+        run: node --test supabase/functions/inventory-operation/adjustment-cost.test.ts
+
+      - name: Setup Deno for governed Agreement PDF regression
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.1.4
+
+      - name: Render and verify NGN Agreement Package PDFs
+        run: |
+          # Test the exact renderer, bundled licensed fonts and regression outside the Node monorepo so Deno
+          # resolves the pinned npm: imports in its own cache, like the Edge runtime.
+          qa_dir="$(mktemp -d)"
+          cp supabase/functions/master-agreements/{agreement-pdf.ts,agreement-pdf-currency.test.ts,agreement-pdf-fonts.ts,agreement-font-regular.ts,agreement-font-bold.ts,agreement-font-italic.ts,agreement-review-pdf.ts} "$qa_dir/"
+          cmp supabase/functions/master-agreements/agreement-pdf.ts "$qa_dir/agreement-pdf.ts"
+          cmp supabase/functions/master-agreements/agreement-pdf-currency.test.ts "$qa_dir/agreement-pdf-currency.test.ts"
+          for source in agreement-pdf-fonts.ts agreement-font-regular.ts agreement-font-bold.ts agreement-font-italic.ts agreement-review-pdf.ts; do
+            cmp "supabase/functions/master-agreements/$source" "$qa_dir/$source"
+          done
+          cd "$qa_dir"
+          deno test --no-config --node-modules-dir=none --no-lock --allow-env --allow-read agreement-pdf-currency.test.ts
+
       - name: Verify financial document tax rendering contract
         run: node supabase/functions/financial-document/tax-contract.mjs
 
@@ -70,7 +92,7 @@ jobs:
         run: node --test supabase/functions/paystack-webhook/installment-provider-event.test.mjs
 
       - name: Verify platform Paystack provider environment isolation
-        run: node --test supabase/functions/paystack-webhook/environment-guard.test.mjs
+        run: node --test supabase/functions/paystack-webhook/environment-guard.test.mjs supabase/functions/_shared/hosted-environment.test.mjs
       - name: Verify independent Paystack transaction lookup boundary
         run: node --test supabase/functions/platform-admin-commercial/paystack-verification.test.mjs
 
@@ -144,6 +166,15 @@ jobs:
         run: |
           psql 'postgresql://postgres:postgres@127.0.0.1:54322/postgres' -X -v ON_ERROR_STOP=1 -f supabase/audits/c2-direct-write-surface-census.sql
 
+      # Committed synthetic fixtures are isolated by a fresh local-only replay.
+      # This additional replay is deliberately limited to the worker candidate
+      # and successors containing the dispatcher function.
+      - name: Verify concurrent Agreement Package worker in disposable database
+        timeout-minutes: 3
+        run: |
+          python3 supabase/tests/agreement_worker_concurrency.py
+          supabase db reset --local --no-seed
+
       # Must remain last before teardown. The fixture is visible across sessions.
       - name: Verify concurrent complimentary expiry in disposable database
         timeout-minutes: 2
@@ -152,3 +183,4 @@ jobs:
       - name: Stop local Supabase
         if: always()
         run: supabase stop --no-backup
+
