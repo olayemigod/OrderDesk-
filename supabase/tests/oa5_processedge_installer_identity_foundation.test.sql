@@ -532,6 +532,49 @@ select extensions.ok(
   )->>'idempotentReplay')::boolean,
   'Replaying an identical handover command does not duplicate evidence'
 ) from oa5_installer_fixture f;
+-- Regression: successful submission may be tapped again with a new key.
+select extensions.is(
+  (public.platform_installer_submit_handover(
+    f.installer_id,f.tenant_id,f.branch_id,f.appointment_id,
+    f.printer_id,f.test_job_id,'New and functional','Receiving Manager',
+    'SIGNED-HANDOVER-REF-001','Merchant walkthrough and hardware handover',
+    'oa5-installer-handover-setup-retry-new-key'
+  )->>'submissionId')::uuid,
+  (select h.id from public.sellertray_installer_handover_submissions h
+   where h.command_key='oa5-installer-handover-setup-01'),
+  'A different command key with identical handover facts returns the canonical evidence'
+) from oa5_installer_fixture f;
+select extensions.ok(
+  (public.platform_installer_submit_handover(
+    f.installer_id,f.tenant_id,f.branch_id,f.appointment_id,
+    f.printer_id,f.test_job_id,'New and functional','Receiving Manager',
+    'SIGNED-HANDOVER-REF-001','Merchant walkthrough and hardware handover',
+    'oa5-installer-handover-setup-retry-new-key'
+  )->>'idempotentReplay')::boolean,
+  'The alias key is durable for repeated delivery'
+) from oa5_installer_fixture f;
+select extensions.throws_ok(
+  $test$select public.platform_installer_submit_handover(
+    f.installer_id,f.tenant_id,f.branch_id,f.appointment_id,
+    f.printer_id,f.test_job_id,'Damaged','Different recipient',
+    'SIGNED-HANDOVER-REF-001','Merchant walkthrough and hardware handover',
+    'oa5-installer-handover-setup-retry-new-key'
+  ) from oa5_installer_fixture f$test$,
+  '23505',null::text,'An alias key cannot be reused for changed evidence'
+);
+select extensions.ok(
+  not has_table_privilege('authenticated','sellertray_private.installer_handover_command_aliases','SELECT')
+  and not has_table_privilege('anon','sellertray_private.installer_handover_command_aliases','SELECT')
+  and not has_table_privilege('service_role','sellertray_private.installer_handover_command_aliases','INSERT'),
+  'Alias mapping is restricted to the governed SECURITY DEFINER command'
+);
+select extensions.throws_ok(
+  $test$update sellertray_private.installer_handover_command_aliases
+  set submission_id=gen_random_uuid()
+  where command_key='oa5-installer-handover-setup-retry-new-key'$test$,
+  '55000',null::text,'Alias mapping is immutable'
+);
+
 select extensions.ok(
   (select count(*)=1 from public.sellertray_installer_handover_submissions h
     join oa5_installer_fixture f
@@ -649,11 +692,50 @@ select extensions.ok(
   'Handover evidence remains server-only until verified installer transport is wired'
 );
 
+-- Model already-stored evidence from before the fix. Preserve both originals,
+-- but return the canonical evidence once in Admin review.
+insert into public.sellertray_installer_handover_submissions(
+  command_key,actor_user_id,tenant_id,branch_id,appointment_id,printer_id,test_job_id,
+  request_facts,evidence,reason,submitted_at)
+select 'oa5-installer-historical-duplicate-key',actor_user_id,tenant_id,branch_id,appointment_id,
+  printer_id,test_job_id,request_facts,evidence,reason,submitted_at+interval '1 second'
+from public.sellertray_installer_handover_submissions
+where command_key='oa5-installer-handover-setup-01';
+select extensions.is(
+  (select count(*)::integer from public.sellertray_installer_handover_submissions h
+   join oa5_installer_fixture f on f.appointment_id=h.appointment_id),2,
+  'Historical duplicate evidence is preserved without rewriting rows'
+);
+select extensions.is(
+  (public.platform_admin_list_installer_handovers(f.admin_id,f.tenant_id)->0->>'submissionId')::uuid,
+  (select id from public.sellertray_installer_handover_submissions where command_key='oa5-installer-handover-setup-01'),
+  'Admin review selects the first canonical identical handover'
+) from oa5_installer_fixture f;
 select extensions.ok(
   jsonb_array_length(public.platform_admin_list_installer_handovers(
     f.admin_id,f.tenant_id))=1,
   'Admin handover review returns bounded real evidence for the selected Business'
 ) from oa5_installer_fixture f;
+select extensions.lives_ok(
+  $test$select public.platform_installer_submit_handover(
+    f.installer_id,f.tenant_id,f.branch_id,f.appointment_id,
+    f.printer_id,f.test_job_id,'New and functional','Corrected QA recipient',
+    'SIGNED-HANDOVER-REF-001','Merchant walkthrough and hardware handover',
+    'oa5-installer-handover-corrected-facts'
+  ) from oa5_installer_fixture f$test$,
+  'A genuine correction under a new command is retained as distinct evidence'
+);
+select extensions.is(
+  jsonb_array_length(public.platform_admin_list_installer_handovers(f.admin_id,f.tenant_id)),
+  2,'Admin review keeps distinct corrected facts while suppressing exact duplicates'
+) from oa5_installer_fixture f;
+select extensions.ok(
+  (select count(*)=2 and count(distinct canonical_facts_hash)=2
+   from sellertray_private.installer_handover_command_aliases
+   where canonical_facts_hash is not null
+     and command_key in ('oa5-installer-handover-setup-01','oa5-installer-handover-corrected-facts')),
+  'New canonical evidence has unique immutable digest claims'
+);
 select extensions.throws_ok(
   $test$select public.platform_admin_list_installer_handovers(
     f.support_id,f.tenant_id) from oa5_installer_fixture f$test$,
